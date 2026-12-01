@@ -135,9 +135,14 @@ export function encodeCombinedWasmParserPlan(
   let offset = corePlanBytes.byteLength;
   combined.set(WASM_PLAN_RUNTIME_SECTION_MAGIC, offset);
   offset += WASM_PLAN_RUNTIME_SECTION_MAGIC.byteLength;
-  writeU32(combined, offset, PARSER_PLAN_RUNTIME_METADATA_VERSION);
+  const combinedView = new DataView(
+    combined.buffer,
+    combined.byteOffset,
+    combined.byteLength,
+  );
+  writeU32(combinedView, offset, PARSER_PLAN_RUNTIME_METADATA_VERSION);
   offset += I32_BYTES;
-  writeU32(combined, offset, compactBytes.byteLength);
+  writeU32(combinedView, offset, compactBytes.byteLength);
   offset += I32_BYTES;
   combined.set(compactBytes, offset);
   return combined;
@@ -165,6 +170,7 @@ export function validateCombinedWasmParserPlan(
   planBytes: Uint8Array,
 ): ValidatedWasmParserPlan {
   const core = validateCorePlan(planBytes);
+  const view = core.view;
   let offset = core.coreByteLength;
   if (
     planBytes.byteLength <
@@ -179,14 +185,14 @@ export function validateCombinedWasmParserPlan(
     }
   }
   offset += WASM_PLAN_RUNTIME_SECTION_MAGIC.byteLength;
-  const sectionVersion = readU32(planBytes, offset);
+  const sectionVersion = readU32(view, offset);
   offset += I32_BYTES;
   if (sectionVersion !== PARSER_PLAN_RUNTIME_METADATA_VERSION) {
     throw new Error(
       `Unsupported Wasm parser plan runtime metadata version ${sectionVersion}.`,
     );
   }
-  const compactLength = readU32(planBytes, offset);
+  const compactLength = readU32(view, offset);
   offset += I32_BYTES;
   if (offset + compactLength !== planBytes.byteLength) {
     throw new Error("Wasm parser plan runtime metadata length is invalid.");
@@ -205,13 +211,18 @@ export function inspectCombinedWasmParserPlan(
   planBytes: Uint8Array,
 ): WasmParserPlanInfo {
   const validated = validateCombinedWasmParserPlan(planBytes);
-  const dfaStateCount = readI32(planBytes, CORE_HEADER_DFA_STATE_COUNT);
+  const view = new DataView(
+    planBytes.buffer,
+    planBytes.byteOffset,
+    planBytes.byteLength,
+  );
+  const dfaStateCount = readI32(view, CORE_HEADER_DFA_STATE_COUNT);
   const transitionRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_TRANSITION_ROWS),
+    readI32(view, CORE_HEADER_TRANSITION_ROWS),
     "transition rows",
   );
   const acceptCandidateRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
+    readI32(view, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
     "lexer accept candidate rows",
   );
   return {
@@ -227,13 +238,13 @@ export function inspectCombinedWasmParserPlan(
     tables: {
       lexerStates: dfaStateCount,
       lexerTransitions: readRowValue(
-        planBytes,
+        view,
         transitionRows,
         dfaStateCount,
       ),
-      lexerSpecifications: readI32(planBytes, CORE_HEADER_SPEC_COUNT),
+      lexerSpecifications: readI32(view, CORE_HEADER_SPEC_COUNT),
       lexerAcceptCandidates: readRowValue(
-        planBytes,
+        view,
         acceptCandidateRows,
         dfaStateCount,
       ),
@@ -244,6 +255,7 @@ export function inspectCombinedWasmParserPlan(
 function validateCorePlan(planBytes: Uint8Array): {
   readonly coreByteLength: number;
   readonly parserPlanVersion: number;
+  readonly view: DataView;
 } {
   if (!(planBytes instanceof Uint8Array)) {
     throw new TypeError("Wasm parser plan must be a Uint8Array.");
@@ -251,30 +263,35 @@ function validateCorePlan(planBytes: Uint8Array): {
   if (planBytes.byteLength < CORE_PLAN_HEADER_BYTES) {
     throw new Error("Wasm parser plan is truncated.");
   }
-  const magic = readI32(planBytes, CORE_HEADER_MAGIC);
+  const view = new DataView(
+    planBytes.buffer,
+    planBytes.byteOffset,
+    planBytes.byteLength,
+  );
+  const magic = readI32(view, CORE_HEADER_MAGIC);
   if (magic !== WASM_CORE_PLAN_MAGIC) {
     throw new Error("Wasm parser plan magic is invalid.");
   }
-  const formatVersion = readI32(planBytes, CORE_HEADER_FORMAT_VERSION);
+  const formatVersion = readI32(view, CORE_HEADER_FORMAT_VERSION);
   if (formatVersion !== WASM_CORE_PLAN_FORMAT_VERSION) {
     throw new Error(
       `Unsupported Wasm parser plan core format version ${formatVersion}.`,
     );
   }
   const parserPlanVersion = readI32(
-    planBytes,
+    view,
     CORE_HEADER_PARSER_PLAN_VERSION,
   );
   if (parserPlanVersion !== PARSER_PLAN_VERSION) {
     throw new Error(`Unsupported parser plan version ${parserPlanVersion}.`);
   }
   const dfaStateCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_DFA_STATE_COUNT,
     "DFA state count",
   );
   const islandStateCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_ISLAND_STATE_COUNT,
     "island state count",
   );
@@ -284,7 +301,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     );
   }
   const coreByteLength = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_BYTE_LENGTH,
     "core byte length",
   );
@@ -295,16 +312,16 @@ function validateCorePlan(planBytes: Uint8Array): {
     throw new Error("Wasm parser plan core byte length exceeds file length.");
   }
 
-  const fastSpecs = readI32(planBytes, CORE_HEADER_FAST_SPECS);
+  const fastSpecs = readI32(view, CORE_HEADER_FAST_SPECS);
   const asciiTransitions = decodeOptionalCompactI16Offset(
-    readI32(planBytes, CORE_HEADER_ASCII_TRANSITIONS),
+    readI32(view, CORE_HEADER_ASCII_TRANSITIONS),
     "ASCII transitions",
   );
   const transitionRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_TRANSITION_ROWS),
+    readI32(view, CORE_HEADER_TRANSITION_ROWS),
     "transition rows",
   );
-  const transitions = readI32(planBytes, CORE_HEADER_TRANSITIONS);
+  const transitions = readI32(view, CORE_HEADER_TRANSITIONS);
   for (
     const retiredHeader of [
       CORE_HEADER_RETIRED_ACTION_PAIRS,
@@ -315,18 +332,18 @@ function validateCorePlan(planBytes: Uint8Array): {
       CORE_HEADER_RETIRED_PRODUCTIONS,
     ]
   ) {
-    if (readI32(planBytes, retiredHeader) !== 0) {
+    if (readI32(view, retiredHeader) !== 0) {
       throw new Error(
         `Wasm island plan retired header ${retiredHeader} must be zero.`,
       );
     }
   }
   const specCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_SPEC_COUNT,
     "lexer spec count",
   );
-  const islandPlan = readI32(planBytes, CORE_HEADER_ISLAND_PLAN);
+  const islandPlan = readI32(view, CORE_HEADER_ISLAND_PLAN);
   if (islandStateCount === 0) {
     if (islandPlan !== 0) {
       throw new Error(
@@ -335,52 +352,52 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   } else {
     validateIslandPlan(
-      planBytes,
+      view,
       islandPlan,
       islandStateCount,
       specCount,
       coreByteLength,
     );
   }
-  if (readI32(planBytes, CORE_HEADER_RETIRED_EOF_TERMINAL) !== -1) {
+  if (readI32(view, CORE_HEADER_RETIRED_EOF_TERMINAL) !== -1) {
     throw new Error("Wasm island plan retired EOF terminal must be -1.");
   }
   const acceptCandidateRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
+    readI32(view, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
     "lexer accept candidate rows",
   );
-  const acceptCandidates = readI32(planBytes, CORE_HEADER_ACCEPT_CANDIDATES);
-  const specFlags = readI32(planBytes, CORE_HEADER_SPEC_FLAGS);
-  const specFollowStarts = readI32(planBytes, CORE_HEADER_SPEC_FOLLOW_STARTS);
+  const acceptCandidates = readI32(view, CORE_HEADER_ACCEPT_CANDIDATES);
+  const specFlags = readI32(view, CORE_HEADER_SPEC_FLAGS);
+  const specFollowStarts = readI32(view, CORE_HEADER_SPEC_FOLLOW_STARTS);
   const specNotFollowStarts = readI32(
-    planBytes,
+    view,
     CORE_HEADER_SPEC_NOT_FOLLOW_STARTS,
   );
   const guardStateCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_GUARD_STATE_COUNT,
     "contextual guard state count",
   );
-  const guardAccepts = readI32(planBytes, CORE_HEADER_GUARD_ACCEPTS);
+  const guardAccepts = readI32(view, CORE_HEADER_GUARD_ACCEPTS);
   const guardTransitionRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_GUARD_TRANSITION_ROWS),
+    readI32(view, CORE_HEADER_GUARD_TRANSITION_ROWS),
     "contextual guard transition rows",
   );
   const guardTransitions = readI32(
-    planBytes,
+    view,
     CORE_HEADER_GUARD_TRANSITIONS,
   );
   const specWordRows = decodeCompactOffset(
-    readI32(planBytes, CORE_HEADER_SPEC_WORD_ROWS),
+    readI32(view, CORE_HEADER_SPEC_WORD_ROWS),
     "contextual excluded-word spec rows",
   );
-  const wordRows = readI32(planBytes, CORE_HEADER_WORD_ROWS);
+  const wordRows = readI32(view, CORE_HEADER_WORD_ROWS);
   const wordCodePoints = readI32(
-    planBytes,
+    view,
     CORE_HEADER_WORD_CODE_POINTS,
   );
   const dfaStartState = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_DFA_START_STATE,
     "DFA start state",
   );
@@ -390,7 +407,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     );
   }
   const alphabetClassCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_ALPHABET_CLASS_COUNT,
     "alphabet class count",
   );
@@ -398,18 +415,18 @@ function validateCorePlan(planBytes: Uint8Array): {
     throw new Error("Wasm parser plan alphabet has no equivalence classes.");
   }
   const alphabetAsciiClasses = readI32(
-    planBytes,
+    view,
     CORE_HEADER_ALPHABET_ASCII_CLASSES,
   );
   const alphabetRangeCount = readNonNegativeI32(
-    planBytes,
+    view,
     CORE_HEADER_ALPHABET_RANGE_COUNT,
     "alphabet range count",
   );
   if (alphabetRangeCount < 1) {
     throw new Error("Wasm parser plan alphabet range list is empty.");
   }
-  const alphabetRanges = readI32(planBytes, CORE_HEADER_ALPHABET_RANGES);
+  const alphabetRanges = readI32(view, CORE_HEADER_ALPHABET_RANGES);
 
   validateSection(
     "lexer fast specs",
@@ -514,31 +531,31 @@ function validateCorePlan(planBytes: Uint8Array): {
     coreByteLength,
   );
   validateMonotonicRows(
-    planBytes,
+    view,
     transitionRows,
     dfaStateCount + 1,
     "transition rows",
   );
   validateMonotonicRows(
-    planBytes,
+    view,
     acceptCandidateRows,
     dfaStateCount + 1,
     "lexer accept candidate rows",
   );
   validateMonotonicRows(
-    planBytes,
+    view,
     guardTransitionRows,
     guardStateCount + 1,
     "contextual guard transition rows",
   );
   validateMonotonicRows(
-    planBytes,
+    view,
     specWordRows,
     specCount + 1,
     "contextual excluded-word spec rows",
   );
   const acceptCandidateCount = readRowValue(
-    planBytes,
+    view,
     acceptCandidateRows,
     dfaStateCount,
   );
@@ -553,9 +570,9 @@ function validateCorePlan(planBytes: Uint8Array): {
     coreByteLength,
   );
   for (let index = 0; index < acceptCandidateCount; index++) {
-    const candidate = readI32AtByteOffset(
-      planBytes,
+    const candidate = view.getInt32(
       acceptCandidates + index * I32_BYTES,
+      true,
     );
     if (candidate < 0 || candidate >= specCount) {
       throw new Error(
@@ -564,9 +581,9 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   for (let state = 0; state < dfaStateCount; state++) {
-    const fastSpec = readI32AtByteOffset(
-      planBytes,
+    const fastSpec = view.getInt32(
       fastSpecs + state * I32_BYTES,
+      true,
     );
     if (fastSpec < -1 || fastSpec >= specCount) {
       throw new Error(
@@ -577,12 +594,12 @@ function validateCorePlan(planBytes: Uint8Array): {
       continue;
     }
     const candidateStart = readRowValue(
-      planBytes,
+      view,
       acceptCandidateRows,
       state,
     );
     const candidateEnd = readRowValue(
-      planBytes,
+      view,
       acceptCandidateRows,
       state + 1,
     );
@@ -591,25 +608,25 @@ function validateCorePlan(planBytes: Uint8Array): {
         `Wasm parser plan lexer fast spec for state ${state} does not name a singleton candidate row.`,
       );
     }
-    const candidate = readI32AtByteOffset(
-      planBytes,
+    const candidate = view.getInt32(
       acceptCandidates + candidateStart * I32_BYTES,
+      true,
     );
     if (candidate !== fastSpec) {
       throw new Error(
         `Wasm parser plan lexer fast spec ${fastSpec} for state ${state} does not match candidate ${candidate}.`,
       );
     }
-    const flags = readI32AtByteOffset(
-      planBytes,
+    const flags = view.getInt32(
       specFlags + fastSpec * I32_BYTES,
+      true,
     );
-    const notFollowStart = readI32AtByteOffset(
-      planBytes,
+    const notFollowStart = view.getInt32(
       specNotFollowStarts + fastSpec * I32_BYTES,
+      true,
     );
-    const wordStart = readRowValue(planBytes, specWordRows, fastSpec);
-    const wordEnd = readRowValue(planBytes, specWordRows, fastSpec + 1);
+    const wordStart = readRowValue(view, specWordRows, fastSpec);
+    const wordEnd = readRowValue(view, specWordRows, fastSpec + 1);
     if ((flags & 6) !== 0 || notFollowStart >= 0 || wordStart !== wordEnd) {
       throw new Error(
         `Wasm parser plan lexer fast spec ${fastSpec} for state ${state} has a source guard.`,
@@ -617,7 +634,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   const guardTransitionCount = readRowValue(
-    planBytes,
+    view,
     guardTransitionRows,
     guardStateCount,
   );
@@ -632,29 +649,31 @@ function validateCorePlan(planBytes: Uint8Array): {
     coreByteLength,
   );
   for (let spec = 0; spec < specCount; spec++) {
-    const flags = readI32AtByteOffset(
-      planBytes,
+    const flags = view.getInt32(
       specFlags + spec * I32_BYTES,
+      true,
     );
     if (flags < 0 || flags > 7) {
       throw new Error(
         `Wasm parser plan lexer spec ${spec} has invalid contextual flags ${flags}.`,
       );
     }
-    const followStart = readI32AtByteOffset(
-      planBytes,
+    const followStart = view.getInt32(
       specFollowStarts + spec * I32_BYTES,
+      true,
     );
-    const notFollowStart = readI32AtByteOffset(
-      planBytes,
+    const notFollowStart = view.getInt32(
       specNotFollowStarts + spec * I32_BYTES,
+      true,
     );
-    for (const guardStart of [followStart, notFollowStart]) {
-      if (guardStart >= -1 && guardStart < guardStateCount) {
-        continue;
-      }
+    if (followStart < -1 || followStart >= guardStateCount) {
       throw new Error(
-        `Wasm parser plan lexer spec ${spec} has invalid guard state ${guardStart}.`,
+        `Wasm parser plan lexer spec ${spec} has invalid guard state ${followStart}.`,
+      );
+    }
+    if (notFollowStart < -1 || notFollowStart >= guardStateCount) {
+      throw new Error(
+        `Wasm parser plan lexer spec ${spec} has invalid guard state ${notFollowStart}.`,
       );
     }
     const hasPositiveGuard = flags & 4;
@@ -679,11 +698,11 @@ function validateCorePlan(planBytes: Uint8Array): {
   }
   for (let index = 0; index < guardTransitionCount; index++) {
     const transitionOffset = guardTransitions + index * 3 * I32_BYTES;
-    const start = readI32AtByteOffset(planBytes, transitionOffset);
-    const end = readI32AtByteOffset(planBytes, transitionOffset + I32_BYTES);
-    const target = readI32AtByteOffset(
-      planBytes,
+    const start = view.getInt32(transitionOffset, true);
+    const end = view.getInt32(transitionOffset + I32_BYTES, true);
+    const target = view.getInt32(
       transitionOffset + 2 * I32_BYTES,
+      true,
     );
     const startIsScalar = start >= 0 && start <= 0x10ffff &&
       !(start >= 0xd800 && start <= 0xdfff);
@@ -700,13 +719,13 @@ function validateCorePlan(planBytes: Uint8Array): {
       );
     }
   }
-  const wordCount = readRowValue(planBytes, specWordRows, specCount);
+  const wordCount = readRowValue(view, specWordRows, specCount);
   for (let spec = 0; spec < specCount; spec++) {
-    const start = readRowValue(planBytes, specWordRows, spec);
-    const end = readRowValue(planBytes, specWordRows, spec + 1);
-    const flags = readI32AtByteOffset(
-      planBytes,
+    const start = readRowValue(view, specWordRows, spec);
+    const end = readRowValue(view, specWordRows, spec + 1);
+    const flags = view.getInt32(
       specFlags + spec * I32_BYTES,
+      true,
     );
     if (start !== end && (flags & 1) === 0) {
       throw new Error(
@@ -722,13 +741,13 @@ function validateCorePlan(planBytes: Uint8Array): {
   );
   const decodedWordRows = { offset: wordRows, cellBytes: 4 as const };
   validateMonotonicRows(
-    planBytes,
+    view,
     decodedWordRows,
     wordCount + 1,
     "contextual excluded-word rows",
   );
   const wordCodePointCount = readRowValue(
-    planBytes,
+    view,
     decodedWordRows,
     wordCount,
   );
@@ -743,14 +762,14 @@ function validateCorePlan(planBytes: Uint8Array): {
     coreByteLength,
   );
   for (let word = 0; word < wordCount; word++) {
-    const start = readRowValue(planBytes, decodedWordRows, word);
-    const end = readRowValue(planBytes, decodedWordRows, word + 1);
+    const start = readRowValue(view, decodedWordRows, word);
+    const end = readRowValue(view, decodedWordRows, word + 1);
     if (start === end) {
       throw new Error(`Wasm parser plan excluded word ${word} is empty.`);
     }
-    const first = readI32AtByteOffset(
-      planBytes,
+    const first = view.getInt32(
       wordCodePoints + start * I32_BYTES,
+      true,
     );
     const validFirst = first >= 65 && first <= 90 ||
       first >= 97 && first <= 122 || first === 95;
@@ -761,9 +780,9 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   for (let index = 0; index < wordCodePointCount; index++) {
-    const codePoint = readI32AtByteOffset(
-      planBytes,
+    const codePoint = view.getInt32(
       wordCodePoints + index * I32_BYTES,
+      true,
     );
     const validCodePoint = codePoint >= 65 && codePoint <= 90 ||
       codePoint >= 97 && codePoint <= 122 ||
@@ -775,7 +794,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   const transitionCount = readRowValue(
-    planBytes,
+    view,
     transitionRows,
     dfaStateCount,
   );
@@ -810,7 +829,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     coreByteLength,
   );
   validateAlphabetPartition(
-    planBytes,
+    view,
     {
       dfaStateCount,
       asciiTransitions,
@@ -822,7 +841,7 @@ function validateCorePlan(planBytes: Uint8Array): {
       rangeCount: alphabetRangeCount,
     },
   );
-  return { coreByteLength, parserPlanVersion };
+  return { coreByteLength, parserPlanVersion, view };
 }
 
 interface AlphabetPartitionInput {
@@ -848,14 +867,14 @@ interface AlphabetPartitionInput {
  * class to agree with the first segment of that class.
  */
 function validateAlphabetPartition(
-  bytes: Uint8Array,
+  view: DataView,
   input: AlphabetPartitionInput,
 ): void {
   const asciiClasses = new Int32Array(ASCII_CLASS_LIMIT);
   for (let codePoint = 0; codePoint < ASCII_CLASS_LIMIT; codePoint++) {
-    const classId = readI32AtByteOffset(
-      bytes,
+    const classId = view.getInt32(
       input.asciiClasses + codePoint * I32_BYTES,
+      true,
     );
     if (classId < 0 || classId >= input.classCount) {
       throw new Error(
@@ -877,13 +896,14 @@ function validateAlphabetPartition(
     segmentClasses.push(asciiClasses[codePoint]);
   }
   segmentEnds.push(ASCII_CLASS_LIMIT - 1);
+  const asciiSegmentCount = segmentStarts.length;
 
   let expectedStart = ASCII_CLASS_LIMIT;
   for (let index = 0; index < input.rangeCount; index++) {
     const base = input.ranges + index * 3 * I32_BYTES;
-    const start = readI32AtByteOffset(bytes, base);
-    const end = readI32AtByteOffset(bytes, base + I32_BYTES);
-    const classId = readI32AtByteOffset(bytes, base + 2 * I32_BYTES);
+    const start = view.getInt32(base, true);
+    const end = view.getInt32(base + I32_BYTES, true);
+    const classId = view.getInt32(base + 2 * I32_BYTES, true);
     if (start !== expectedStart) {
       throw new Error(
         `Wasm parser plan alphabet range ${index} starts at ${start}, expected ${expectedStart}.`,
@@ -930,8 +950,8 @@ function validateAlphabetPartition(
   }
 
   const classSeen = new Uint8Array(input.classCount);
-  for (const classId of segmentClasses) {
-    classSeen[classId] = 1;
+  for (let index = 0; index < segmentCount; index++) {
+    classSeen[segmentClasses[index]] = 1;
   }
   for (let classId = 0; classId < input.classCount; classId++) {
     if (classSeen[classId] === 0) {
@@ -971,67 +991,166 @@ function validateAlphabetPartition(
     );
   }
 
-  // Reference target per class for the state being walked, refilled each state.
+  const segmentStartsArray = Int32Array.from(segmentStarts);
+  const segmentEndsArray = Int32Array.from(segmentEnds);
+  const segmentClassesArray = Int32Array.from(segmentClasses);
+  const asciiTransitions = input.asciiTransitions;
+  const dfaStateCount = input.dfaStateCount;
+  const transitionsOffset = input.transitions;
   const classTarget = new Int32Array(input.classCount);
-  for (let state = 0; state < input.dfaStateCount; state++) {
-    const rowStart = readRowValue(bytes, input.transitionRows, state);
-    const rowEnd = readRowValue(bytes, input.transitionRows, state + 1);
-    let cursor = rowStart;
-    let previousEnd = -1;
-    for (let segment = 0; segment < segmentCount; segment++) {
-      const start = segmentStarts[segment];
-      let target = -1;
-      if (
-        start < ASCII_CLASS_LIMIT &&
-        input.asciiTransitions !== null
-      ) {
-        target = readSignedTableValue(
-          bytes,
-          input.asciiTransitions,
-          state * ASCII_CLASS_LIMIT + start,
-        );
-        if (target < -1 || target >= input.dfaStateCount) {
-          throw new Error(
-            `Wasm parser plan ASCII transition for state ${state} and code point ${start} targets ${target}.`,
-          );
-        }
-        for (
-          let codePoint = start + 1;
-          codePoint <= segmentEnds[segment];
-          codePoint++
-        ) {
-          const nextTarget = readSignedTableValue(
-            bytes,
-            input.asciiTransitions,
-            state * ASCII_CLASS_LIMIT + codePoint,
-          );
-          if (nextTarget !== target) {
+
+  if (asciiTransitions !== null) {
+    const asciiBase = asciiTransitions.offset;
+    const asciiIsI16 = asciiTransitions.cellBytes === 2;
+    for (let state = 0; state < dfaStateCount; state++) {
+      const stateAsciiOffset = asciiBase +
+        state * ASCII_CLASS_LIMIT * asciiTransitions.cellBytes;
+      if (asciiIsI16) {
+        for (let segment = 0; segment < asciiSegmentCount; segment++) {
+          const start = segmentStartsArray[segment];
+          const end = segmentEndsArray[segment];
+          const target = view.getInt16(stateAsciiOffset + start * 2, true);
+          if (target < -1 || target >= dfaStateCount) {
             throw new Error(
-              `Wasm parser plan ASCII class segment [${start}, ${
-                segmentEnds[segment]
-              }] has targets ${target} and ${nextTarget} in state ${state}.`,
+              `Wasm parser plan ASCII transition for state ${state} and code point ${start} targets ${target}.`,
+            );
+          }
+          for (let codePoint = start + 1; codePoint <= end; codePoint++) {
+            const nextTarget = view.getInt16(
+              stateAsciiOffset + codePoint * 2,
+              true,
+            );
+            if (nextTarget !== target) {
+              throw new Error(
+                `Wasm parser plan ASCII class segment [${start}, ${end}] has targets ${target} and ${nextTarget} in state ${state}.`,
+              );
+            }
+          }
+          const classId = segmentClassesArray[segment];
+          const first = firstSegmentOfClass[classId];
+          if (segment === first) {
+            classTarget[classId] = target;
+          } else if (classTarget[classId] !== target) {
+            throw new Error(
+              `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${
+                classTarget[classId]
+              } on code point ${
+                segmentStartsArray[first]
+              } but to ${target} on code point ${start}.`,
+            );
+          }
+        }
+      } else {
+        for (let segment = 0; segment < asciiSegmentCount; segment++) {
+          const start = segmentStartsArray[segment];
+          const end = segmentEndsArray[segment];
+          const target = view.getInt32(stateAsciiOffset + start * 4, true);
+          if (target < -1 || target >= dfaStateCount) {
+            throw new Error(
+              `Wasm parser plan ASCII transition for state ${state} and code point ${start} targets ${target}.`,
+            );
+          }
+          for (let codePoint = start + 1; codePoint <= end; codePoint++) {
+            const nextTarget = view.getInt32(
+              stateAsciiOffset + codePoint * 4,
+              true,
+            );
+            if (nextTarget !== target) {
+              throw new Error(
+                `Wasm parser plan ASCII class segment [${start}, ${end}] has targets ${target} and ${nextTarget} in state ${state}.`,
+              );
+            }
+          }
+          const classId = segmentClassesArray[segment];
+          const first = firstSegmentOfClass[classId];
+          if (segment === first) {
+            classTarget[classId] = target;
+          } else if (classTarget[classId] !== target) {
+            throw new Error(
+              `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${
+                classTarget[classId]
+              } on code point ${
+                segmentStartsArray[first]
+              } but to ${target} on code point ${start}.`,
             );
           }
         }
       }
-      while (
-        (
-          start >= ASCII_CLASS_LIMIT ||
-          input.asciiTransitions === null
-        ) &&
-        cursor < rowEnd
-      ) {
-        const base = input.transitions + cursor * 3 * I32_BYTES;
-        const rangeStart = readI32AtByteOffset(bytes, base);
-        const rangeEnd = readI32AtByteOffset(bytes, base + I32_BYTES);
-        if (
-          input.asciiTransitions !== null &&
-          rangeStart < ASCII_CLASS_LIMIT
-        ) {
+
+      const rowStart = readRowValue(view, input.transitionRows, state);
+      const rowEnd = readRowValue(view, input.transitionRows, state + 1);
+      let cursor = rowStart;
+      let previousEnd = -1;
+      for (let segment = asciiSegmentCount; segment < segmentCount; segment++) {
+        const start = segmentStartsArray[segment];
+        const end = segmentEndsArray[segment];
+        let target = -1;
+        while (cursor < rowEnd) {
+          const base = transitionsOffset + cursor * 12;
+          const rangeStart = view.getInt32(base, true);
+          const rangeEnd = view.getInt32(base + 4, true);
+          if (rangeStart < ASCII_CLASS_LIMIT) {
+            throw new Error(
+              `Wasm parser plan lexer state ${state} retains ASCII range [${rangeStart}, ${rangeEnd}] alongside a dense ASCII table.`,
+            );
+          }
+          if (rangeStart > rangeEnd || rangeStart <= previousEnd) {
+            throw new Error(
+              `Wasm parser plan lexer state ${state} has transitions that are not ascending and disjoint.`,
+            );
+          }
+          if (rangeEnd < start) {
+            previousEnd = rangeEnd;
+            cursor++;
+            continue;
+          }
+          if (rangeStart <= start) {
+            if (rangeEnd < end) {
+              throw new Error(
+                `Wasm parser plan lexer state ${state} has a transition ending at ${rangeEnd} inside alphabet segment [${start}, ${end}].`,
+              );
+            }
+            target = view.getInt32(base + 8, true);
+            break;
+          }
+          if (rangeStart <= end) {
+            throw new Error(
+              `Wasm parser plan lexer state ${state} has a transition starting at ${rangeStart} inside alphabet segment [${start}, ${end}].`,
+            );
+          }
+          break;
+        }
+        const classId = segmentClassesArray[segment];
+        const first = firstSegmentOfClass[classId];
+        if (segment === first) {
+          classTarget[classId] = target;
+        } else if (classTarget[classId] !== target) {
           throw new Error(
-            `Wasm parser plan lexer state ${state} retains ASCII range [${rangeStart}, ${rangeEnd}] alongside a dense ASCII table.`,
+            `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${
+              classTarget[classId]
+            } on code point ${
+              segmentStartsArray[first]
+            } but to ${target} on code point ${start}.`,
           );
         }
+      }
+    }
+    return;
+  }
+
+  for (let state = 0; state < dfaStateCount; state++) {
+    const rowStart = readRowValue(view, input.transitionRows, state);
+    const rowEnd = readRowValue(view, input.transitionRows, state + 1);
+    let cursor = rowStart;
+    let previousEnd = -1;
+    for (let segment = 0; segment < segmentCount; segment++) {
+      const start = segmentStartsArray[segment];
+      const end = segmentEndsArray[segment];
+      let target = -1;
+      while (cursor < rowEnd) {
+        const base = transitionsOffset + cursor * 12;
+        const rangeStart = view.getInt32(base, true);
+        const rangeEnd = view.getInt32(base + 4, true);
         if (rangeStart > rangeEnd || rangeStart <= previousEnd) {
           throw new Error(
             `Wasm parser plan lexer state ${state} has transitions that are not ascending and disjoint.`,
@@ -1043,39 +1162,34 @@ function validateAlphabetPartition(
           continue;
         }
         if (rangeStart <= start) {
-          if (rangeEnd < segmentEnds[segment]) {
+          if (rangeEnd < end) {
             throw new Error(
-              `Wasm parser plan lexer state ${state} has a transition ending at ${rangeEnd} inside alphabet segment [${start}, ${
-                segmentEnds[segment]
-              }].`,
+              `Wasm parser plan lexer state ${state} has a transition ending at ${rangeEnd} inside alphabet segment [${start}, ${end}].`,
             );
           }
-          target = readI32AtByteOffset(bytes, base + 2 * I32_BYTES);
+          target = view.getInt32(base + 8, true);
           break;
         }
-        if (rangeStart <= segmentEnds[segment]) {
+        if (rangeStart <= end) {
           throw new Error(
-            `Wasm parser plan lexer state ${state} has a transition starting at ${rangeStart} inside alphabet segment [${start}, ${
-              segmentEnds[segment]
-            }].`,
+            `Wasm parser plan lexer state ${state} has a transition starting at ${rangeStart} inside alphabet segment [${start}, ${end}].`,
           );
         }
         break;
       }
-      const classId = segmentClasses[segment];
+      const classId = segmentClassesArray[segment];
       const first = firstSegmentOfClass[classId];
       if (segment === first) {
         classTarget[classId] = target;
-        continue;
+      } else if (classTarget[classId] !== target) {
+        throw new Error(
+          `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${
+            classTarget[classId]
+          } on code point ${
+            segmentStartsArray[first]
+          } but to ${target} on code point ${start}.`,
+        );
       }
-      const expected = classTarget[classId];
-      const actual = target;
-      if (expected === actual) continue;
-      throw new Error(
-        `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${expected} on code point ${
-          segmentStarts[first]
-        } but to ${actual} on code point ${segmentStarts[segment]}.`,
-      );
     }
   }
 }
@@ -1098,7 +1212,7 @@ function validateSection(
 }
 
 function validateIslandPlan(
-  bytes: Uint8Array,
+  view: DataView,
   offset: number,
   stateCount: number,
   specCount: number,
@@ -1111,7 +1225,7 @@ function validateIslandPlan(
     fixedI32Count * I32_BYTES,
     coreByteLength,
   );
-  const terminalCount = readI32AtByteOffset(bytes, offset);
+  const terminalCount = view.getInt32(offset, true);
   if (terminalCount < 1) {
     throw new Error(
       `Wasm parser plan island terminal count ${terminalCount} is invalid.`,
@@ -1132,50 +1246,49 @@ function validateIslandPlan(
     checkedMul(sectionI32Count, I32_BYTES, "island plan byte length"),
     coreByteLength,
   );
-  const startState = readI32AtByteOffset(bytes, offset + I32_BYTES);
+  const startState = view.getInt32(offset + I32_BYTES, true);
   if (startState !== 0) {
     throw new Error(
       `Wasm parser plan island starts at state ${startState}, expected 0.`,
     );
   }
-  const acceptingMask = readI32AtByteOffset(bytes, offset + I32_BYTES * 2);
+  const acceptingMask = view.getInt32(offset + I32_BYTES * 2, true);
   const validAcceptingMask = (1 << stateCount) - 1;
   if (acceptingMask < 0 || (acceptingMask & ~validAcceptingMask) !== 0) {
     throw new Error(
       `Wasm parser plan island accepting mask ${acceptingMask} is invalid for ${stateCount} states.`,
     );
   }
-  const boundaryTerminal = readI32AtByteOffset(
-    bytes,
+  const boundaryTerminal = view.getInt32(
     offset + I32_BYTES * 3,
+    true,
   );
   if (boundaryTerminal < 0 || boundaryTerminal >= terminalCount) {
     throw new Error(
       `Wasm parser plan island boundary terminal ${boundaryTerminal} is outside [0, ${terminalCount}).`,
     );
   }
-  for (
-    const [field, name] of [
-      [4, "root rule"],
-      [5, "region rule"],
-    ] as const
-  ) {
-    const value = readI32AtByteOffset(bytes, offset + I32_BYTES * field);
-    if (value < 0) {
-      throw new Error(
-        `Wasm parser plan island ${name} id ${value} is invalid.`,
-      );
-    }
+  const rootRuleValue = view.getInt32(offset + I32_BYTES * 4, true);
+  if (rootRuleValue < 0) {
+    throw new Error(
+      `Wasm parser plan island root rule id ${rootRuleValue} is invalid.`,
+    );
   }
-  const rootField = readI32AtByteOffset(bytes, offset + I32_BYTES * 6);
+  const regionRuleValue = view.getInt32(offset + I32_BYTES * 5, true);
+  if (regionRuleValue < 0) {
+    throw new Error(
+      `Wasm parser plan island region rule id ${regionRuleValue} is invalid.`,
+    );
+  }
+  const rootField = view.getInt32(offset + I32_BYTES * 6, true);
   if (rootField < -1) {
     throw new Error(
       `Wasm parser plan island root field ${rootField} is invalid.`,
     );
   }
-  const rootAcceptsEmpty = readI32AtByteOffset(
-    bytes,
+  const rootAcceptsEmpty = view.getInt32(
     offset + I32_BYTES * 7,
+    true,
   );
   if (rootAcceptsEmpty !== 0 && rootAcceptsEmpty !== 1) {
     throw new Error(
@@ -1184,7 +1297,7 @@ function validateIslandPlan(
   }
   let cursor = offset + fixedI32Count * I32_BYTES;
   for (let spec = 0; spec < specCount; spec += 1) {
-    const terminal = readI32AtByteOffset(bytes, cursor);
+    const terminal = view.getInt32(cursor, true);
     if (terminal < -1 || terminal >= terminalCount) {
       throw new Error(
         `Wasm parser plan lexer spec ${spec} has island terminal ${terminal}.`,
@@ -1193,7 +1306,7 @@ function validateIslandPlan(
     cursor += I32_BYTES;
   }
   for (let transition = 0; transition < transitionCount; transition += 1) {
-    const target = readI32AtByteOffset(bytes, cursor);
+    const target = view.getInt32(cursor, true);
     if (target < 0 || target > stateCount) {
       throw new Error(
         `Wasm parser plan island transition ${transition} targets state ${target}.`,
@@ -1202,7 +1315,7 @@ function validateIslandPlan(
     cursor += I32_BYTES;
   }
   for (let transition = 0; transition < transitionCount; transition += 1) {
-    const field = readI32AtByteOffset(bytes, cursor);
+    const field = view.getInt32(cursor, true);
     if (field < -1) {
       throw new Error(
         `Wasm parser plan island transition ${transition} has field ${field}.`,
@@ -1254,14 +1367,25 @@ function decodeCompactOffset(
 }
 
 function validateMonotonicRows(
-  bytes: Uint8Array,
+  view: DataView,
   section: CompactSectionOffset,
   count: number,
   name: string,
 ): void {
   let previous = 0;
+  const offset = section.offset;
+  if (section.cellBytes === 2) {
+    for (let index = 0; index < count; index++) {
+      const current = view.getUint16(offset + index * 2, true);
+      if (current < previous) {
+        throw new Error(`Wasm parser plan ${name} are not monotonic.`);
+      }
+      previous = current;
+    }
+    return;
+  }
   for (let index = 0; index < count; index++) {
-    const current = readRowValue(bytes, section, index);
+    const current = view.getInt32(offset + index * 4, true);
     if (current < previous) {
       throw new Error(`Wasm parser plan ${name} are not monotonic.`);
     }
@@ -1270,82 +1394,54 @@ function validateMonotonicRows(
 }
 
 function readRowValue(
-  bytes: Uint8Array,
+  view: DataView,
   section: CompactSectionOffset,
   index: number,
 ): number {
   const byteOffset = section.offset + index * section.cellBytes;
   if (section.cellBytes === 2) {
-    return readU16AtByteOffset(bytes, byteOffset);
+    if (byteOffset + 2 > view.byteLength) {
+      throw new Error("Wasm parser plan is truncated.");
+    }
+    return view.getUint16(byteOffset, true);
   }
-  return readI32AtByteOffset(bytes, byteOffset);
-}
-
-function readSignedTableValue(
-  bytes: Uint8Array,
-  section: CompactSectionOffset,
-  index: number,
-): number {
-  const byteOffset = section.offset + index * section.cellBytes;
-  if (section.cellBytes === 2) {
-    return readI16AtByteOffset(bytes, byteOffset);
+  if (byteOffset + I32_BYTES > view.byteLength) {
+    throw new Error("Wasm parser plan is truncated.");
   }
-  return readI32AtByteOffset(bytes, byteOffset);
+  return view.getInt32(byteOffset, true);
 }
 
 function readNonNegativeI32(
-  bytes: Uint8Array,
+  view: DataView,
   headerIndex: number,
   name: string,
 ): number {
-  const value = readI32(bytes, headerIndex);
+  const value = readI32(view, headerIndex);
   if (value < 0) {
     throw new Error(`Wasm parser plan ${name} must be non-negative.`);
   }
   return value;
 }
 
-function readI32(bytes: Uint8Array, headerIndex: number): number {
-  return readI32AtByteOffset(bytes, headerIndex * I32_BYTES);
-}
-
-function readI32AtByteOffset(bytes: Uint8Array, byteOffset: number): number {
-  if (byteOffset + I32_BYTES > bytes.byteLength) {
+function readI32(view: DataView, headerIndex: number): number {
+  const byteOffset = headerIndex * I32_BYTES;
+  if (byteOffset + I32_BYTES > view.byteLength) {
     throw new Error("Wasm parser plan is truncated.");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return view.getInt32(byteOffset, true);
 }
 
-function readU32(bytes: Uint8Array, byteOffset: number): number {
-  if (byteOffset + I32_BYTES > bytes.byteLength) {
+function readU32(view: DataView, byteOffset: number): number {
+  if (byteOffset + I32_BYTES > view.byteLength) {
     throw new Error("Wasm parser plan is truncated.");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return view.getUint32(byteOffset, true);
 }
 
-function readU16AtByteOffset(bytes: Uint8Array, byteOffset: number): number {
-  if (byteOffset + 2 > bytes.byteLength) {
-    throw new Error("Wasm parser plan is truncated.");
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return view.getUint16(byteOffset, true);
-}
-
-function readI16AtByteOffset(bytes: Uint8Array, byteOffset: number): number {
-  if (byteOffset + 2 > bytes.byteLength) {
-    throw new Error("Wasm parser plan is truncated.");
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  return view.getInt16(byteOffset, true);
-}
-
-function writeU32(bytes: Uint8Array, byteOffset: number, value: number): void {
+function writeU32(view: DataView, byteOffset: number, value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) {
     throw new RangeError("Expected unsigned 32-bit integer.");
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   view.setUint32(byteOffset, value, true);
 }
 

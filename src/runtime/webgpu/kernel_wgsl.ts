@@ -165,23 +165,40 @@ export function passXWorkgroup(stateCount: number): number {
   return rounded;
 }
 
+export function densePackingForStates(stateCount: number): 2 | 4 {
+  if (stateCount <= 254) {
+    return 4;
+  }
+  return 2;
+}
+
+export function packedDenseWordCount(
+  stateCount: number,
+  classCount: number,
+): number {
+  const packing = densePackingForStates(stateCount);
+  return Math.ceil(stateCount / packing) * classCount;
+}
+
 /**
- * Workgroup storage `pass_x` needs: the DFA tables, four rotating columns of
- * two u32 per state, and one classified source unit per invocation. Independent
- * of `SEG_SIZE`.
+ * Workgroup storage `pass_x` needs: the packed DFA tables, four rotating
+ * columns of two u32 per state, one classified source tile, and two coalesced
+ * output tile buffers. Independent of `SEG_SIZE`.
  */
 export function passXWorkgroupBytes(
   stateCount: number,
   classCount: number,
 ): number {
-  const tableWords = 128 + stateCount + stateCount * classCount;
-  const classificationWords = passXWorkgroup(stateCount);
-  return (tableWords + 8 * stateCount + classificationWords) * 4;
+  const denseWords = packedDenseWordCount(stateCount, classCount);
+  const tableWords = 128 + stateCount + denseWords;
+  const tileWords = 3 * passXWorkgroup(stateCount);
+  return (tableWords + 8 * stateCount + tileWords) * 4;
 }
 
 /** Workgroup storage for pass_x when the dense table stays in device storage. */
 export function passXStorageWorkgroupBytes(stateCount: number): number {
-  return (128 + stateCount + 8 * stateCount + passXWorkgroup(stateCount)) * 4;
+  return (128 + stateCount + 8 * stateCount + 3 * passXWorkgroup(stateCount)) *
+    4;
 }
 
 /** Workgroup storage `pass_y` needs: three u32 per state. */
@@ -232,6 +249,9 @@ export interface PackedTables {
    * layout would make every one of those reads a 32-way LDS bank conflict.
    */
   readonly denseOffset: number;
+  readonly densePacking: 2 | 4;
+  readonly denseRowWords: number;
+  readonly denseWords: number;
   readonly rangesOffset: number;
   readonly rangeCount: number;
   readonly stateCount: number;
@@ -259,17 +279,54 @@ export function packTables(
   const asciiOffset = 0;
   const acceptOffset = asciiOffset + 128;
   const denseOffset = acceptOffset + plan.stateCount;
-  const denseLength = plan.stateCount * alphabet.classCount;
-  const rangesOffset = denseOffset + denseLength;
+  const densePacking = densePackingForStates(plan.stateCount);
+  const denseRowWords = Math.ceil(plan.stateCount / densePacking);
+  const denseWords = denseRowWords * alphabet.classCount;
+  const rangesOffset = denseOffset + denseWords;
   const rangeCount = alphabet.aboveAsciiRanges.length;
 
   const words = new Int32Array(rangesOffset + rangeCount * 3);
   words.set(alphabet.asciiClass, asciiOffset);
   words.set(plan.acceptSpecByState, acceptOffset);
-  for (let state = 0; state < plan.stateCount; state += 1) {
+  if (densePacking === 4) {
     for (let classId = 0; classId < alphabet.classCount; classId += 1) {
-      words[denseOffset + classId * plan.stateCount + state] =
-        alphabet.dense[state * alphabet.classCount + classId];
+      const rowBase = denseOffset + classId * denseRowWords;
+      for (let word = 0; word < denseRowWords; word += 1) {
+        let packed = 0;
+        for (let lane = 0; lane < 4; lane += 1) {
+          const state = word * 4 + lane;
+          let cell = 0xff;
+          if (state < plan.stateCount) {
+            const target =
+              alphabet.dense[state * alphabet.classCount + classId];
+            if (target >= 0) {
+              cell = target;
+            }
+          }
+          packed |= cell << (lane * 8);
+        }
+        words[rowBase + word] = packed | 0;
+      }
+    }
+  } else {
+    for (let classId = 0; classId < alphabet.classCount; classId += 1) {
+      const rowBase = denseOffset + classId * denseRowWords;
+      for (let word = 0; word < denseRowWords; word += 1) {
+        let packed = 0;
+        for (let lane = 0; lane < 2; lane += 1) {
+          const state = word * 2 + lane;
+          let cell = 0xffff;
+          if (state < plan.stateCount) {
+            const target =
+              alphabet.dense[state * alphabet.classCount + classId];
+            if (target >= 0) {
+              cell = target;
+            }
+          }
+          packed |= cell << (lane * 16);
+        }
+        words[rowBase + word] = packed | 0;
+      }
     }
   }
   for (let index = 0; index < rangeCount; index += 1) {
@@ -279,12 +336,15 @@ export function packTables(
     words[rangesOffset + index * 3 + 2] = range.classId;
   }
 
-  const workgroupTableBytes = (128 + plan.stateCount + denseLength) * 4;
+  const workgroupTableBytes = (128 + plan.stateCount + denseWords) * 4;
   return {
     words,
     asciiOffset,
     acceptOffset,
     denseOffset,
+    densePacking,
+    denseRowWords,
+    denseWords,
     rangesOffset,
     rangeCount,
     stateCount: plan.stateCount,
@@ -456,15 +516,50 @@ export function buildKernelSource(
           col[writeSlot * STATE_COUNT + q] = w0_${slot};
           col[(writeSlot + 1u) * STATE_COUNT + q] = w1_${slot};
           if (q == START_STATE) {
-            // Scratch handoff: pass_z reads these back and overwrites them in
-            // place, so no per-offset storage is added. The row that matters is
-            // the one for the DFA start state, which the plan header names.
-            nextPos[p] = w0_${slot};
-            packedRec[p] = w1_${slot};
+            // Buffer in workgroup memory so the tile flushes coalesced once
+            // per tile instead of issuing single-lane global writes inside the
+            // barrier loop.
+            tileOut0[p - tileBase] = w0_${slot};
+            tileOut1[p - tileBase] = w1_${slot};
           }
         }
       }`
   ).join("\n");
+
+  let wgDenseDecl = "";
+  let wgDenseLoad = "";
+  if (!useStorageTable) {
+    wgDenseDecl =
+      `// Dense transition table, TRANSPOSED and bit-packed as [class][state]:\n` +
+      `// pass_x reads it with one thread per state, bank-conflict free.\n` +
+      `var<workgroup> wgDense: array<u32, ${packed.denseWords}>;`;
+    wgDenseLoad =
+      `  for (var i = li; i < DENSE_WORDS; i += PASS_X_WG) { wgDense[i] = bitcast<u32>(tables[TBL_DENSE + i]); }`;
+  }
+  let denseTransitionBody: string;
+  if (packed.densePacking === 4) {
+    let loadWord =
+      `  let word = wgDense[cls * DENSE_ROW_WORDS + (state >> 2u)];`;
+    if (useStorageTable) {
+      loadWord =
+        `  let word = bitcast<u32>(tables[TBL_DENSE + cls * DENSE_ROW_WORDS + (state >> 2u)]);`;
+    }
+    denseTransitionBody = `${loadWord}\n` +
+      `  let v = (word >> ((state & 3u) * 8u)) & 0xFFu;\n` +
+      `  if (v == 0xFFu) { return -1; }\n` +
+      `  return i32(v);`;
+  } else {
+    let loadWord =
+      `  let word = wgDense[cls * DENSE_ROW_WORDS + (state >> 1u)];`;
+    if (useStorageTable) {
+      loadWord =
+        `  let word = bitcast<u32>(tables[TBL_DENSE + cls * DENSE_ROW_WORDS + (state >> 1u)]);`;
+    }
+    denseTransitionBody = `${loadWord}\n` +
+      `  let v = (word >> ((state & 1u) * 16u)) & 0xFFFFu;\n` +
+      `  if (v == 0xFFFFu) { return -1; }\n` +
+      `  return i32(v);`;
+  }
 
   return `
 // ---------------------------------------------------------------------------
@@ -474,7 +569,8 @@ export function buildKernelSource(
 const STATE_COUNT: u32 = ${packed.stateCount}u;
 const START_STATE: u32 = ${packed.startState}u;
 const CLASS_COUNT: u32 = ${packed.classCount}u;
-const DENSE_LEN: u32 = ${denseLength}u;
+const DENSE_ROW_WORDS: u32 = ${packed.denseRowWords}u;
+const DENSE_WORDS: u32 = ${packed.denseWords}u;
 const RANGE_COUNT: i32 = ${packed.rangeCount};
 const TBL_ASCII: u32 = ${packed.asciiOffset}u;
 const TBL_ACCEPT: u32 = ${packed.acceptOffset}u;
@@ -530,13 +626,7 @@ struct Params {
 
 var<workgroup> wgAscii: array<i32, 128>;
 var<workgroup> wgAccept: array<i32, ${packed.stateCount}>;
-${
-    useStorageTable
-      ? ""
-      : `// Dense transition table, TRANSPOSED as [class][state]: pass_x reads it with one
-// thread per state, so this layout is what makes the read bank-conflict free.
-var<workgroup> wgDense: array<i32, ${denseLength}>;`
-  }
+${wgDenseDecl}
 
 fn read_unit(i: u32) -> u32 {
   let w = src[i >> 1u];
@@ -582,11 +672,7 @@ fn class_of(cp: u32) -> u32 {
 }
 
 fn dense_transition(cls: u32, state: u32) -> i32 {
-${
-    useStorageTable
-      ? "  return tables[TBL_DENSE + cls * STATE_COUNT + state];"
-      : "  return wgDense[cls * STATE_COUNT + state];"
-  }
+${denseTransitionBody}
 }
 
 // First offset belonging to segment k.
@@ -626,6 +712,8 @@ var<workgroup> col: array<u32, ${8 * packed.stateCount}>;
 // width - 1. Each invocation classifies a distinct offset, then all DFA states
 // share the result while applying the existing backward recurrence.
 var<workgroup> classifiedSource: array<u32, ${passXWg}>;
+var<workgroup> tileOut0: array<u32, ${passXWg}>;
+var<workgroup> tileOut1: array<u32, ${passXWg}>;
 
 @compute @workgroup_size(${passXWg})
 fn pass_x(
@@ -634,11 +722,7 @@ fn pass_x(
 ) {
   for (var i = li; i < 128u; i += PASS_X_WG) { wgAscii[i] = tables[TBL_ASCII + i]; }
   for (var i = li; i < STATE_COUNT; i += PASS_X_WG) { wgAccept[i] = tables[TBL_ACCEPT + i]; }
-${
-    useStorageTable
-      ? ""
-      : "  for (var i = li; i < DENSE_LEN; i += PASS_X_WG) { wgDense[i] = tables[TBL_DENSE + i]; }"
-  }
+${wgDenseLoad}
   workgroupBarrier();
 
   let n = params.n;
@@ -704,6 +788,12 @@ ${passXStore}
         // This also finishes every classifiedSource read before the next tile
         // overwrites it, so the cooperative load needs only one extra barrier.
         workgroupBarrier();
+      }
+      // Coalesced flush of the start-state scratch handoff for pass_z.
+      let outPos = tileBase + li;
+      if (outPos < tileLimit) {
+        nextPos[outPos] = tileOut0[li];
+        packedRec[outPos] = tileOut1[li];
       }
       tileLimit = tileBase;
     }

@@ -9,7 +9,11 @@ import {
   validateCombinedWasmParserPlan,
   type ValidatedWasmParserPlan,
 } from "./wasm_plan.ts";
-import { decodeCompactPlanBinary } from "./compact_plan_binary.ts";
+import {
+  decodeCompactPlanBinary,
+  decodeCompactPlanBinaryExcludingKey,
+  decodeCompactPlanBinarySelectingKey,
+} from "./compact_plan_binary.ts";
 import {
   PARSER_PLAN_FORMAT,
   PARSER_PLAN_SEMANTICS,
@@ -550,7 +554,11 @@ export function createParser<Root extends RuleCursor = RuleCursor>(
   const instance = new WebAssembly.Instance(module, {});
   const wasm = instance.exports as unknown as ExternalParserWasmExports;
   validateStaticExternalWasmAbi(wasm);
-  const planPtr = loadExternalWasmPlan(wasm, planBytes);
+  const planPtr = loadExternalWasmPlan(
+    wasm,
+    planBytes,
+    validated.coreByteLength,
+  );
   const inputBase = validateLoadedExternalWasmAbi(
     wasm,
     validated.parserPlanVersion,
@@ -630,10 +638,10 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
   #disposed = false;
   readonly #documents = new Set<ExternalIncrementalDocument<Root>>();
   #metadata: ExternalRuntimeMetadata | undefined;
-  #compactMetadata: { readonly value: unknown } | undefined;
   readonly #sourceCache: ExternalWasmSourceCache = { source: undefined };
-  readonly #islandProgram: StrictIslandParserProgram | undefined;
-  readonly #islandUnavailableReason: string | undefined;
+  #islandLoaded = false;
+  #islandProgram: StrictIslandParserProgram | undefined;
+  #islandUnavailableReason: string | undefined;
 
   readonly parse: ParserInstance<Root>["parse"];
 
@@ -643,27 +651,12 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     private readonly wasm: ExternalParserWasmExports,
     private readonly inputBase: number,
   ) {
-    let islandProgram: StrictIslandParserProgram | undefined;
-    let islandUnavailableReason: string | undefined;
-    try {
-      islandProgram = compileStrictIslandParserProgramFromFrontendPlan(
-        planBytes,
-        decodeGpuFrontendPlanMetadata(this.#loadCompactMetadata()),
-      );
-    } catch (error) {
-      if (error instanceof Error) {
-        islandUnavailableReason = error.message;
-      } else {
-        islandUnavailableReason = String(error);
-      }
-    }
-    this.#islandProgram = islandProgram;
-    this.#islandUnavailableReason = islandUnavailableReason;
     this.parse = ((source: string, options?: ParseOptions) => {
       this.#assertLive();
+      const { metadata, islandProgram } = this.#loadMetadataAndIsland();
       return parseExternalIsland<Root>(
-        this.#loadMetadata(),
-        this.#requireIslandProgram(),
+        metadata,
+        islandProgram,
         this.wasm,
         this.inputBase,
         this.#sourceCache,
@@ -687,9 +680,10 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
 
   validate(source: string, options?: ParseOptions): ValidateParseResult {
     this.#assertLive();
+    const { metadata, islandProgram } = this.#loadMetadataAndIsland();
     return validateExternalIsland(
-      this.#loadMetadata(),
-      this.#requireIslandProgram(),
+      metadata,
+      islandProgram,
       this.wasm,
       this.inputBase,
       this.#sourceCache,
@@ -723,7 +717,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     this.#assertLive();
     const document = new ExternalIncrementalDocument<Root>(
       this.#loadMetadata(),
-      this.#islandProgram,
+      () => this.#loadIslandProgram(),
       this.wasm,
       this.inputBase,
       this.#sourceCache,
@@ -845,7 +839,6 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
       document.dispose();
     }
     this.#documents.clear();
-    this.#compactMetadata = undefined;
     this.#disposed = true;
   }
 
@@ -855,9 +848,67 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     }
   }
 
-  #requireIslandProgram(): StrictIslandParserProgram {
-    if (this.#islandProgram !== undefined) {
+  #loadMetadataAndIsland(): {
+    readonly metadata: ExternalRuntimeMetadata;
+    readonly islandProgram: StrictIslandParserProgram;
+  } {
+    if (this.#metadata === undefined && !this.#islandLoaded) {
+      const compact = decodeCompactPlanBinary(
+        this.planBytes.subarray(
+          this.validatedPlan.runtimeMetadataOffset,
+          this.validatedPlan.runtimeMetadataOffset +
+            this.validatedPlan.runtimeMetadataLength,
+        ),
+      );
+      const metadata = decodeExternalRuntimeMetadata(
+        compact,
+        this.validatedPlan,
+      );
+      this.#metadata = metadata;
+      this.#initIslandFromCompact(compact);
+    }
+    return {
+      metadata: this.#loadMetadata(),
+      islandProgram: this.#requireIslandProgram(),
+    };
+  }
+
+  #initIslandFromCompact(compact: unknown): void {
+    this.#islandLoaded = true;
+    try {
+      this.#islandProgram = compileStrictIslandParserProgramFromFrontendPlan(
+        this.planBytes,
+        decodeGpuFrontendPlanMetadata(compact),
+      );
+    } catch (error) {
+      if (error instanceof Error) {
+        this.#islandUnavailableReason = error.message;
+      } else {
+        this.#islandUnavailableReason = String(error);
+      }
+    }
+  }
+
+  #loadIslandProgram(): StrictIslandParserProgram | undefined {
+    if (this.#islandLoaded) {
       return this.#islandProgram;
+    }
+    const compact = decodeCompactPlanBinarySelectingKey(
+      this.planBytes.subarray(
+        this.validatedPlan.runtimeMetadataOffset,
+        this.validatedPlan.runtimeMetadataOffset +
+          this.validatedPlan.runtimeMetadataLength,
+      ),
+      "g",
+    );
+    this.#initIslandFromCompact(compact);
+    return this.#islandProgram;
+  }
+
+  #requireIslandProgram(): StrictIslandParserProgram {
+    const program = this.#loadIslandProgram();
+    if (program !== undefined) {
+      return program;
     }
     let reason = "the plan has no strict GPU frontend metadata";
     if (this.#islandUnavailableReason !== undefined) {
@@ -866,31 +917,23 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     throw new Error(`Wasm parsing is unavailable: ${reason}`);
   }
 
-  #loadCompactMetadata(): unknown {
-    if (this.#compactMetadata !== undefined) {
-      return this.#compactMetadata.value;
+  #loadMetadata(): ExternalRuntimeMetadata {
+    if (this.#metadata !== undefined) {
+      return this.#metadata;
     }
-    const decoded = decodeCompactPlanBinary(
+    const decoded = decodeCompactPlanBinaryExcludingKey(
       this.planBytes.subarray(
         this.validatedPlan.runtimeMetadataOffset,
         this.validatedPlan.runtimeMetadataOffset +
           this.validatedPlan.runtimeMetadataLength,
       ),
+      "g",
     );
-    this.#compactMetadata = { value: decoded };
-    return decoded;
-  }
-
-  #loadMetadata(): ExternalRuntimeMetadata {
-    if (this.#metadata !== undefined) {
-      return this.#metadata;
-    }
     const metadata = decodeExternalRuntimeMetadata(
-      this.#loadCompactMetadata(),
+      decoded,
       this.validatedPlan,
     );
     this.#metadata = metadata;
-    this.#compactMetadata = undefined;
     return metadata;
   }
 }
@@ -942,6 +985,7 @@ interface ExternalRuleFieldSchema {
 }
 
 interface ExternalFieldConfig {
+  readonly id: number;
   readonly array: boolean;
   readonly nullable: boolean;
   readonly valueArray: boolean;
@@ -1147,6 +1191,7 @@ function decodeExternalRuntimeMetadata(
         );
       }
       const config = {
+        id: fieldId,
         array: expectBoolean(field[1], `cursor field '${name}' array flag`),
         nullable: expectBoolean(
           field[2],
@@ -1334,6 +1379,10 @@ class ExternalSourceSnapshot implements SourceSnapshot {
   slice(start = 0, end = this.length): string {
     const selectedStart = externalSnapshotOffset(start, this.length, "start");
     const selectedEnd = externalSnapshotOffset(end, this.length, "end");
+    return this.sliceUnchecked(selectedStart, selectedEnd);
+  }
+
+  sliceUnchecked(selectedStart: number, selectedEnd: number): string {
     if (selectedEnd <= selectedStart) {
       return "";
     }
@@ -1880,8 +1929,15 @@ class ExternalIncrementalLexState {
       return replacement;
     }
     const chunks: ExternalIncrementalLexChunk[] = [];
-    for (const chunk of this.chunks) {
-      if (chunk.tokenStart >= prefixCount) break;
+    const sourceChunks = this.chunks;
+    const sourceChunkCount = sourceChunks.length;
+    let suffixChunkIndex = 0;
+    for (let i = 0; i < sourceChunkCount; i++) {
+      const chunk = sourceChunks[i];
+      if (chunk.tokenStart >= prefixCount) {
+        break;
+      }
+      suffixChunkIndex = i;
       const prefixWords = (prefixCount - chunk.tokenStart) *
         WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
       if (prefixWords >= chunk.records.length) {
@@ -1927,48 +1983,64 @@ class ExternalIncrementalLexState {
         }
       }
     }
-    for (const chunk of this.chunks) {
-      const count = chunk.records.length /
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      if (chunk.tokenStart + count <= suffixStart) continue;
-      const suffixWords = Math.max(0, suffixStart - chunk.tokenStart) *
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      if (suffixWords === 0 && count === MAX_INCREMENTAL_CHUNK_TOKENS) {
-        const last = chunks[chunks.length - 1];
-        let tokenStart = 0;
-        if (last !== undefined) {
-          tokenStart = last.tokenStart + last.records.length /
-              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-        }
-        if (tokenStart === chunk.tokenStart && offsetDelta === 0) {
-          chunks.push(chunk);
+    if (suffixStart < this.count && sourceChunkCount > 0) {
+      if (suffixStart < prefixCount) {
+        suffixChunkIndex = 0;
+      }
+      let lower = suffixChunkIndex;
+      let upper = sourceChunkCount;
+      while (lower + 1 < upper) {
+        const middle = (lower + upper) >>> 1;
+        if (sourceChunks[middle].tokenStart <= suffixStart) {
+          lower = middle;
         } else {
-          chunks.push(
-            new ExternalIncrementalLexChunk(
-              chunk.records,
-              tokenStart,
-              chunk.offsetDelta + offsetDelta,
-              chunk.maxDependencyEnd,
-            ),
-          );
+          upper = middle;
         }
-        continue;
       }
-      const records = chunk.records.subarray(suffixWords);
-      let maxDependencyEnd: number | undefined;
-      if (
-        suffixWords === 0 &&
-        records.length <= MAX_INCREMENTAL_CHUNK_TOKENS *
-            WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-      ) {
-        maxDependencyEnd = chunk.maxDependencyEnd;
+      for (let i = lower; i < sourceChunkCount; i++) {
+        const chunk = sourceChunks[i];
+        const count = chunk.records.length /
+          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+        if (chunk.tokenStart + count <= suffixStart) continue;
+        const suffixWords = Math.max(0, suffixStart - chunk.tokenStart) *
+          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+        if (suffixWords === 0 && count === MAX_INCREMENTAL_CHUNK_TOKENS) {
+          const last = chunks[chunks.length - 1];
+          let tokenStart = 0;
+          if (last !== undefined) {
+            tokenStart = last.tokenStart + last.records.length /
+                WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+          }
+          if (tokenStart === chunk.tokenStart && offsetDelta === 0) {
+            chunks.push(chunk);
+          } else {
+            chunks.push(
+              new ExternalIncrementalLexChunk(
+                chunk.records,
+                tokenStart,
+                chunk.offsetDelta + offsetDelta,
+                chunk.maxDependencyEnd,
+              ),
+            );
+          }
+          continue;
+        }
+        const records = chunk.records.subarray(suffixWords);
+        let maxDependencyEnd: number | undefined;
+        if (
+          suffixWords === 0 &&
+          records.length <= MAX_INCREMENTAL_CHUNK_TOKENS *
+              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
+        ) {
+          maxDependencyEnd = chunk.maxDependencyEnd;
+        }
+        appendExternalIncrementalLexChunks(
+          chunks,
+          records,
+          chunk.offsetDelta + offsetDelta,
+          maxDependencyEnd,
+        );
       }
-      appendExternalIncrementalLexChunks(
-        chunks,
-        records,
-        chunk.offsetDelta + offsetDelta,
-        maxDependencyEnd,
-      );
     }
     let count = 0;
     const last = chunks[chunks.length - 1];
@@ -2079,7 +2151,7 @@ class ExternalSnapshotTokenTape implements TokenTape {
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
-    private readonly snapshot: SourceSnapshot,
+    private readonly snapshot: ExternalSourceSnapshot,
     private readonly state: ExternalIncrementalLexState,
     private readonly keptRecordIndices: Int32Array | null,
     private readonly keptCount: number,
@@ -2090,7 +2162,10 @@ class ExternalSnapshotTokenTape implements TokenTape {
   }
 
   token(index: number): Token | undefined {
-    if (!Number.isInteger(index) || index < 0 || index > this.keptCount) {
+    if (
+      typeof index !== "number" || (index | 0) !== index || index < 0 ||
+      index > this.keptCount
+    ) {
       return undefined;
     }
     let cache = this.#cache;
@@ -2137,7 +2212,7 @@ class ExternalSnapshotTokenTape implements TokenTape {
 
 function materializeExternalSnapshotToken(
   metadata: ExternalRuntimeMetadata,
-  snapshot: SourceSnapshot,
+  snapshot: ExternalSourceSnapshot,
   chunk: ExternalIncrementalLexChunk,
   recordIndex: number,
 ): Token {
@@ -2157,7 +2232,7 @@ function materializeExternalSnapshotToken(
   if (specIndex < 0) {
     return {
       type: "error",
-      text: snapshot.slice(start, end),
+      text: snapshot.sliceUnchecked(start, end),
       span: { start, end },
       channel: "error",
     };
@@ -2182,7 +2257,7 @@ function materializeExternalSnapshotToken(
   return {
     type: "named",
     kind: named.name,
-    text: snapshot.slice(start, end),
+    text: snapshot.sliceUnchecked(start, end),
     span: { start, end },
     channel: named.channel,
   };
@@ -2310,7 +2385,23 @@ function externalIncrementalRelex(
   if (firstEdit !== undefined && firstEdit.start >= searchFloorOffset) {
     firstTokenToCheck = Math.min(searchFloorToken, previous.count);
   }
-  for (const chunk of previous.chunks) {
+  const chunks = previous.chunks;
+  let startChunkIndex = 0;
+  if (firstTokenToCheck > 0 && chunks.length > 1) {
+    let lower = 0;
+    let upper = chunks.length;
+    while (lower + 1 < upper) {
+      const middle = (lower + upper) >>> 1;
+      if (chunks[middle].tokenStart <= firstTokenToCheck) {
+        lower = middle;
+      } else {
+        upper = middle;
+      }
+    }
+    startChunkIndex = lower;
+  }
+  for (let c = startChunkIndex; c < chunks.length; c++) {
+    const chunk = chunks[c];
     const chunkCount = chunk.records.length /
       WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
     if (chunk.tokenStart + chunkCount <= firstTokenToCheck) continue;
@@ -2529,7 +2620,7 @@ interface ExternalIncrementalLexResult {
 
 function externalIncrementalLexResult(
   metadata: ExternalRuntimeMetadata,
-  snapshot: SourceSnapshot,
+  snapshot: ExternalSourceSnapshot,
   state: ExternalIncrementalLexState,
   preserveTrivia: boolean,
   update?: {
@@ -2702,10 +2793,11 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   readonly #maxParserActions: number;
 
   readonly goal: "lex" | "validate" | "parse";
+  private readonly islandProgram: StrictIslandParserProgram | undefined;
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
-    private readonly islandProgram: StrictIslandParserProgram | undefined,
+    loadIslandProgram: () => StrictIslandParserProgram | undefined,
     private readonly wasm: ExternalParserWasmExports,
     private readonly planByteLength: number,
     private readonly sourceCache: ExternalWasmSourceCache,
@@ -2738,11 +2830,16 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       );
     }
     this.goal = goal;
-    if (goal !== "lex" && islandProgram === undefined) {
-      throw new Error(
-        `Incremental document goal '${goal}' requires a strict island parser.`,
-      );
+    let islandProgram: StrictIslandParserProgram | undefined;
+    if (goal !== "lex") {
+      islandProgram = loadIslandProgram();
+      if (islandProgram === undefined) {
+        throw new Error(
+          `Incremental document goal '${goal}' requires a strict island parser.`,
+        );
+      }
     }
+    this.islandProgram = islandProgram;
     const trivia = options.trivia;
     let preserveTrivia = metadata.defaultPreserveTrivia;
     if (trivia === "preserve") {
@@ -3172,10 +3269,10 @@ class ExternalTokenTape implements TokenTape {
   }
 
   token(index: number): Token | undefined {
-    if (!Number.isInteger(index)) {
-      return undefined;
-    }
-    if (index < 0 || index > this.keptCount) {
+    if (
+      typeof index !== "number" || (index | 0) !== index || index < 0 ||
+      index > this.keptCount
+    ) {
       return undefined;
     }
     let cache = this.#cache;
@@ -3193,11 +3290,7 @@ class ExternalTokenTape implements TokenTape {
     } else {
       let recordIndex = index;
       if (this.keptRecordIndices !== null) {
-        const mapped = this.keptRecordIndices[index];
-        if (mapped === undefined) {
-          throw new Error("Token tape entry is missing.");
-        }
-        recordIndex = mapped;
+        recordIndex = this.keptRecordIndices[index];
       }
       token = materializeExternalTokenRecordValue(
         this.metadata,
@@ -3258,26 +3351,23 @@ function lexExternalWasmTape(
   if (!preserveTrivia && metadata.hasTriviaSpecs) {
     dropTrivia = true;
   }
+  if (records.length < recordCount * WASM_TOKEN_RECORD_I32_COUNT) {
+    throw new Error("Wasm lexer token record is incomplete.");
+  }
   if (!dropTrivia) {
     // Nothing can be filtered out, so the tape indexes the records directly
     // and only the error records need a diagnostic scan.
-    for (let index = 0; index < recordCount; index++) {
-      const base = index * WASM_TOKEN_RECORD_I32_COUNT;
+    const totalWords = recordCount * WASM_TOKEN_RECORD_I32_COUNT;
+    for (let base = 0; base < totalWords; base += WASM_TOKEN_RECORD_I32_COUNT) {
       const specIndex = records[base];
-      if (specIndex === undefined) {
-        throw new Error("Wasm lexer token record is incomplete.");
+      if ((specIndex >>> 0) < specCount) {
+        continue;
       }
       if (specIndex >= specCount) {
         throw new Error("Wasm lexer emitted an unknown token spec.");
       }
-      if (specIndex >= 0) {
-        continue;
-      }
       const start = records[base + 1];
       const end = records[base + 2];
-      if (start === undefined || end === undefined) {
-        throw new Error("Wasm lexer token record is incomplete.");
-      }
       diagnostics.push(externalUnexpectedCharacterSpan(source, start, end));
     }
     return {
@@ -3294,21 +3384,18 @@ function lexExternalWasmTape(
   }
   const keptRecordIndices = new Int32Array(recordCount);
   let keptCount = 0;
-  for (let index = 0; index < recordCount; index++) {
-    const base = index * WASM_TOKEN_RECORD_I32_COUNT;
+  for (
+    let index = 0, base = 0;
+    index < recordCount;
+    index++, base += WASM_TOKEN_RECORD_I32_COUNT
+  ) {
     const specIndex = records[base];
-    if (specIndex === undefined) {
-      throw new Error("Wasm lexer token record is incomplete.");
-    }
-    if (specIndex >= specCount) {
-      throw new Error("Wasm lexer emitted an unknown token spec.");
-    }
-    if (specIndex < 0) {
+    if ((specIndex >>> 0) >= specCount) {
+      if (specIndex >= specCount) {
+        throw new Error("Wasm lexer emitted an unknown token spec.");
+      }
       const start = records[base + 1];
       const end = records[base + 2];
-      if (start === undefined || end === undefined) {
-        throw new Error("Wasm lexer token record is incomplete.");
-      }
       diagnostics.push(externalUnexpectedCharacterSpan(source, start, end));
       keptRecordIndices[keptCount] = index;
       keptCount++;
@@ -4268,13 +4355,13 @@ function materializeExternalTokenRecordValue(
     };
   }
   const named = spec.named;
-  return new ExternalNamedLexerToken(
-    named.name,
-    source,
-    start,
-    end,
-    named.channel,
-  );
+  return {
+    type: "named",
+    kind: named.name,
+    text: source.slice(start, end),
+    span: { start, end },
+    channel: named.channel,
+  };
 }
 
 interface ExternalCursorTapeReuse {
@@ -4295,51 +4382,94 @@ interface ExternalIncrementalCursorTokens {
 
 const MAX_INCREMENTAL_CURSOR_RECORD_READS = 64;
 
-// Returning a plain record lets derived private fields own source coordinates
-// without exposing a different public prototype or changing it per token.
-class ExternalPlainTokenRecord {
-  constructor() {
-    return {};
-  }
-}
-
-class ExternalNamedTokenCursor extends ExternalPlainTokenRecord
-  implements TokenCursor {
-  readonly type = "token";
-  readonly tokenType = "named";
-  declare readonly kind: string;
-  declare readonly text: string;
-  declare readonly span: Span;
-  declare readonly tokenIndex: number;
-  readonly #source: string | ExternalSourceSnapshot;
-  readonly #start: number;
-  readonly #end: number;
-
-  private static readonly textProperty: PropertyDescriptor = {
-    enumerable: true,
-    configurable: true,
-    get(this: ExternalNamedTokenCursor): string {
-      return this.#source.slice(this.#start, this.#end);
-    },
-  };
+class ExternalRuleCursor implements RuleCursor {
+  readonly type = "rule" as const;
+  readonly name: string;
+  readonly span: Span;
+  readonly tokenRange: Span;
+  readonly childCount: number;
+  readonly #tape: ExternalCursorTapeView;
+  readonly #ruleIndex: number;
+  readonly #ruleId: number;
+  readonly #childStart: number;
+  readonly #fieldStart: number;
+  readonly #fieldCount: number;
+  #childrenCache: readonly SyntaxCursor[] | undefined;
 
   constructor(
-    kind: string,
-    source: string | ExternalSourceSnapshot,
-    start: number,
-    end: number,
-    tokenIndex: number,
+    tape: ExternalCursorTapeView,
+    ruleIndex: number,
+    ruleId: number,
+    name: string,
+    span: Span,
+    tokenRange: Span,
+    childStart: number,
+    childCount: number,
+    fieldStart: number,
+    fieldCount: number,
   ) {
-    super();
-    this.kind = kind;
-    // Share one lazy getter while keeping text enumerable on each token for
-    // object spreading and JSON. Private coordinates isolate escaped spans.
-    Object.defineProperty(this, "text", ExternalNamedTokenCursor.textProperty);
-    this.span = { start, end };
-    this.tokenIndex = tokenIndex;
-    this.#source = source;
-    this.#start = start;
-    this.#end = end;
+    this.#tape = tape;
+    this.#ruleIndex = ruleIndex;
+    this.#ruleId = ruleId;
+    this.name = name;
+    this.span = span;
+    this.tokenRange = tokenRange;
+    this.#childStart = childStart;
+    this.childCount = childCount;
+    this.#fieldStart = fieldStart;
+    this.#fieldCount = fieldCount;
+  }
+
+  child(index: number): SyntaxCursor | undefined {
+    if (
+      typeof index !== "number" || (index | 0) !== index || index < 0 ||
+      index >= this.childCount
+    ) {
+      return undefined;
+    }
+    return this.#tape.childForRule(this.#ruleIndex, this.#childStart, index);
+  }
+
+  children(): readonly SyntaxCursor[] {
+    if (this.#childrenCache !== undefined) {
+      return this.#childrenCache;
+    }
+    const count = this.childCount;
+    const children: SyntaxCursor[] = new Array(count);
+    for (let index = 0; index < count; index++) {
+      const child = this.#tape.childForRule(
+        this.#ruleIndex,
+        this.#childStart,
+        index,
+      );
+      if (child === undefined) {
+        throw new Error("Cursor child edge is missing.");
+      }
+      children[index] = child;
+    }
+    this.#childrenCache = children;
+    return children;
+  }
+
+  field(name: string): CursorFieldValue | undefined {
+    return this.#tape.fieldForRule(
+      this.#ruleId,
+      this.#fieldStart,
+      this.#fieldCount,
+      name,
+    );
+  }
+
+  fieldArray(name: string): readonly CursorFieldValue[] {
+    const value = this.#tape.fieldForRule(
+      this.#ruleId,
+      this.#fieldStart,
+      this.#fieldCount,
+      name,
+    );
+    if (Array.isArray(value)) return value;
+    if (value === undefined || value === null) return [];
+    return [value];
   }
 }
 
@@ -4502,52 +4632,40 @@ class ExternalCursorTapeView {
   private ruleCursor(ruleIndex: number): RuleCursor {
     const cached = this.ruleCache[ruleIndex];
     if (cached !== undefined) return cached;
+    const ruleRecords = this.ruleRecords;
     const base = ruleIndex * WASM_CURSOR_RULE_RECORD_I32_COUNT;
     if (
       base < 0 ||
-      base + WASM_CURSOR_RULE_RECORD_I32_COUNT > this.ruleRecords.length
+      base + WASM_CURSOR_RULE_RECORD_I32_COUNT > ruleRecords.length
     ) {
       throw new Error("Cursor references an unknown rule node.");
     }
-    const ruleId = this.ruleRecords[base];
-    if (ruleId === undefined) {
-      throw new Error("Cursor rule record is missing a rule id.");
-    }
+    const ruleId = ruleRecords[base];
     const name = this.metadata.ruleNames[ruleId];
     if (name === undefined) {
       throw new Error("Cursor references an unknown rule id.");
     }
-    const span = {
-      start: this.ruleRecords[base + 1],
-      end: this.ruleRecords[base + 2],
-    };
-    const tokenRange = {
-      start: this.ruleRecords[base + 3],
-      end: this.ruleRecords[base + 4],
-    };
-    const childStart = this.ruleRecords[base + 5];
-    const childCount = this.ruleRecords[base + 6];
-    const fieldStart = this.ruleRecords[base + 7];
-    const fieldCount = this.ruleRecords[base + 8];
-    if (
-      span.start === undefined || span.end === undefined ||
-      tokenRange.start === undefined || tokenRange.end === undefined ||
-      childStart === undefined || childCount === undefined ||
-      fieldStart === undefined || fieldCount === undefined
-    ) {
-      throw new Error("Cursor rule record is incomplete.");
-    }
+    let spanStart = ruleRecords[base + 1];
+    let spanEnd = ruleRecords[base + 2];
+    const tokenStart = ruleRecords[base + 3];
+    const tokenEnd = ruleRecords[base + 4];
+    const childStart = ruleRecords[base + 5];
+    const childCount = ruleRecords[base + 6];
+    const fieldStart = ruleRecords[base + 7];
+    const fieldCount = ruleRecords[base + 8];
     if (this.pendingTokens !== undefined) {
       if (ruleIndex === 0) {
-        span.start = 0;
-        span.end = this.source.length;
+        spanStart = 0;
+        spanEnd = this.source.length;
       } else {
-        const first = this.readIncrementalCursorToken(tokenRange.start);
-        const last = this.readIncrementalCursorToken(tokenRange.end - 1);
-        span.start = first.start;
-        span.end = last.end;
+        const first = this.readIncrementalCursorToken(tokenStart);
+        const last = this.readIncrementalCursorToken(tokenEnd - 1);
+        spanStart = first.start;
+        spanEnd = last.end;
       }
     }
+    const span = { start: spanStart, end: spanEnd };
+    const tokenRange = { start: tokenStart, end: tokenEnd };
     if (
       this.reuse !== undefined &&
       span.end <= this.reuse.unchangedPrefixEnd
@@ -4592,7 +4710,6 @@ class ExternalCursorTapeView {
         return previous;
       }
     }
-    let childrenCache: readonly SyntaxCursor[] | undefined;
     if (
       ruleIndex === 0 &&
       childCount !==
@@ -4600,131 +4717,122 @@ class ExternalCursorTapeView {
     ) {
       throw new Error("Strict island root has an invalid region count.");
     }
-    let child: RuleCursor["child"];
-    if (ruleIndex === 0) {
-      child = (index: number): SyntaxCursor | undefined => {
-        if (!Number.isInteger(index) || index < 0 || index >= childCount) {
-          return undefined;
-        }
-        if (
-          this.pendingTokens !== undefined &&
-          this.incrementalRecordReads >= MAX_INCREMENTAL_CURSOR_RECORD_READS
-        ) {
-          this.prepareIncrementalCursorRecords();
-        }
-        return this.ruleCursor(index + 1);
-      };
-    } else {
-      child = (index: number): SyntaxCursor | undefined => {
-        if (!Number.isInteger(index) || index < 0 || index >= childCount) {
-          return undefined;
-        }
-        const ref = this.childRefs[
-          (childStart + index) * WASM_CURSOR_CHILD_RECORD_I32_COUNT
-        ];
-        if (ref === undefined || ref < 0 || (ref & 1) !== 1) {
-          throw new Error("Cursor child edge is missing.");
-        }
-        if (
-          this.pendingTokens !== undefined &&
-          this.incrementalRecordReads >= MAX_INCREMENTAL_CURSOR_RECORD_READS
-        ) {
-          this.prepareIncrementalCursorRecords();
-        }
-        return this.tokenCursor(ref >>> 1);
-      };
-    }
-    const cursor: RuleCursor = {
-      type: "rule",
+    const cursor = new ExternalRuleCursor(
+      this,
+      ruleIndex,
+      ruleId,
       name,
       span,
       tokenRange,
+      childStart,
       childCount,
-      child,
-      children: (): readonly SyntaxCursor[] => {
-        if (childrenCache !== undefined) return childrenCache;
-        const children: SyntaxCursor[] = [];
-        for (let index = 0; index < childCount; index++) {
-          const child = cursor.child(index);
-          if (child === undefined) {
-            throw new Error("Cursor child edge is missing.");
-          }
-          children.push(child);
-        }
-        childrenCache = children;
-        return childrenCache;
-      },
-      field: (name: string): CursorFieldValue | undefined => {
-        const schema = this.metadata.fieldSchemas[ruleId];
-        if (schema === undefined) return undefined;
-        const config = schema.byName[name];
-        if (config === undefined) return undefined;
-        const expectedFieldId = this.metadata.fieldIds.get(name);
-        if (expectedFieldId === undefined) {
-          throw new Error(`Unknown field id '${name}'.`);
-        }
-        if (config.array || config.valueArray) {
-          const values: CursorFieldValue[] = [];
-          for (let index = 0; index < fieldCount; index++) {
-            const fieldRecord = (fieldStart + index) *
-              WASM_CURSOR_FIELD_RECORD_I32_COUNT;
-            const fieldId = this.fieldRecords[fieldRecord];
-            if (fieldId === undefined) {
-              throw new Error("Cursor field edge is missing a name.");
-            }
-            if (fieldId !== expectedFieldId) continue;
-            const valueId = this.fieldRecords[fieldRecord + 1];
-            if (valueId === undefined) {
-              throw new Error("Cursor field edge is missing a value.");
-            }
-            if (
-              config.valueArray &&
-              this.valueKind(valueId) === externalCursorValueArray
-            ) {
-              const start = this.valueRecords[
-                valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 2
-              ];
-              const count = this.valueRecords[
-                valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 3
-              ];
-              if (start === undefined || count === undefined) {
-                throw new Error("Cursor field array value is incomplete.");
-              }
-              for (const itemId of this.arrayItemIds(start, count)) {
-                values.push(this.valueForId(itemId));
-              }
-            } else {
-              values.push(this.valueForId(valueId));
-            }
-          }
-          return values;
-        }
-        for (let index = 0; index < fieldCount; index++) {
-          const fieldRecord = (fieldStart + index) *
-            WASM_CURSOR_FIELD_RECORD_I32_COUNT;
-          const fieldId = this.fieldRecords[fieldRecord];
-          if (fieldId === undefined) {
-            throw new Error("Cursor field edge is missing a name.");
-          }
-          if (fieldId !== expectedFieldId) continue;
-          const valueId = this.fieldRecords[fieldRecord + 1];
-          if (valueId === undefined) {
-            throw new Error("Cursor field edge is missing a value.");
-          }
-          return this.valueForId(valueId);
-        }
-        if (config.nullable) return null;
-        return undefined;
-      },
-      fieldArray: (name: string): readonly CursorFieldValue[] => {
-        const value = cursor.field(name);
-        if (Array.isArray(value)) return value;
-        if (value === undefined || value === null) return [];
-        return [value];
-      },
-    };
+      fieldStart,
+      fieldCount,
+    );
     this.ruleCache[ruleIndex] = cursor;
     return cursor;
+  }
+
+  childForRule(
+    ruleIndex: number,
+    childStart: number,
+    index: number,
+  ): SyntaxCursor {
+    if (
+      this.pendingTokens !== undefined &&
+      this.incrementalRecordReads >= MAX_INCREMENTAL_CURSOR_RECORD_READS
+    ) {
+      this.prepareIncrementalCursorRecords();
+    }
+    if (ruleIndex === 0) {
+      return this.ruleCursor(index + 1);
+    }
+    const ref = this.childRefs[
+      (childStart + index) * WASM_CURSOR_CHILD_RECORD_I32_COUNT
+    ];
+    if (ref === undefined || ref < 0 || (ref & 1) !== 1) {
+      throw new Error("Cursor child edge is missing.");
+    }
+    return this.tokenCursor(ref >>> 1);
+  }
+
+  fieldForRule(
+    ruleId: number,
+    fieldStart: number,
+    fieldCount: number,
+    name: string,
+  ): CursorFieldValue | undefined {
+    const schema = this.metadata.fieldSchemas[ruleId];
+    if (schema === undefined) return undefined;
+    const config = schema.byName[name];
+    if (config === undefined) return undefined;
+    const expectedFieldId = config.id;
+    const fieldRecords = this.fieldRecords;
+    if (config.array || config.valueArray) {
+      const values: CursorFieldValue[] = [];
+      for (
+        let index = 0,
+          fieldRecord = fieldStart *
+            WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+        index < fieldCount;
+        index++, fieldRecord += WASM_CURSOR_FIELD_RECORD_I32_COUNT
+      ) {
+        const fieldId = fieldRecords[fieldRecord];
+        if (fieldId === undefined) {
+          throw new Error("Cursor field edge is missing a name.");
+        }
+        if (fieldId !== expectedFieldId) continue;
+        const valueId = fieldRecords[fieldRecord + 1];
+        if (valueId === undefined) {
+          throw new Error("Cursor field edge is missing a value.");
+        }
+        if (
+          config.valueArray &&
+          this.valueKind(valueId) === externalCursorValueArray
+        ) {
+          const start = this.valueRecords[
+            valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 2
+          ];
+          const count = this.valueRecords[
+            valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 3
+          ];
+          if (start === undefined || count === undefined) {
+            throw new Error("Cursor field array value is incomplete.");
+          }
+          for (const itemId of this.arrayItemIds(start, count)) {
+            values.push(this.valueForId(itemId));
+          }
+        } else {
+          values.push(this.valueForId(valueId));
+        }
+      }
+      return values;
+    }
+    const valueRecords = this.valueRecords;
+    const endFieldRecord = (fieldStart + fieldCount) *
+      WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+    for (
+      let fieldRecord = fieldStart * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+      fieldRecord < endFieldRecord;
+      fieldRecord += WASM_CURSOR_FIELD_RECORD_I32_COUNT
+    ) {
+      if (fieldRecords[fieldRecord] !== expectedFieldId) continue;
+      const valueId = fieldRecords[fieldRecord + 1];
+      const valueBase = valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
+      if (
+        this.pendingTokens === undefined &&
+        valueRecords[valueBase] === externalCursorValueRef
+      ) {
+        const ref = valueRecords[valueBase + 1];
+        if ((ref & 1) === 1) {
+          return this.tokenCursor(ref >>> 1);
+        }
+        return this.ruleCursor(ref >>> 1);
+      }
+      return this.valueForId(valueId);
+    }
+    if (config.nullable) return null;
+    return undefined;
   }
 
   private tokenCursor(tokenIndex: number): TokenCursor {
@@ -4740,18 +4848,16 @@ class ExternalCursorTapeView {
       );
     }
     const base = tokenIndex * WASM_TOKEN_RECORD_I32_COUNT;
-    if (
-      base < 0 || base + WASM_TOKEN_RECORD_I32_COUNT > this.tokenRecords.length
-    ) {
+    const records = this.tokenRecords;
+    if (base < 0 || base + WASM_TOKEN_RECORD_I32_COUNT > records.length) {
       throw new Error("Cursor references an unknown token.");
     }
-    const specIndex = this.tokenRecords[base];
-    const start = this.tokenRecords[base + 1];
-    const end = this.tokenRecords[base + 2];
-    if (specIndex === undefined || start === undefined || end === undefined) {
-      throw new Error("Cursor token record is incomplete.");
-    }
-    return this.materializeTokenCursor(tokenIndex, specIndex, start, end);
+    return this.materializeTokenCursor(
+      tokenIndex,
+      records[base],
+      records[base + 1],
+      records[base + 2],
+    );
   }
 
   private materializeTokenCursor(
@@ -4764,38 +4870,36 @@ class ExternalCursorTapeView {
     if (spec === undefined) {
       throw new Error("Cursor token references an unknown lexer spec.");
     }
-    let tokenType: "named" | "literal";
-    let kind: string;
-    if (spec.type === "named") {
-      const named = spec.named;
-      if (named.channel !== "main") {
-        throw new Error("Cursor references an unknown named token.");
-      }
-      tokenType = "named";
-      kind = named.name;
-    } else {
-      const literal = spec.literal;
-      tokenType = "literal";
-      kind = literal.value;
-    }
     let cursor: TokenCursor;
-    if (tokenType === "literal") {
+    if (spec.type === "literal") {
+      const literal = spec.literal;
       cursor = {
         type: "token",
-        tokenType,
-        kind,
-        text: kind,
+        tokenType: "literal",
+        kind: literal.value,
+        text: literal.value,
         span: { start, end },
         tokenIndex,
       };
     } else {
-      cursor = new ExternalNamedTokenCursor(
-        kind,
-        this.source,
-        start,
-        end,
+      const named = spec.named;
+      if (named.channel !== "main") {
+        throw new Error("Cursor references an unknown named token.");
+      }
+      let text: string;
+      if (typeof this.source === "string") {
+        text = this.source.slice(start, end);
+      } else {
+        text = this.source.sliceUnchecked(start, end);
+      }
+      cursor = {
+        type: "token",
+        tokenType: "named",
+        kind: named.name,
+        text,
+        span: { start, end },
         tokenIndex,
-      );
+      };
     }
     this.tokenCache[tokenIndex] = cursor;
     return cursor;
@@ -5040,46 +5144,6 @@ function externalCursorTokenDisplay(
   return JSON.stringify(source.slice(token.start, token.end));
 }
 
-class ExternalNamedLexerToken extends ExternalPlainTokenRecord {
-  readonly type = "named";
-  declare readonly kind: string;
-  declare readonly text: string;
-  declare readonly span: Span;
-  declare readonly channel: "main" | "trivia";
-  readonly #source: string;
-  readonly #start: number;
-  readonly #end: number;
-  #text: string | undefined;
-
-  private static readonly textProperty: PropertyDescriptor = {
-    enumerable: true,
-    configurable: true,
-    get(this: ExternalNamedLexerToken): string {
-      if (this.#text === undefined) {
-        this.#text = this.#source.slice(this.#start, this.#end);
-      }
-      return this.#text;
-    },
-  };
-
-  constructor(
-    kind: string,
-    source: string,
-    start: number,
-    end: number,
-    channel: "main" | "trivia",
-  ) {
-    super();
-    this.kind = kind;
-    Object.defineProperty(this, "text", ExternalNamedLexerToken.textProperty);
-    this.span = { start, end };
-    this.channel = channel;
-    this.#source = source;
-    this.#start = start;
-    this.#end = end;
-  }
-}
-
 function externalErrorToken(source: string, start: number, end: number): Token {
   return {
     type: "error",
@@ -5209,6 +5273,7 @@ function validateStaticExternalWasmAbi(wasm: ExternalParserWasmExports): void {
 function loadExternalWasmPlan(
   wasm: ExternalParserWasmExports,
   planBytes: Uint8Array,
+  coreByteLength: number,
 ): number {
   const planPtr = wasm.plan_buffer_base();
   if (!Number.isSafeInteger(planPtr) || planPtr <= 0) {
@@ -5217,11 +5282,11 @@ function loadExternalWasmPlan(
   if (planPtr % WASM_I32_BYTES !== 0) {
     throw new Error("Wasm parser plan buffer base is not i32-aligned.");
   }
-  ensureExternalWasmCapacity(wasm.memory, planPtr + planBytes.byteLength);
-  new Uint8Array(wasm.memory.buffer, planPtr, planBytes.byteLength).set(
-    planBytes,
+  ensureExternalWasmCapacity(wasm.memory, planPtr + coreByteLength);
+  new Uint8Array(wasm.memory.buffer, planPtr, coreByteLength).set(
+    planBytes.subarray(0, coreByteLength),
   );
-  const loaded = wasm.load_plan(planPtr, planBytes.byteLength);
+  const loaded = wasm.load_plan(planPtr, coreByteLength);
   if (loaded !== 1) {
     throw new Error("Wasm parser rejected parser plan bytes.");
   }
@@ -5281,13 +5346,20 @@ function writeExternalWasmSourceRange(
   targetStart = start,
 ): void {
   if (hostLittleEndian) {
+    const length = end - start;
     const units = new Uint16Array(
       view.buffer,
       sourcePtr + targetStart * WASM_UTF16_UNIT_BYTES,
-      end - start,
+      length,
     );
-    for (let index = start; index < end; index++) {
-      units[index - start] = source.charCodeAt(index);
+    if (start === 0) {
+      for (let index = 0; index < length; index++) {
+        units[index] = source.charCodeAt(index);
+      }
+    } else {
+      for (let index = 0; index < length; index++) {
+        units[index] = source.charCodeAt(start + index);
+      }
     }
     return;
   }

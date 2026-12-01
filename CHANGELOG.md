@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+## 9.0.8
+
+- Optimize performance across compiler, Wasm runtime, SIMD island parser, WebGPU
+  kernels, and CPU frontend oracle:
+  - Plan validation/setup: single-`DataView` decoding, growable `ByteWriter`,
+    wire-validating key-filtering binary metadata decoding, lazy island program
+    loading, and cached Wasm engine bytes (1.9–6.0× faster setup totals; 18–21×
+    faster `createParser` on large plans).
+  - Compiler DFA & analysis: lazy CSR epsilon closures, sparse bitset subset
+    construction, single-sweep partition refinement, sparse sweep-line DFA
+    difference, linear literal matching, and single-pass literal DFA
+    construction (3.0× faster `large-runtime` compilation).
+  - Rust Wasm engine & SIMD island parser: `opt-level = 3`, `.bss`-resolved
+    guard-free accept specs, specialized ASCII lexer fast paths, SIMD128
+    nibble-LUT self-loop skipping, hoisted island analysis with `v128` record
+    compaction, and 8-token / paired-LUT 16-token SIMD island validation (up to
+    3.1 Gtok/s, 2.5–2.8× faster).
+  - Host Wasm runtime: direct plain token records, monomorphic
+    `ExternalRuleCursor`, unchecked snapshot slicing, and binary-searched
+    incremental chunk updates (2.1–5.9× faster first token/cursor passes).
+  - WebGPU & CPU frontend: `u8`/`u16` bit-packed transposed DFA tables in LDS
+    and coalesced `pass_x` tile output buffering (1.76–1.83× faster
+    `pass_x_sweep`), zero-copy `ingestResident` without synchronous
+    `onSubmittedWorkDone()` stalls (9.6–17.5× faster resident return),
+    island-only transitions, ping-pong early-exit watermarks, 16-hop root chain
+    jumping, 4-items-per-thread scans, multi-level delimiter tree reduction, and
+    a `FIRST`-pruned flat typed-array CPU frontend oracle (12.5–19.5× faster).
+
 - Resolve lexer specification bindings once when decoding runtime metadata.
   First cursor span reads measure 4–8% faster, and larger first text and field
   passes improve by 6%, while the loader shrinks by 1,079 bytes. See

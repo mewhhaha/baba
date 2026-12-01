@@ -66,6 +66,28 @@ export function createRuntimeLexerPlan(
     ContextualTrailingContextPlan
   > = new Map(),
 ): LexerPlan {
+  const states: LexerStatePlan[] = new Array<LexerStatePlan>(dfa.states.length);
+  for (let i = 0; i < dfa.states.length; i++) {
+    const state = dfa.states[i];
+    const sourceTransitions = state.transitions;
+    const transitions: LexerTransitionPlan[] = new Array<LexerTransitionPlan>(
+      sourceTransitions.length,
+    );
+    for (let t = 0; t < sourceTransitions.length; t++) {
+      const transition = sourceTransitions[t];
+      transitions[t] = {
+        start: transition.start,
+        end: transition.end,
+        target: transition.target,
+      };
+    }
+    states[i] = {
+      id: state.id,
+      transitions,
+      accepts: [...state.accepts],
+      selectedAccept: state.selectedAccept,
+    };
+  }
   return {
     unicodeSemantics: RUNTIME_UNICODE_SEMANTICS,
     startState: dfa.start,
@@ -74,16 +96,7 @@ export function createRuntimeLexerPlan(
       bnf,
       trailingContextByTokenId,
     ),
-    states: dfa.states.map((state) => ({
-      id: state.id,
-      transitions: state.transitions.map((transition) => ({
-        start: transition.start,
-        end: transition.end,
-        target: transition.target,
-      })),
-      accepts: [...state.accepts],
-      selectedAccept: state.selectedAccept,
-    })),
+    states,
   };
 }
 
@@ -95,6 +108,22 @@ function lexerSpecifications(
     ContextualTrailingContextPlan
   >,
 ): LexerSpecificationPlan[] {
+  const tokenTerminalIds = new Map<number, number>();
+  const literalTerminalIds = new Map<number, number>();
+  for (let i = 0; i < bnf.terminals.length; i++) {
+    const terminal = bnf.terminals[i];
+    if (terminal.kind === "named" && terminal.tokenId !== undefined) {
+      if (!tokenTerminalIds.has(terminal.tokenId)) {
+        tokenTerminalIds.set(terminal.tokenId, terminal.id);
+      }
+    } else if (
+      terminal.kind === "literal" && terminal.literalId !== undefined
+    ) {
+      if (!literalTerminalIds.has(terminal.literalId)) {
+        literalTerminalIds.set(terminal.literalId, terminal.id);
+      }
+    }
+  }
   const specifications: LexerSpecificationPlan[] = [];
   for (const token of analyzed.tokens) {
     if (
@@ -115,7 +144,10 @@ function lexerSpecifications(
     let terminalId: number | null = null;
     let channel: "main" | "trivia" = "trivia";
     if (token.kind !== "skip") {
-      terminalId = terminalIdForToken(bnf, token.id);
+      const found = tokenTerminalIds.get(token.id);
+      if (found !== undefined) {
+        terminalId = found;
+      }
       channel = "main";
     }
     specifications.push({
@@ -133,11 +165,15 @@ function lexerSpecifications(
   }
   for (const literal of analyzed.literals) {
     if (!analyzed.reachableLiterals.has(literal.id)) continue;
+    const terminalId = literalTerminalIds.get(literal.id);
+    if (terminalId === undefined) {
+      throw new Error(`No terminal found for literal ${literal.id}.`);
+    }
     specifications.push({
       id: specifications.length,
       type: "literal",
       literalId: literal.id,
-      terminalId: terminalIdForLiteral(bnf, literal.id),
+      terminalId,
       channel: "main",
       priority: 0,
       order: literal.sourceOrder,
@@ -147,25 +183,4 @@ function lexerSpecifications(
     });
   }
   return specifications;
-}
-
-function terminalIdForToken(
-  bnf: BnfGrammar,
-  tokenId: number,
-): number | null {
-  const terminal = bnf.terminals.find((candidate) =>
-    candidate.kind === "named" && candidate.tokenId === tokenId
-  );
-  if (terminal === undefined) return null;
-  return terminal.id;
-}
-
-function terminalIdForLiteral(bnf: BnfGrammar, literalId: number): number {
-  const terminal = bnf.terminals.find((candidate) =>
-    candidate.kind === "literal" && candidate.literalId === literalId
-  );
-  if (terminal === undefined) {
-    throw new Error(`No terminal found for literal ${literalId}.`);
-  }
-  return terminal.id;
 }

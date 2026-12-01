@@ -104,12 +104,11 @@ export interface LexerPlanTables {
   readonly guardDiagnostics: readonly string[];
 }
 
-function headerI32(bytes: Uint8Array, headerIndex: number): number {
+function headerI32(view: DataView, headerIndex: number): number {
   if (headerIndex < 0 || headerIndex >= CORE_PLAN_HEADER_I32_COUNT) {
     throw new Error(`Plan header index ${headerIndex} is out of range.`);
   }
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    .getInt32(headerIndex * 4, true);
+  return view.getInt32(headerIndex * 4, true);
 }
 
 function decodeCompactOffset(encoded: number, name: string): CompactSection {
@@ -126,29 +125,38 @@ function decodeCompactOffset(encoded: number, name: string): CompactSection {
 }
 
 function readRowValue(
-  bytes: Uint8Array,
+  view: DataView,
   section: CompactSection,
   index: number,
 ): number {
   const byteOffset = section.offset + index * section.cellBytes;
-  if (byteOffset + section.cellBytes > bytes.byteLength) {
+  if (byteOffset + section.cellBytes > view.byteLength) {
     throw new Error(`Plan row read at ${byteOffset} is out of bounds.`);
   }
-  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (section.cellBytes === 2) {
-    return data.getUint16(byteOffset, true);
+    return view.getUint16(byteOffset, true);
   }
-  return data.getInt32(byteOffset, true);
+  return view.getInt32(byteOffset, true);
 }
 
 function readRows(
-  bytes: Uint8Array,
+  view: DataView,
   section: CompactSection,
   count: number,
 ): Int32Array {
   const out = new Int32Array(count);
+  const offset = section.offset;
+  if (offset + count * section.cellBytes > view.byteLength) {
+    throw new Error(`Plan row read at ${offset} is out of bounds.`);
+  }
+  if (section.cellBytes === 2) {
+    for (let index = 0; index < count; index += 1) {
+      out[index] = view.getUint16(offset + index * 2, true);
+    }
+    return out;
+  }
   for (let index = 0; index < count; index += 1) {
-    out[index] = readRowValue(bytes, section, index);
+    out[index] = view.getInt32(offset + index * 4, true);
   }
   return out;
 }
@@ -179,7 +187,7 @@ function readPlainI32Array(
 }
 
 function readAsciiTransitions(
-  bytes: Uint8Array,
+  view: DataView,
   encoded: number,
   stateCount: number,
 ): Int32Array | null {
@@ -201,21 +209,18 @@ function readAsciiTransitions(
     throw new Error(`Plan ASCII transition offset ${offset} is invalid.`);
   }
   const length = stateCount * ASCII_CLASS_LIMIT;
-  if (offset + length * cellBytes > bytes.byteLength) {
+  if (offset + length * cellBytes > view.byteLength) {
     throw new Error("Plan ASCII transitions run past the end of the plan.");
   }
-  const view = new DataView(
-    bytes.buffer,
-    bytes.byteOffset,
-    bytes.byteLength,
-  );
   const transitions = new Int32Array(length);
-  for (let index = 0; index < length; index += 1) {
-    if (cellBytes === 2) {
-      transitions[index] = view.getInt16(offset + index * cellBytes, true);
-    } else {
-      transitions[index] = view.getInt32(offset + index * cellBytes, true);
+  if (cellBytes === 2) {
+    for (let index = 0; index < length; index += 1) {
+      transitions[index] = view.getInt16(offset + index * 2, true);
     }
+    return transitions;
+  }
+  for (let index = 0; index < length; index += 1) {
+    transitions[index] = view.getInt32(offset + index * 4, true);
   }
   return transitions;
 }
@@ -224,15 +229,20 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
   // Validates magic + versions and throws on mismatch. This is the guard that
   // keeps the duplicated header constants below honest.
   inspectCombinedWasmParserPlan(planBytes);
+  const view = new DataView(
+    planBytes.buffer,
+    planBytes.byteOffset,
+    planBytes.byteLength,
+  );
 
-  const formatVersion = headerI32(planBytes, CORE_HEADER_FORMAT_VERSION);
+  const formatVersion = headerI32(view, CORE_HEADER_FORMAT_VERSION);
   if (formatVersion !== WASM_CORE_PLAN_FORMAT_VERSION) {
     throw new Error(
       `Unsupported core plan format version ${formatVersion}; this experiment pins ${WASM_CORE_PLAN_FORMAT_VERSION}.`,
     );
   }
   const parserPlanVersion = headerI32(
-    planBytes,
+    view,
     CORE_HEADER_PARSER_PLAN_VERSION,
   );
   if (parserPlanVersion !== PARSER_PLAN_VERSION) {
@@ -241,17 +251,17 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
     );
   }
 
-  const stateCount = headerI32(planBytes, CORE_HEADER_DFA_STATE_COUNT);
+  const stateCount = headerI32(view, CORE_HEADER_DFA_STATE_COUNT);
   if (stateCount <= 0) {
     throw new Error(`Plan reports ${stateCount} lexer DFA states.`);
   }
-  const specCount = headerI32(planBytes, CORE_HEADER_SPEC_COUNT);
+  const specCount = headerI32(view, CORE_HEADER_SPEC_COUNT);
   if (specCount <= 0) {
     throw new Error(`Plan reports ${specCount} lexer specifications.`);
   }
   const asciiTransitions = readAsciiTransitions(
-    planBytes,
-    headerI32(planBytes, CORE_HEADER_ASCII_TRANSITIONS),
+    view,
+    headerI32(view, CORE_HEADER_ASCII_TRANSITIONS),
     stateCount,
   );
   if (asciiTransitions !== null) {
@@ -269,18 +279,18 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
   // always a plain i32 offset. Mixing these up produces a garbage offset rather
   // than an error, so they are handled separately and explicitly.
   const transitionRowSection = decodeCompactOffset(
-    headerI32(planBytes, CORE_HEADER_TRANSITION_ROWS),
+    headerI32(view, CORE_HEADER_TRANSITION_ROWS),
     "lexer transition rows",
   );
   const transitionRows = readRows(
-    planBytes,
+    view,
     transitionRowSection,
     stateCount + 1,
   );
   const transitionCount = transitionRows[stateCount];
   const transitions = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_TRANSITIONS),
+    headerI32(view, CORE_HEADER_TRANSITIONS),
     transitionCount * 3,
     "lexer transitions",
   );
@@ -307,43 +317,43 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
   }
 
   const acceptRowSection = decodeCompactOffset(
-    headerI32(planBytes, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
+    headerI32(view, CORE_HEADER_ACCEPT_CANDIDATE_ROWS),
     "lexer accept candidate rows",
   );
-  const acceptRows = readRows(planBytes, acceptRowSection, stateCount + 1);
+  const acceptRows = readRows(view, acceptRowSection, stateCount + 1);
   const acceptCandidateCount = acceptRows[stateCount];
   const acceptCandidates = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_ACCEPT_CANDIDATES),
+    headerI32(view, CORE_HEADER_ACCEPT_CANDIDATES),
     acceptCandidateCount,
     "lexer accept candidates",
   );
 
   const specFlags = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_SPEC_FLAGS),
+    headerI32(view, CORE_HEADER_SPEC_FLAGS),
     specCount,
     "lexer spec flags",
   );
   const specFollowStarts = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_SPEC_FOLLOW_STARTS),
+    headerI32(view, CORE_HEADER_SPEC_FOLLOW_STARTS),
     specCount,
     "lexer spec follow starts",
   );
   const specNotFollowStarts = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_SPEC_NOT_FOLLOW_STARTS),
+    headerI32(view, CORE_HEADER_SPEC_NOT_FOLLOW_STARTS),
     specCount,
     "lexer spec not-follow starts",
   );
-  const guardStateCount = headerI32(planBytes, CORE_HEADER_GUARD_STATE_COUNT);
+  const guardStateCount = headerI32(view, CORE_HEADER_GUARD_STATE_COUNT);
   const specWordRowSection = decodeCompactOffset(
-    headerI32(planBytes, CORE_HEADER_SPEC_WORD_ROWS),
+    headerI32(view, CORE_HEADER_SPEC_WORD_ROWS),
     "lexer spec word rows",
   );
   const excludedWordCount = readRowValue(
-    planBytes,
+    view,
     specWordRowSection,
     specCount,
   );
@@ -394,30 +404,30 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
     }
   }
 
-  const startState = headerI32(planBytes, CORE_HEADER_DFA_START_STATE);
+  const startState = headerI32(view, CORE_HEADER_DFA_START_STATE);
   if (startState < 0 || startState >= stateCount) {
     throw new Error(
       `Plan DFA start state ${startState} is outside [0, ${stateCount}).`,
     );
   }
 
-  const classCount = headerI32(planBytes, CORE_HEADER_ALPHABET_CLASS_COUNT);
+  const classCount = headerI32(view, CORE_HEADER_ALPHABET_CLASS_COUNT);
   if (classCount <= 0) {
     throw new Error(`Plan reports ${classCount} alphabet classes.`);
   }
   const asciiClass = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_ALPHABET_ASCII_CLASSES),
+    headerI32(view, CORE_HEADER_ALPHABET_ASCII_CLASSES),
     ASCII_CLASS_LIMIT,
     "alphabet ASCII classes",
   );
-  const rangeCount = headerI32(planBytes, CORE_HEADER_ALPHABET_RANGE_COUNT);
+  const rangeCount = headerI32(view, CORE_HEADER_ALPHABET_RANGE_COUNT);
   if (rangeCount <= 0) {
     throw new Error(`Plan reports ${rangeCount} alphabet ranges.`);
   }
   const rangeWords = readPlainI32Array(
     planBytes,
-    headerI32(planBytes, CORE_HEADER_ALPHABET_RANGES),
+    headerI32(view, CORE_HEADER_ALPHABET_RANGES),
     rangeCount * 3,
     "alphabet ranges",
   );

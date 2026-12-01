@@ -10,6 +10,6 @@ crate-type = ["cdylib"]
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = 2
+opt-level = 3
 panic = "abort"
 strip = true

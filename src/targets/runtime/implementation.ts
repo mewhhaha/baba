@@ -23,7 +23,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/compact_plan_binary.ts",
       role: "compact-runtime-metadata-codec",
-      hash: "fnv1a64:73106fa1e6dec290",
+      hash: "fnv1a64:fabbb39889b5eaac",
     },
     {
       path: "src/targets/runtime/parser_plan_contract.ts",
@@ -33,12 +33,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/wasm_plan.ts",
       role: "combined-wasm-parser-plan-format",
-      hash: "fnv1a64:e3bbbf5abccdbcf9",
+      hash: "fnv1a64:df6040d894fb48fd",
     },
     {
       path: "src/runtime/generated_wasm.ts",
       role: "generated-wasm-parser-loader",
-      hash: "fnv1a64:98a4c1aa26807bbe",
+      hash: "fnv1a64:c4883b232949c5c6",
     },
     {
       path: "src/runtime/island_parser.ts",
@@ -58,7 +58,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/island_parser_wasm_bytes.ts",
       role: "island-parser-embedded-bytes",
-      hash: "fnv1a64:1108930ae1512602",
+      hash: "fnv1a64:d125af6abd28024d",
     },
     {
       path: "src/targets/runtime/diagnostic_codes.ts",
@@ -73,22 +73,22 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/wasm_core_runtime.ts",
       role: "wasm-core-runtime",
-      hash: "fnv1a64:1f59f6434e143011",
+      hash: "fnv1a64:cecf4594dd7f26c4",
     },
     {
       path: "scripts/build_wasm_engine.ts",
       role: "wasm-core-runtime-build-script",
-      hash: "fnv1a64:0e3f0c814ca30bd8",
+      hash: "fnv1a64:bdb37e21110be8cf",
     },
     {
       path: "scripts/build_island_parser.ts",
       role: "island-parser-build-script",
-      hash: "fnv1a64:b0cd2fc4023c7894",
+      hash: "fnv1a64:075835d8298918a3",
     },
     {
       path: "src/targets/runtime/wasm_engine_rs/Cargo.toml",
       role: "wasm-core-runtime-rust-manifest",
-      hash: "fnv1a64:9d747b0a9befa263",
+      hash: "fnv1a64:86e72e82729abd58",
     },
     {
       path: "src/targets/runtime/wasm_engine_rs/Cargo.lock",
@@ -103,12 +103,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/wasm_engine_rs/src/lib.rs",
       role: "wasm-core-runtime-rust-source",
-      hash: "fnv1a64:90c1d49ab29799e4",
+      hash: "fnv1a64:1cc41646adff0f94",
     },
     {
       path: "src/targets/runtime/wasm_core_runtime_bytes.ts",
       role: "wasm-core-runtime-embedded-bytes",
-      hash: "fnv1a64:421cd628c793ce33",
+      hash: "fnv1a64:08f36243ddf86c2f",
     },
     {
       path: "src/targets/runtime/island_parser_rs/Cargo.toml",
@@ -128,7 +128,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/island_parser_rs/src/lib.rs",
       role: "island-parser-rust-source",
-      hash: "fnv1a64:67237226793bd205",
+      hash: "fnv1a64:587a284ea2b08d5c",
     },
     {
       path: "src/targets/runtime/provenance.ts",
@@ -137,7 +137,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     },
   ] as const;
 
-export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:e775ad4203ba74f9" as const;
+export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:d6dcd311fb714ee1" as const;
 
 export const RUNTIME_IMPLEMENTATION_METADATA: RuntimeImplementationMetadata = {
   format: RUNTIME_IMPLEMENTATION_FORMAT,

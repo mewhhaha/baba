@@ -597,43 +597,148 @@ interface SemanticDefinition {
   readonly symbol: number;
 }
 
+interface PreparedSemanticPlan {
+  readonly defineFieldByRule: Int32Array;
+  readonly referenceFieldByRule: Int32Array;
+  readonly repeatLimitFieldByRule: Int32Array;
+  readonly hasDefine: boolean;
+  readonly hasReference: boolean;
+  readonly hasRepeatLimit: boolean;
+  readonly primitiveNames: ReadonlySet<string>;
+}
+
+const PREPARED_SEMANTIC_PLANS = new WeakMap<
+  GpuFrontendPlan,
+  PreparedSemanticPlan
+>();
+
+function getPreparedSemanticPlan(plan: GpuFrontendPlan): PreparedSemanticPlan {
+  const cached = PREPARED_SEMANTIC_PLANS.get(plan);
+  if (cached !== undefined) {
+    return cached;
+  }
+  let maxRuleId = -1;
+  for (let index = 0; index < plan.semanticRecipes.length; index += 1) {
+    const ruleId = plan.semanticRecipes[index].ruleId;
+    if (ruleId > maxRuleId) {
+      maxRuleId = ruleId;
+    }
+  }
+  const length = maxRuleId + 1;
+  const defineFieldByRule = new Int32Array(length);
+  defineFieldByRule.fill(-1);
+  const referenceFieldByRule = new Int32Array(length);
+  referenceFieldByRule.fill(-1);
+  const repeatLimitFieldByRule = new Int32Array(length);
+  repeatLimitFieldByRule.fill(-1);
+
+  for (let index = 0; index < plan.semanticRecipes.length; index += 1) {
+    const recipe = plan.semanticRecipes[index];
+    const ruleId = recipe.ruleId;
+    if (ruleId < 0) {
+      continue;
+    }
+    defineFieldByRule[ruleId] = -1;
+    referenceFieldByRule[ruleId] = -1;
+    repeatLimitFieldByRule[ruleId] = -1;
+    if (recipe.opcode === "define") {
+      for (let f = 0; f < recipe.fields.length; f += 1) {
+        const field = recipe.fields[f];
+        if (field.target === "binder" || field.target === "name") {
+          defineFieldByRule[ruleId] = field.field;
+          break;
+        }
+      }
+    } else if (recipe.opcode === "reference") {
+      for (let f = 0; f < recipe.fields.length; f += 1) {
+        const field = recipe.fields[f];
+        if (field.target === "name" || field.target === "reference") {
+          referenceFieldByRule[ruleId] = field.field;
+          break;
+        }
+      }
+    } else if (recipe.opcode === "repeat-limit") {
+      for (let f = 0; f < recipe.fields.length; f += 1) {
+        const field = recipe.fields[f];
+        if (field.target === "count") {
+          repeatLimitFieldByRule[ruleId] = field.field;
+          break;
+        }
+      }
+    }
+  }
+
+  let hasDefine = false;
+  let hasReference = false;
+  let hasRepeatLimit = false;
+  for (let ruleId = 0; ruleId < length; ruleId += 1) {
+    if (defineFieldByRule[ruleId] >= 0) {
+      hasDefine = true;
+    }
+    if (referenceFieldByRule[ruleId] >= 0) {
+      hasReference = true;
+    }
+    if (repeatLimitFieldByRule[ruleId] >= 0) {
+      hasRepeatLimit = true;
+    }
+  }
+
+  const primitiveNames = new Set<string>();
+  for (let index = 0; index < plan.primitives.length; index += 1) {
+    primitiveNames.add(plan.primitives[index].source);
+  }
+  const prepared: PreparedSemanticPlan = {
+    defineFieldByRule,
+    referenceFieldByRule,
+    repeatLimitFieldByRule,
+    hasDefine,
+    hasReference,
+    hasRepeatLimit,
+    primitiveNames,
+  };
+  PREPARED_SEMANTIC_PLANS.set(plan, prepared);
+  return prepared;
+}
+
 export function executeCompactSemanticRecipes(
   program: CompactFrontendProgram,
   plan: GpuFrontendPlan,
   source: string,
   diagnostics: RawDiagnostic[],
 ): Int32Array {
-  const recipeByRule = new Map(
-    plan.semanticRecipes.map((recipe) => [recipe.ruleId, recipe]),
-  );
+  const prepared = getPreparedSemanticPlan(plan);
+  const nodes = program.nodes;
+  const tokens = program.tokens;
+  const edges = program.edges;
+  const nodeCount = nodes.length / NODE_WORDS;
+  const ruleLimit = prepared.defineFieldByRule.length;
+
   const definitions: SemanticDefinition[] = [];
   const definitionByName = new Map<string, number>();
   const symbolWords: number[] = [];
-  const nodeCount = program.nodes.length / NODE_WORDS;
-  if (plan.semanticRecipes.some((recipe) => recipe.opcode === "define")) {
-    for (let nodeId = 0; nodeId < nodeCount; nodeId += 1) {
-      const nodeOffset = nodeId * NODE_WORDS;
-      const recipe = recipeByRule.get(program.nodes[nodeOffset]);
-      if (recipe?.opcode !== "define") {
+
+  if (prepared.hasDefine) {
+    const defineFieldByRule = prepared.defineFieldByRule;
+    for (
+      let nodeId = 0, nodeOffset = 0;
+      nodeId < nodeCount;
+      nodeId += 1, nodeOffset += NODE_WORDS
+    ) {
+      const ruleId = nodes[nodeOffset];
+      if (ruleId < 0 || ruleId >= ruleLimit) {
         continue;
       }
-      const nameField = recipe.fields.find((field) =>
-        field.target === "binder" || field.target === "name"
-      );
-      if (nameField === undefined) {
+      const field = defineFieldByRule[ruleId];
+      if (field < 0) {
         continue;
       }
-      const tokenIndex = compactTokenForField(
-        program,
-        nodeId,
-        nameField.field,
-      );
-      if (tokenIndex === undefined) {
+      const tokenIndex = compactTokenForField(nodes, edges, nodeOffset, field);
+      if (tokenIndex < 0) {
         continue;
       }
       const tokenOffset = tokenIndex * TOKEN_WORDS;
-      const tokenStart = program.tokens[tokenOffset + 1];
-      const tokenEnd = program.tokens[tokenOffset + 2];
+      const tokenStart = tokens[tokenOffset + 1];
+      const tokenEnd = tokens[tokenOffset + 2];
       const name = source.slice(tokenStart, tokenEnd);
       const previous = definitionByName.get(name);
       if (previous !== undefined) {
@@ -650,8 +755,8 @@ export function executeCompactSemanticRecipes(
       const symbol = definitions.length;
       definitionByName.set(name, symbol);
       definitions.push({
-        start: program.nodes[nodeOffset + 2],
-        end: program.nodes[nodeOffset + 3],
+        start: nodes[nodeOffset + 2],
+        end: nodes[nodeOffset + 3],
         nodeId,
         symbol,
       });
@@ -659,11 +764,13 @@ export function executeCompactSemanticRecipes(
     }
   }
 
-  const primitiveNames = new Set(
-    plan.primitives.map((primitive) => primitive.source),
+  const referencesByDefinition: (number[] | undefined)[] = new Array(
+    definitions.length,
   );
-  const referencesByDefinition = new Map<number, number[]>();
-  if (plan.semanticRecipes.some((recipe) => recipe.opcode === "reference")) {
+  let hasReferences = false;
+  if (prepared.hasReference) {
+    const referenceFieldByRule = prepared.referenceFieldByRule;
+    const primitiveNames = prepared.primitiveNames;
     let orderedDefinitionSpans = true;
     for (let index = 1; index < definitions.length; index += 1) {
       if (definitions[index].start < definitions[index - 1].end) {
@@ -671,29 +778,26 @@ export function executeCompactSemanticRecipes(
         break;
       }
     }
-    for (let nodeId = 0; nodeId < nodeCount; nodeId += 1) {
-      const nodeOffset = nodeId * NODE_WORDS;
-      const recipe = recipeByRule.get(program.nodes[nodeOffset]);
-      if (recipe?.opcode !== "reference") {
+    for (
+      let nodeId = 0, nodeOffset = 0;
+      nodeId < nodeCount;
+      nodeId += 1, nodeOffset += NODE_WORDS
+    ) {
+      const ruleId = nodes[nodeOffset];
+      if (ruleId < 0 || ruleId >= ruleLimit) {
         continue;
       }
-      const nameField = recipe.fields.find((field) =>
-        field.target === "name" || field.target === "reference"
-      );
-      if (nameField === undefined) {
+      const field = referenceFieldByRule[ruleId];
+      if (field < 0) {
         continue;
       }
-      const tokenIndex = compactTokenForField(
-        program,
-        nodeId,
-        nameField.field,
-      );
-      if (tokenIndex === undefined) {
+      const tokenIndex = compactTokenForField(nodes, edges, nodeOffset, field);
+      if (tokenIndex < 0) {
         continue;
       }
       const tokenOffset = tokenIndex * TOKEN_WORDS;
-      const tokenStart = program.tokens[tokenOffset + 1];
-      const tokenEnd = program.tokens[tokenOffset + 2];
+      const tokenStart = tokens[tokenOffset + 1];
+      const tokenEnd = tokens[tokenOffset + 2];
       const name = source.slice(tokenStart, tokenEnd);
       const target = definitionByName.get(name);
       if (target === undefined) {
@@ -709,8 +813,8 @@ export function executeCompactSemanticRecipes(
         }
         continue;
       }
-      const nodeStart = program.nodes[nodeOffset + 2];
-      const nodeEnd = program.nodes[nodeOffset + 3];
+      const nodeStart = nodes[nodeOffset + 2];
+      const nodeEnd = nodes[nodeOffset + 3];
       let owner: SemanticDefinition | undefined;
       if (orderedDefinitionSpans) {
         // The first end covering the reference preserves definition-order
@@ -718,7 +822,7 @@ export function executeCompactSemanticRecipes(
         let low = 0;
         let high = definitions.length;
         while (low < high) {
-          const middle = low + Math.floor((high - low) / 2);
+          const middle = (low + high) >>> 1;
           if (definitions[middle].end < nodeEnd) {
             low = middle + 1;
           } else {
@@ -729,52 +833,65 @@ export function executeCompactSemanticRecipes(
           owner = definitions[low];
         }
       } else {
-        owner = definitions.find((definition) =>
-          nodeStart >= definition.start && nodeEnd <= definition.end
-        );
+        for (let defIndex = 0; defIndex < definitions.length; defIndex += 1) {
+          const definition = definitions[defIndex];
+          if (nodeStart >= definition.start && nodeEnd <= definition.end) {
+            owner = definition;
+            break;
+          }
+        }
       }
       if (owner === undefined) {
         continue;
       }
-      const references = referencesByDefinition.get(owner.symbol);
+      hasReferences = true;
+      const references = referencesByDefinition[owner.symbol];
       if (references === undefined) {
-        referencesByDefinition.set(owner.symbol, [target]);
+        referencesByDefinition[owner.symbol] = [target];
       } else {
         references.push(target);
       }
     }
   }
 
-  reportReferenceCycles(
-    definitions,
-    referencesByDefinition,
-    diagnostics,
-  );
+  if (hasReferences) {
+    reportReferenceCycles(
+      definitions,
+      referencesByDefinition,
+      diagnostics,
+    );
+  }
 
-  const tokenCount = program.tokens.length / TOKEN_WORDS;
-  for (let tokenIndex = 0; tokenIndex < tokenCount; tokenIndex += 1) {
-    const tokenOffset = tokenIndex * TOKEN_WORDS;
-    const tokenStart = program.tokens[tokenOffset + 1];
-    const tokenEnd = program.tokens[tokenOffset + 2];
+  const tokenCount = tokens.length / TOKEN_WORDS;
+  for (
+    let tokenIndex = 0, tokenOffset = 0;
+    tokenIndex < tokenCount;
+    tokenIndex += 1, tokenOffset += TOKEN_WORDS
+  ) {
+    const tokenStart = tokens[tokenOffset + 1];
+    const tokenEnd = tokens[tokenOffset + 2];
+    const spanLength = tokenEnd - tokenStart;
     // No decimal spelling below ten units can exceed the signed i32 bounds.
-    if (tokenEnd - tokenStart < 10) {
+    if (spanLength < 10) {
+      continue;
+    }
+    const firstCode = source.charCodeAt(tokenStart);
+    let digits = spanLength;
+    if (firstCode === 45) {
+      digits -= 1;
+      if (digits < 10) {
+        continue;
+      }
+    } else if (firstCode < 48 || firstCode > 57) {
       continue;
     }
     if (!isDecimalIntegerSpan(source, tokenStart, tokenEnd)) {
       continue;
     }
-    let digits = tokenEnd - tokenStart;
-    if (source.charCodeAt(tokenStart) === 45) {
-      digits -= 1;
-    }
-    // Every validated decimal magnitude below ten digits fits in signed i32.
-    if (digits < 10) {
-      continue;
-    }
     const integer = BigInt(source.slice(tokenStart, tokenEnd));
     const isI32MinimumMagnitude = integer === 2147483648n &&
       tokenStart > 0 &&
-      source[tokenStart - 1] === "-";
+      source.charCodeAt(tokenStart - 1) === 45;
     if (
       integer < -2147483648n ||
       (integer > 2147483647n && !isI32MinimumMagnitude)
@@ -790,30 +907,28 @@ export function executeCompactSemanticRecipes(
     }
   }
 
-  if (plan.semanticRecipes.some((recipe) => recipe.opcode === "repeat-limit")) {
-    for (let nodeId = 0; nodeId < nodeCount; nodeId += 1) {
-      const nodeOffset = nodeId * NODE_WORDS;
-      const recipe = recipeByRule.get(program.nodes[nodeOffset]);
-      if (recipe?.opcode !== "repeat-limit") {
+  if (prepared.hasRepeatLimit) {
+    const repeatLimitFieldByRule = prepared.repeatLimitFieldByRule;
+    for (
+      let nodeId = 0, nodeOffset = 0;
+      nodeId < nodeCount;
+      nodeId += 1, nodeOffset += NODE_WORDS
+    ) {
+      const ruleId = nodes[nodeOffset];
+      if (ruleId < 0 || ruleId >= ruleLimit) {
         continue;
       }
-      const countField = recipe.fields.find((field) =>
-        field.target === "count"
-      );
-      if (countField === undefined) {
+      const field = repeatLimitFieldByRule[ruleId];
+      if (field < 0) {
         continue;
       }
-      const tokenIndex = compactTokenForField(
-        program,
-        nodeId,
-        countField.field,
-      );
-      if (tokenIndex === undefined) {
+      const tokenIndex = compactTokenForField(nodes, edges, nodeOffset, field);
+      if (tokenIndex < 0) {
         continue;
       }
       const tokenOffset = tokenIndex * TOKEN_WORDS;
-      const tokenStart = program.tokens[tokenOffset + 1];
-      const tokenEnd = program.tokens[tokenOffset + 2];
+      const tokenStart = tokens[tokenOffset + 1];
+      const tokenEnd = tokens[tokenOffset + 2];
       const count = BigInt(source.slice(tokenStart, tokenEnd));
       if (count < 0n || count > 1_000_000n) {
         diagnostics.push({
@@ -832,23 +947,26 @@ export function executeCompactSemanticRecipes(
 }
 
 function compactTokenForField(
-  program: CompactFrontendProgram,
-  nodeId: number,
+  nodes: Int32Array,
+  edges: Int32Array,
+  nodeOffset: number,
   field: number,
-): number | undefined {
-  const nodeOffset = nodeId * NODE_WORDS;
-  const edgeStart = program.nodes[nodeOffset + 4];
-  const edgeCount = program.nodes[nodeOffset + 5];
-  for (let ordinal = 0; ordinal < edgeCount; ordinal += 1) {
-    const edgeOffset = (edgeStart + ordinal) * EDGE_WORDS;
+): number {
+  const edgeStart = nodes[nodeOffset + 4];
+  const edgeEnd = edgeStart + nodes[nodeOffset + 5];
+  for (
+    let edgeOffset = edgeStart * EDGE_WORDS, limit = edgeEnd * EDGE_WORDS;
+    edgeOffset < limit;
+    edgeOffset += EDGE_WORDS
+  ) {
     if (
-      program.edges[edgeOffset] === field &&
-      program.edges[edgeOffset + 2] === 0
+      edges[edgeOffset] === field &&
+      edges[edgeOffset + 2] === 0
     ) {
-      return program.edges[edgeOffset + 3];
+      return edges[edgeOffset + 3];
     }
   }
-  return undefined;
+  return -1;
 }
 
 function isDecimalIntegerSpan(
@@ -878,18 +996,17 @@ function isDecimalIntegerSpan(
 
 function reportReferenceCycles(
   definitions: readonly SemanticDefinition[],
-  referencesByDefinition: ReadonlyMap<number, readonly number[]>,
+  referencesByDefinition: readonly (readonly number[] | undefined)[],
   diagnostics: RawDiagnostic[],
 ): void {
-  const complete = new Set<number>();
-  const active = new Set<number>();
-  const reported = new Set<number>();
+  const states = new Uint8Array(definitions.length);
   const visit = (symbol: number): void => {
-    if (complete.has(symbol)) {
+    const state = states[symbol];
+    if ((state & 2) !== 0) {
       return;
     }
-    if (active.has(symbol)) {
-      if (!reported.has(symbol)) {
+    if ((state & 1) !== 0) {
+      if ((state & 4) === 0) {
         const definition = definitions[symbol];
         diagnostics.push({
           code: DIAGNOSTIC_REFERENCE_CYCLE,
@@ -899,24 +1016,20 @@ function reportReferenceCycles(
           parameter0: symbol,
           parameter1: 0,
         });
-        reported.add(symbol);
+        states[symbol] = state | 4;
       }
       return;
     }
-    active.add(symbol);
-    const references = referencesByDefinition.get(symbol);
-    if (references === undefined) {
-      active.delete(symbol);
-      complete.add(symbol);
-      return;
+    states[symbol] = state | 1;
+    const references = referencesByDefinition[symbol];
+    if (references !== undefined) {
+      for (let index = 0; index < references.length; index += 1) {
+        visit(references[index]);
+      }
     }
-    for (const target of references) {
-      visit(target);
-    }
-    active.delete(symbol);
-    complete.add(symbol);
+    states[symbol] = (states[symbol] & ~1) | 2;
   };
-  for (const definition of definitions) {
-    visit(definition.symbol);
+  for (let index = 0; index < definitions.length; index += 1) {
+    visit(definitions[index].symbol);
   }
 }

@@ -377,6 +377,8 @@ export class WebGpuLexer {
   #bufferGeneration = 0;
   #lexInFlight = false;
   #destroyed = false;
+  readonly #paramsScratch = new Uint32Array(13);
+  readonly #tailUnitScratch = new Uint32Array(1);
   readonly #ownsDevice: boolean;
   readonly #runtime: WebGpuRuntime | undefined;
 
@@ -1370,27 +1372,27 @@ export class WebGpuLexer {
         );
       }
       if ((n & 1) === 1) {
+        this.#tailUnitScratch[0] = units[n - 1];
         this.device.queue.writeBuffer(
           this.#src.buffer,
           wholeWords * 4,
-          new Uint32Array([units[n - 1]]),
+          this.#tailUnitScratch,
         );
       }
-      const params = new Uint32Array([
-        n,
-        numChunks,
-        numBlocks,
-        capacityRecords,
-        AUX_HEADER_U32,
-        AUX_HEADER_U32 + numChunksAlloc,
-        AUX_HEADER_U32 + 2 * numChunksAlloc,
-        numSeg,
-        segSumOff,
-        passXWorkgroups,
-        passZWorkgroups * PASS_Z_WORKGROUP,
-        passBWorkgroups,
-        passDfWorkgroups,
-      ]);
+      const params = this.#paramsScratch;
+      params[0] = n;
+      params[1] = numChunks;
+      params[2] = numBlocks;
+      params[3] = capacityRecords;
+      params[4] = AUX_HEADER_U32;
+      params[5] = AUX_HEADER_U32 + numChunksAlloc;
+      params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
+      params[7] = numSeg;
+      params[8] = segSumOff;
+      params[9] = passXWorkgroups;
+      params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
+      params[11] = passBWorkgroups;
+      params[12] = passDfWorkgroups;
       this.device.queue.writeBuffer(this.#paramsBuffer, 0, params);
 
       const bindGroup = this.#bindGroup;
@@ -1422,16 +1424,14 @@ export class WebGpuLexer {
             const pass = encoder.beginComputePass({
               label: "baba integrated lexer",
             });
-            for (const [stage, workgroups, pipelineKey] of dispatches) {
+            pass.setBindGroup(0, bindGroup);
+            for (const [, workgroups, pipelineKey] of dispatches) {
               const pipeline = this.#kernel.pipelines.get(pipelineKey);
               if (pipeline === undefined) {
                 throw new Error(`Missing compute pipeline ${pipelineKey}.`);
               }
-              pass.pushDebugGroup(stage);
               pass.setPipeline(pipeline);
-              pass.setBindGroup(0, bindGroup);
               pass.dispatchWorkgroups(workgroups);
-              pass.popDebugGroup();
             }
             pass.end();
             return;
@@ -1658,28 +1658,28 @@ export class WebGpuLexer {
         );
       }
       if ((n & 1) === 1) {
+        this.#tailUnitScratch[0] = units[n - 1];
         this.device.queue.writeBuffer(
           this.#src.buffer,
           wholeWords * 4,
-          new Uint32Array([units[n - 1]]),
+          this.#tailUnitScratch,
         );
       }
 
-      const params = new Uint32Array([
-        n,
-        numChunks,
-        numBlocks,
-        capacityRecords,
-        AUX_HEADER_U32,
-        AUX_HEADER_U32 + numChunksAlloc,
-        AUX_HEADER_U32 + 2 * numChunksAlloc,
-        numSeg,
-        segSumOff,
-        passXWorkgroups,
-        passZWorkgroups * PASS_Z_WORKGROUP,
-        passBWorkgroups,
-        passDfWorkgroups,
-      ]);
+      const params = this.#paramsScratch;
+      params[0] = n;
+      params[1] = numChunks;
+      params[2] = numBlocks;
+      params[3] = capacityRecords;
+      params[4] = AUX_HEADER_U32;
+      params[5] = AUX_HEADER_U32 + numChunksAlloc;
+      params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
+      params[7] = numSeg;
+      params[8] = segSumOff;
+      params[9] = passXWorkgroups;
+      params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
+      params[11] = passBWorkgroups;
+      params[12] = passDfWorkgroups;
       this.device.queue.writeBuffer(this.#paramsBuffer, 0, params);
       uploadEnd = performance.now();
 
@@ -1894,11 +1894,15 @@ export class WebGpuLexer {
         } else {
           records = new Int32Array(emitted * HOST_RECORD_I32_COUNT);
           let start = 0;
-          for (let index = 0; index < emitted; index += 1) {
-            const compactOffset = index * COMPACT_RECORD_U32_COUNT;
+          const compactLimit = emitted * COMPACT_RECORD_U32_COUNT;
+          for (
+            let compactOffset = 0, hostOffset = 0;
+            compactOffset < compactLimit;
+            compactOffset += COMPACT_RECORD_U32_COUNT,
+              hostOffset += HOST_RECORD_I32_COUNT
+          ) {
             const end = compactRecords[compactOffset];
             const packedSpecAndState = compactRecords[compactOffset + 1];
-            const hostOffset = index * HOST_RECORD_I32_COUNT;
             records[hostOffset] = (packedSpecAndState & 0xFFFF) - 1;
             records[hostOffset + 1] = start;
             records[hostOffset + 2] = end;

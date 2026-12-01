@@ -104,33 +104,6 @@ function buildPlanDataLayout(
   dfa: Dfa,
   metadata: WasmCoreRuntimeMetadata,
 ): PlanDataLayout {
-  const data = new Array(PLAN_HEADER_BYTES).fill(0);
-  const appendI32s = (values: readonly number[]): number => {
-    const offset = data.length;
-    for (const value of values) {
-      data.push(value & 0xff);
-      data.push((value >>> 8) & 0xff);
-      data.push((value >>> 16) & 0xff);
-      data.push((value >>> 24) & 0xff);
-    }
-    return offset;
-  };
-  const appendI16s = (values: readonly number[]): number => {
-    const offset = data.length;
-    for (const value of values) {
-      if (value < -32_768 || value > 32_767) {
-        throw new Error(
-          `Wasm lexer table i16 value ${value} is out of range.`,
-        );
-      }
-      data.push(value & 0xff);
-      data.push((value >>> 8) & 0xff);
-    }
-    while (data.length % 4 !== 0) {
-      data.push(0);
-    }
-    return offset;
-  };
   const fastSpecs: number[] = [];
   for (const state of dfa.states) {
     const configuredCandidates = metadata.acceptCandidates[state.id];
@@ -177,19 +150,7 @@ function buildPlanDataLayout(
     }
     fastSpecs.push(candidate);
   }
-  const fastSpecsOffset = appendI32s(fastSpecs);
   const asciiTransitions = buildAsciiTransitions(dfa);
-  let asciiTransitionsOffset: number | null = null;
-  let encodedAsciiTransitionsOffset = -1;
-  if (asciiTransitions !== null) {
-    if (asciiTransitions.cellBytes === 2) {
-      asciiTransitionsOffset = appendI16s(asciiTransitions.values);
-      encodedAsciiTransitionsOffset = encodeI16Offset(asciiTransitionsOffset);
-    } else {
-      asciiTransitionsOffset = appendI32s(asciiTransitions.values);
-      encodedAsciiTransitionsOffset = asciiTransitionsOffset;
-    }
-  }
   const transitionRows: number[] = [];
   const transitions: number[] = [];
   for (const state of dfa.states) {
@@ -208,8 +169,6 @@ function buildPlanDataLayout(
     }
   }
   transitionRows.push(transitions.length / 3);
-  const transitionRowsOffset = appendI32s(transitionRows);
-  const transitionsOffset = appendI32s(transitions);
 
   const acceptCandidateRows: number[] = [];
   const acceptCandidates: number[] = [];
@@ -227,8 +186,6 @@ function buildPlanDataLayout(
     }
   }
   acceptCandidateRows.push(acceptCandidates.length);
-  const acceptCandidateRowsOffset = appendI32s(acceptCandidateRows);
-  const acceptCandidatesOffset = appendI32s(acceptCandidates);
   const specFlags: number[] = [];
   const specFollowStarts: number[] = [];
   const specNotFollowStarts: number[] = [];
@@ -299,15 +256,6 @@ function buildPlanDataLayout(
   guardTransitionRows.push(guardTransitions.length / 3);
   specWordRows.push(wordRows.length);
   wordRows.push(wordCodePoints.length);
-  const specFlagsOffset = appendI32s(specFlags);
-  const specFollowStartsOffset = appendI32s(specFollowStarts);
-  const specNotFollowStartsOffset = appendI32s(specNotFollowStarts);
-  const guardAcceptsOffset = appendI32s(guardAccepts);
-  const guardTransitionRowsOffset = appendI32s(guardTransitionRows);
-  const guardTransitionsOffset = appendI32s(guardTransitions);
-  const specWordRowsOffset = appendI32s(specWordRows);
-  const wordRowsOffset = appendI32s(wordRows);
-  const wordCodePointsOffset = appendI32s(wordCodePoints);
 
   const alphabet = dfa.alphabet;
   if (alphabet.asciiClasses.length !== ASCII_CLASS_LIMIT) {
@@ -320,15 +268,13 @@ function buildPlanDataLayout(
       `Wasm core plan alphabet has ${alphabet.classCount} equivalence classes.`,
     );
   }
-  const alphabetAsciiClassesOffset = appendI32s(alphabet.asciiClasses);
   const alphabetRangeValues: number[] = [];
   for (const range of alphabet.aboveAsciiRanges) {
     alphabetRangeValues.push(range.start, range.end, range.classId);
   }
-  const alphabetRangesOffset = appendI32s(alphabetRangeValues);
 
   let islandStateCount = 0;
-  let islandPlanOffset = 0;
+  let islandValues: number[] | null = null;
   const island = metadata.island;
   if (island !== undefined) {
     if (island.stateCount < 1 || island.stateCount > 7) {
@@ -362,7 +308,7 @@ function buildPlanDataLayout(
     if (island.rootAcceptsEmpty) {
       rootAcceptsEmpty = 1;
     }
-    islandPlanOffset = appendI32s([
+    islandValues = [
       island.terminalCount,
       island.startState,
       island.acceptingMask,
@@ -374,7 +320,7 @@ function buildPlanDataLayout(
       ...island.terminalBySpec,
       ...island.transitions,
       ...island.transitionFields,
-    ]);
+    ];
   }
 
   if (dfa.start < 0 || dfa.start >= dfa.states.length) {
@@ -383,7 +329,102 @@ function buildPlanDataLayout(
     );
   }
 
-  const bytes = Uint8Array.from(data);
+  let cursor = PLAN_HEADER_BYTES;
+  const fastSpecsOffset = cursor;
+  cursor += fastSpecs.length * 4;
+  let asciiTransitionsOffset: number | null = null;
+  let encodedAsciiTransitionsOffset = -1;
+  if (asciiTransitions !== null) {
+    asciiTransitionsOffset = cursor;
+    if (asciiTransitions.cellBytes === 2) {
+      encodedAsciiTransitionsOffset = encodeI16Offset(asciiTransitionsOffset);
+      cursor += align(asciiTransitions.values.length * 2, 4);
+    } else {
+      encodedAsciiTransitionsOffset = asciiTransitionsOffset;
+      cursor += asciiTransitions.values.length * 4;
+    }
+  }
+  const transitionRowsOffset = cursor;
+  cursor += transitionRows.length * 4;
+  const transitionsOffset = cursor;
+  cursor += transitions.length * 4;
+  const acceptCandidateRowsOffset = cursor;
+  cursor += acceptCandidateRows.length * 4;
+  const acceptCandidatesOffset = cursor;
+  cursor += acceptCandidates.length * 4;
+  const specFlagsOffset = cursor;
+  cursor += specFlags.length * 4;
+  const specFollowStartsOffset = cursor;
+  cursor += specFollowStarts.length * 4;
+  const specNotFollowStartsOffset = cursor;
+  cursor += specNotFollowStarts.length * 4;
+  const guardAcceptsOffset = cursor;
+  cursor += guardAccepts.length * 4;
+  const guardTransitionRowsOffset = cursor;
+  cursor += guardTransitionRows.length * 4;
+  const guardTransitionsOffset = cursor;
+  cursor += guardTransitions.length * 4;
+  const specWordRowsOffset = cursor;
+  cursor += specWordRows.length * 4;
+  const wordRowsOffset = cursor;
+  cursor += wordRows.length * 4;
+  const wordCodePointsOffset = cursor;
+  cursor += wordCodePoints.length * 4;
+  const alphabetAsciiClassesOffset = cursor;
+  cursor += alphabet.asciiClasses.length * 4;
+  const alphabetRangesOffset = cursor;
+  cursor += alphabetRangeValues.length * 4;
+  let islandPlanOffset = 0;
+  if (islandValues !== null) {
+    islandPlanOffset = cursor;
+    cursor += islandValues.length * 4;
+  }
+
+  const bytes = new Uint8Array(cursor);
+  const view = new DataView(bytes.buffer);
+  const writeI32s = (offset: number, values: readonly number[]): void => {
+    for (let index = 0; index < values.length; index++) {
+      view.setInt32(offset + index * 4, values[index], true);
+    }
+  };
+  writeI32s(fastSpecsOffset, fastSpecs);
+  if (asciiTransitions !== null && asciiTransitionsOffset !== null) {
+    const values = asciiTransitions.values;
+    if (asciiTransitions.cellBytes === 2) {
+      for (let index = 0; index < values.length; index++) {
+        const value = values[index];
+        if (value < -32_768 || value > 32_767) {
+          throw new Error(
+            `Wasm lexer table i16 value ${value} is out of range.`,
+          );
+        }
+        view.setInt16(asciiTransitionsOffset + index * 2, value, true);
+      }
+    } else {
+      for (let index = 0; index < values.length; index++) {
+        view.setInt32(asciiTransitionsOffset + index * 4, values[index], true);
+      }
+    }
+  }
+  writeI32s(transitionRowsOffset, transitionRows);
+  writeI32s(transitionsOffset, transitions);
+  writeI32s(acceptCandidateRowsOffset, acceptCandidateRows);
+  writeI32s(acceptCandidatesOffset, acceptCandidates);
+  writeI32s(specFlagsOffset, specFlags);
+  writeI32s(specFollowStartsOffset, specFollowStarts);
+  writeI32s(specNotFollowStartsOffset, specNotFollowStarts);
+  writeI32s(guardAcceptsOffset, guardAccepts);
+  writeI32s(guardTransitionRowsOffset, guardTransitionRows);
+  writeI32s(guardTransitionsOffset, guardTransitions);
+  writeI32s(specWordRowsOffset, specWordRows);
+  writeI32s(wordRowsOffset, wordRows);
+  writeI32s(wordCodePointsOffset, wordCodePoints);
+  writeI32s(alphabetAsciiClassesOffset, alphabet.asciiClasses);
+  writeI32s(alphabetRangesOffset, alphabetRangeValues);
+  if (islandValues !== null) {
+    writeI32s(islandPlanOffset, islandValues);
+  }
+
   const header = [
     WASM_CORE_PLAN_MAGIC,
     WASM_CORE_PLAN_FORMAT_VERSION,
@@ -422,7 +463,7 @@ function buildPlanDataLayout(
     alphabet.aboveAsciiRanges.length,
     alphabetRangesOffset,
   ];
-  writeHeader(bytes, header);
+  writeI32s(0, header);
 
   return {
     fastSpecs: fastSpecsOffset,
@@ -447,11 +488,6 @@ function buildPlanDataLayout(
   };
 }
 
-function writeHeader(bytes: Uint8Array, values: readonly number[]): void {
-  const view = new DataView(bytes.buffer);
-  values.forEach((value, index) => view.setInt32(index * 4, value, true));
-}
-
 function encodeI16Offset(offset: number): number {
   if (offset < PLAN_HEADER_BYTES) {
     throw new Error("Wasm parser compact section offset is invalid.");
@@ -461,10 +497,11 @@ function encodeI16Offset(offset: number): number {
 
 function buildAsciiTransitions(
   dfa: Dfa,
-): { readonly values: number[]; readonly cellBytes: 2 | 4 } | null {
+): { readonly values: Int32Array; readonly cellBytes: 2 | 4 } | null {
   const cellCount = dfa.states.length * 128;
   if (cellCount > 131_072) return null;
-  const table = new Array(cellCount).fill(-1);
+  const table = new Int32Array(cellCount);
+  table.fill(-1);
   for (const state of dfa.states) {
     const base = state.id * 128;
     for (const transition of state.transitions) {
