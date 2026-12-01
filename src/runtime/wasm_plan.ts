@@ -10,6 +10,12 @@ import {
   WASM_CORE_PLAN_MAGIC,
 } from "../targets/runtime/parser_plan_contract.ts";
 
+const HOST_LITTLE_ENDIAN = (() => {
+  const bytes = new Uint8Array(4);
+  new DataView(bytes.buffer).setInt32(0, 1, true);
+  return new Int32Array(bytes.buffer)[0] === 1;
+})();
+
 const CORE_PLAN_HEADER_I32_COUNT = 36;
 const CORE_PLAN_HEADER_BYTES = CORE_PLAN_HEADER_I32_COUNT * 4;
 const CORE_HEADER_MAGIC = 0;
@@ -1002,10 +1008,80 @@ function validateAlphabetPartition(
   if (asciiTransitions !== null) {
     const asciiBase = asciiTransitions.offset;
     const asciiIsI16 = asciiTransitions.cellBytes === 2;
+    const byteOffset = view.byteOffset + asciiBase;
+    let asciiI16View: Int16Array | null = null;
+    if (HOST_LITTLE_ENDIAN && asciiIsI16 && (byteOffset & 1) === 0) {
+      asciiI16View = new Int16Array(
+        view.buffer,
+        byteOffset,
+        dfaStateCount * ASCII_CLASS_LIMIT,
+      );
+    }
+    const isFirstCpOfClass = new Uint8Array(ASCII_CLASS_LIMIT);
+    const seenAsciiClass = new Uint8Array(input.classCount);
+    for (let cp = 0; cp < ASCII_CLASS_LIMIT; cp++) {
+      const classId = asciiClasses[cp];
+      if (seenAsciiClass[classId] === 0) {
+        seenAsciiClass[classId] = 1;
+        isFirstCpOfClass[cp] = 1;
+      }
+    }
     for (let state = 0; state < dfaStateCount; state++) {
       const stateAsciiOffset = asciiBase +
         state * ASCII_CLASS_LIMIT * asciiTransitions.cellBytes;
-      if (asciiIsI16) {
+      if (asciiI16View !== null) {
+        const rowBase = state * ASCII_CLASS_LIMIT;
+        let mismatchCp = -1;
+        for (let cp = 0; cp < ASCII_CLASS_LIMIT; cp++) {
+          const target = asciiI16View[rowBase + cp];
+          const classId = asciiClasses[cp];
+          if (isFirstCpOfClass[cp] === 1) {
+            if (target < -1 || target >= dfaStateCount) {
+              throw new Error(
+                `Wasm parser plan ASCII transition for state ${state} and code point ${cp} targets ${target}.`,
+              );
+            }
+            classTarget[classId] = target;
+          } else if (classTarget[classId] !== target) {
+            mismatchCp = cp;
+            break;
+          }
+        }
+        if (mismatchCp >= 0) {
+          // Slow error path: produce the exact segment/class diagnostic message.
+          for (let segment = 0; segment < asciiSegmentCount; segment++) {
+            const start = segmentStartsArray[segment];
+            const end = segmentEndsArray[segment];
+            const target = asciiI16View[rowBase + start];
+            if (target < -1 || target >= dfaStateCount) {
+              throw new Error(
+                `Wasm parser plan ASCII transition for state ${state} and code point ${start} targets ${target}.`,
+              );
+            }
+            for (let codePoint = start + 1; codePoint <= end; codePoint++) {
+              const nextTarget = asciiI16View[rowBase + codePoint];
+              if (nextTarget !== target) {
+                throw new Error(
+                  `Wasm parser plan ASCII class segment [${start}, ${end}] has targets ${target} and ${nextTarget} in state ${state}.`,
+                );
+              }
+            }
+            const classId = segmentClassesArray[segment];
+            const first = firstSegmentOfClass[classId];
+            if (segment === first) {
+              classTarget[classId] = target;
+            } else if (classTarget[classId] !== target) {
+              throw new Error(
+                `Wasm parser plan alphabet class ${classId} is not an equivalence class: lexer state ${state} goes to ${
+                  classTarget[classId]
+                } on code point ${
+                  segmentStartsArray[first]
+                } but to ${target} on code point ${start}.`,
+              );
+            }
+          }
+        }
+      } else if (asciiIsI16) {
         for (let segment = 0; segment < asciiSegmentCount; segment++) {
           const start = segmentStartsArray[segment];
           const end = segmentEndsArray[segment];

@@ -236,16 +236,24 @@ export function planWasmTarget(
   );
   const wasm = emitWasmModule(
     runtimeDfa,
-    wasmCoreRuntimeMetadata(runtimePlan, gpuFrontend),
+    wasmCoreRuntimeMetadata(
+      runtimePlan,
+      gpuFrontend,
+      runtimeMetadata.acceptCandidates,
+    ),
   );
   const parserPlanBytes = encodeCombinedWasmParserPlan(
     wasm.planBytes,
     compactWasmRuntimeMetadata(runtimeMetadata),
   );
-  const syntaxSource = emitSyntax(analyzed, {
-    version: PARSER_PLAN_VERSION,
-    semantics: PARSER_PLAN_SEMANTICS,
-  });
+  const syntaxSource = emitSyntax(
+    analyzed,
+    {
+      version: PARSER_PLAN_VERSION,
+      semantics: PARSER_PLAN_SEMANTICS,
+    },
+    runtimeMetadata.fields,
+  );
   const generatedBytes = wasmGeneratedByteLengths(
     syntaxSource,
     wasm,
@@ -331,39 +339,52 @@ export function emitWasmTarget(
   return files;
 }
 
+let cachedWasmAbiDescriptorSource: string | undefined;
+let cachedWasmRuntimeManifestSource: string | undefined;
+let cachedWasmModSource: string | undefined;
+let cachedStaticWasmSourceBytes: number | undefined;
+
 function wasmAbiDescriptorSource(): string {
-  return `${JSON.stringify(wasmAbiDescriptor(), null, 2)}\n`;
+  if (cachedWasmAbiDescriptorSource === undefined) {
+    cachedWasmAbiDescriptorSource = `${
+      JSON.stringify(wasmAbiDescriptor(), null, 2)
+    }\n`;
+  }
+  return cachedWasmAbiDescriptorSource;
 }
 
 function wasmRuntimeManifestSource(): string {
-  return `${
-    JSON.stringify(
-      {
-        format: "baba-wasm-runtime",
-        version: 1,
-        abiVersion: WASM_ABI_VERSION,
-        parserPlan: {
-          format: PARSER_PLAN_FORMAT,
-          version: PARSER_PLAN_VERSION,
-          runtimeMetadataVersion: parserPlanRuntimeMetadataVersion,
-          semantics: PARSER_PLAN_SEMANTICS,
-          storage: "external-binary",
-          moduleExport: "load_plan",
-          path: "parser.plan",
+  if (cachedWasmRuntimeManifestSource === undefined) {
+    cachedWasmRuntimeManifestSource = `${
+      JSON.stringify(
+        {
+          format: "baba-wasm-runtime",
+          version: 1,
+          abiVersion: WASM_ABI_VERSION,
+          parserPlan: {
+            format: PARSER_PLAN_FORMAT,
+            version: PARSER_PLAN_VERSION,
+            runtimeMetadataVersion: parserPlanRuntimeMetadataVersion,
+            semantics: PARSER_PLAN_SEMANTICS,
+            storage: "external-binary",
+            moduleExport: "load_plan",
+            path: "parser.plan",
+          },
+          runtimeImplementation: {
+            format: RUNTIME_IMPLEMENTATION_METADATA.format,
+            version: RUNTIME_IMPLEMENTATION_METADATA.version,
+            semantics: RUNTIME_IMPLEMENTATION_METADATA.semantics,
+            hash: RUNTIME_IMPLEMENTATION_METADATA.hash,
+          },
+          module: "parser.wasm",
+          plan: "parser.plan",
         },
-        runtimeImplementation: {
-          format: RUNTIME_IMPLEMENTATION_METADATA.format,
-          version: RUNTIME_IMPLEMENTATION_METADATA.version,
-          semantics: RUNTIME_IMPLEMENTATION_METADATA.semantics,
-          hash: RUNTIME_IMPLEMENTATION_METADATA.hash,
-        },
-        module: "parser.wasm",
-        plan: "parser.plan",
-      },
-      null,
-      2,
-    )
-  }\n`;
+        null,
+        2,
+      )
+    }\n`;
+  }
+  return cachedWasmRuntimeManifestSource;
 }
 
 function wasmAbiDescriptor(): unknown {
@@ -663,7 +684,10 @@ function wasmAbiDescriptor(): unknown {
 }
 
 function wasmModSource(): string {
-  return `${
+  if (cachedWasmModSource !== undefined) {
+    return cachedWasmModSource;
+  }
+  cachedWasmModSource = `${
     generatedSourceBanner({
       parserPlanVersion: PARSER_PLAN_VERSION,
       parserPlanSemantics: PARSER_PLAN_SEMANTICS,
@@ -783,6 +807,7 @@ export async function createParserAsync(
   return await createSharedParserAsync(options) as unknown as ParserInstance;
 }
 `;
+  return cachedWasmModSource;
 }
 
 function createWasmRuntimeMetadata(
@@ -978,6 +1003,7 @@ function compactWasmRuntimeMetadata(
 function wasmCoreRuntimeMetadata(
   runtime: RuntimeLexerPlan,
   gpuFrontend: GpuFrontendPlan | undefined,
+  acceptCandidates: readonly (readonly number[])[],
 ): {
   readonly acceptCandidates: readonly (readonly number[])[];
   readonly specs: readonly {
@@ -989,36 +1015,6 @@ function wasmCoreRuntimeMetadata(
   }[];
   readonly island: WasmCoreIslandPlan | undefined;
 } {
-  const acceptCandidates = runtime.lexer.states.map((state) => {
-    return [...state.accepts].sort((left, right) => {
-      const leftSpec = runtime.lexer.specifications[left];
-      const rightSpec = runtime.lexer.specifications[right];
-      if (leftSpec === undefined || rightSpec === undefined) {
-        return left - right;
-      }
-      let literalOrder = 0;
-      let contextualOrder = 0;
-      if (leftSpec.contextual !== rightSpec.contextual) {
-        if (leftSpec.contextual) {
-          contextualOrder = 1;
-        } else {
-          contextualOrder = -1;
-        }
-      }
-      if (leftSpec.literal !== rightSpec.literal) {
-        if (leftSpec.literal) {
-          literalOrder = -1;
-        } else {
-          literalOrder = 1;
-        }
-      }
-      return contextualOrder ||
-        rightSpec.priority - leftSpec.priority ||
-        literalOrder ||
-        leftSpec.order - rightSpec.order ||
-        left - right;
-    });
-  });
   return {
     acceptCandidates,
     specs: runtime.lexer.specifications.map((spec) => {
@@ -1245,12 +1241,12 @@ function wasmGeneratedByteLengths(
   wasm: WasmModuleImage,
   parserPlanBytes: Uint8Array,
 ): WasmGeneratedByteLengths {
-  const source = byteLength([
-    wasmAbiDescriptorSource(),
-    wasmRuntimeManifestSource(),
-    wasmModSource(),
-    syntaxSource,
-  ].join(""));
+  if (cachedStaticWasmSourceBytes === undefined) {
+    cachedStaticWasmSourceBytes = byteLength(wasmAbiDescriptorSource()) +
+      byteLength(wasmRuntimeManifestSource()) +
+      byteLength(wasmModSource());
+  }
+  const source = cachedStaticWasmSourceBytes + byteLength(syntaxSource);
   return {
     total: source + wasm.bytes.length + parserPlanBytes.length,
     source,
@@ -1324,7 +1320,31 @@ function wasmStatsDiagnostic(
 }
 
 function byteLength(source: string): number {
-  return new TextEncoder().encode(source).length;
+  const length = source.length;
+  let bytes = 0;
+  for (let index = 0; index < length; index += 1) {
+    const code = source.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      index + 1 < length
+    ) {
+      const next = source.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 function wasmOutputDirectory(options: WasmTargetOptions): string {

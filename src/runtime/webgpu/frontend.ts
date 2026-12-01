@@ -127,6 +127,67 @@ export interface GpuResidentFrontendOptions extends FrontendAllocationLimits {
   readonly lexerCapacityRecords?: number;
 }
 
+const SOURCE_TEXT_ENCODER = new TextEncoder();
+const HOST_IS_LITTLE_ENDIAN = new Uint8Array(
+  new Uint16Array([1]).buffer,
+)[0] === 1;
+const EMPTY_U16 = new Uint16Array(0);
+const EMPTY_I32 = new Int32Array(0);
+
+interface SourceUnitsScratch {
+  u8: Uint8Array;
+  u8_32: Uint32Array;
+  u16: Uint16Array;
+  u16_32: Uint32Array;
+}
+
+function encodeSourceIntoScratch(
+  source: string,
+  scratch: SourceUnitsScratch,
+): Uint16Array {
+  const length = source.length;
+  if (length === 0) {
+    return EMPTY_U16;
+  }
+  const aligned = (length + 3) & ~3;
+  if (scratch.u8.length < aligned) {
+    scratch.u8 = new Uint8Array(aligned);
+    scratch.u8_32 = new Uint32Array(scratch.u8.buffer);
+    scratch.u16 = new Uint16Array(aligned);
+    scratch.u16_32 = new Uint32Array(scratch.u16.buffer);
+  }
+  const u8 = scratch.u8;
+  const u16 = scratch.u16;
+  const encoded = SOURCE_TEXT_ENCODER.encodeInto(
+    source,
+    u8.subarray(0, length),
+  );
+  if (encoded.read === length && encoded.written === length) {
+    if (HOST_IS_LITTLE_ENDIAN) {
+      const u8_32 = scratch.u8_32;
+      const u16_32 = scratch.u16_32;
+      const quads = length >>> 2;
+      for (let q = 0, w = 0; q < quads; q += 1, w += 2) {
+        const word = u8_32[q];
+        u16_32[w] = (word & 0xff) | ((word & 0xff00) << 8);
+        u16_32[w + 1] = ((word >>> 16) & 0xff) | ((word >>> 8) & 0x00ff0000);
+      }
+      for (let i = quads << 2; i < length; i += 1) {
+        u16[i] = u8[i];
+      }
+    } else {
+      for (let i = 0; i < length; i += 1) {
+        u16[i] = u8[i];
+      }
+    }
+    return u16.subarray(0, length);
+  }
+  for (let index = 0; index < length; index += 1) {
+    u16[index] = source.charCodeAt(index);
+  }
+  return u16.subarray(0, length);
+}
+
 /**
  * Device session for an opt-in frontend plan. Lexing, delimiter matching,
  * island execution, and flat token/node/edge allocation execute through WGSL.
@@ -137,6 +198,7 @@ export class WebGpuFrontend {
   readonly runtime: WebGpuRuntime;
   readonly #lexer: WebGpuLexerContext;
   readonly #islands: GpuIslandExecutor;
+  readonly #sourceScratchPool: SourceUnitsScratch[] = [];
   #activeJobs = 0;
   #residentResults = 0;
   #disposed = false;
@@ -207,40 +269,41 @@ export class WebGpuFrontend {
       );
     }
     const started = performance.now();
-    const units = new Uint16Array(source.length);
-    for (let index = 0; index < source.length; index += 1) {
-      units[index] = source.charCodeAt(index);
+    const scratch = this.#acquireSourceScratch();
+    let execution: GpuIslandExecution;
+    let afterUpload = started;
+    try {
+      const units = encodeSourceIntoScratch(source, scratch);
+      afterUpload = performance.now();
+      const lexerLease = await this.#lexer.acquireIntegratedLexer();
+      let runtimeLease;
+      try {
+        this.#islands.assertExecutionSlotAvailable(lexerLease.lexer);
+        runtimeLease = await this.runtime.acquireLease();
+      } catch (error) {
+        lexerLease.release();
+        throw error;
+      }
+      try {
+        execution = await this.#islands.execute(
+          lexerLease.lexer,
+          units,
+          options.lexerCapacityRecords,
+          options.maxNodes,
+          options.maxEdges,
+          options.stageTimings,
+        );
+      } finally {
+        runtimeLease.release();
+        lexerLease.release();
+      }
+    } finally {
+      this.#releaseSourceScratch(scratch);
     }
-    const afterUpload = performance.now();
     const rawDiagnostics: RawDiagnostic[] = [];
     let gpuProgram: CompactFrontendProgram | null = null;
-    let islandExecutionMs = 0;
-    let stagesMs: Readonly<Record<string, number>> | null = null;
-    const lexerLease = await this.#lexer.acquireIntegratedLexer();
-    let runtimeLease;
-    try {
-      this.#islands.assertExecutionSlotAvailable(lexerLease.lexer);
-      runtimeLease = await this.runtime.acquireLease();
-    } catch (error) {
-      lexerLease.release();
-      throw error;
-    }
-    let execution: GpuIslandExecution;
-    try {
-      execution = await this.#islands.execute(
-        lexerLease.lexer,
-        units,
-        options.lexerCapacityRecords,
-        options.maxNodes,
-        options.maxEdges,
-        options.stageTimings,
-      );
-    } finally {
-      runtimeLease.release();
-      lexerLease.release();
-    }
-    islandExecutionMs = execution.submitAndReadbackMs;
-    stagesMs = execution.stagesMs;
+    const islandExecutionMs = execution.submitAndReadbackMs;
+    const stagesMs = execution.stagesMs;
     if (execution.diagnostic !== null) {
       rawDiagnostics.push({
         code: executionStatusDiagnostic(execution.status),
@@ -314,38 +377,44 @@ export class WebGpuFrontend {
     }
     assertFrontendAllocationLimits(options);
     const started = performance.now();
+    let scratch: SourceUnitsScratch | null = null;
     let units: Uint16Array;
     if (typeof source === "string") {
-      units = new Uint16Array(source.length);
-      for (let index = 0; index < source.length; index += 1) {
-        units[index] = source.charCodeAt(index);
-      }
+      scratch = this.#acquireSourceScratch();
+      units = encodeSourceIntoScratch(source, scratch);
     } else {
       units = source;
     }
     const afterUpload = performance.now();
-    const lexerLease = await this.#lexer.acquireIntegratedLexer();
+    let lexerLease;
     let runtimeLease;
-    try {
-      this.#islands.assertExecutionSlotAvailable(lexerLease.lexer);
-      runtimeLease = await this.runtime.acquireLease();
-    } catch (error) {
-      lexerLease.release();
-      throw error;
-    }
     let execution;
     try {
-      execution = await this.#islands.executeResident(
-        lexerLease.lexer,
-        units,
-        options.lexerCapacityRecords,
-        options.maxNodes,
-        options.maxEdges,
-      );
-    } catch (error) {
-      runtimeLease.release();
-      lexerLease.release();
-      throw error;
+      lexerLease = await this.#lexer.acquireIntegratedLexer();
+      try {
+        this.#islands.assertExecutionSlotAvailable(lexerLease.lexer);
+        runtimeLease = await this.runtime.acquireLease();
+      } catch (error) {
+        lexerLease.release();
+        throw error;
+      }
+      try {
+        execution = await this.#islands.executeResident(
+          lexerLease.lexer,
+          units,
+          options.lexerCapacityRecords,
+          options.maxNodes,
+          options.maxEdges,
+        );
+      } catch (error) {
+        runtimeLease.release();
+        lexerLease.release();
+        throw error;
+      }
+    } finally {
+      if (scratch !== null) {
+        this.#releaseSourceScratch(scratch);
+      }
     }
     const finished = performance.now();
     this.#residentResults += 1;
@@ -394,8 +463,28 @@ export class WebGpuFrontend {
     }
     this.assertDisposable();
     this.#disposed = true;
+    this.#sourceScratchPool.length = 0;
     this.#islands.destroy();
     this.runtime.releaseFrontend(this);
+  }
+
+  #acquireSourceScratch(): SourceUnitsScratch {
+    const existing = this.#sourceScratchPool.pop();
+    if (existing !== undefined) {
+      return existing;
+    }
+    return {
+      u8: new Uint8Array(0),
+      u8_32: new Uint32Array(0),
+      u16: EMPTY_U16,
+      u16_32: new Uint32Array(0),
+    };
+  }
+
+  #releaseSourceScratch(scratch: SourceUnitsScratch): void {
+    if (!this.#disposed) {
+      this.#sourceScratchPool.push(scratch);
+    }
   }
 
   assertDisposable(): void {
@@ -590,13 +679,6 @@ export function materializeDiagnostic(
   };
 }
 
-interface SemanticDefinition {
-  readonly start: number;
-  readonly end: number;
-  readonly nodeId: number;
-  readonly symbol: number;
-}
-
 interface PreparedSemanticPlan {
   readonly defineFieldByRule: Int32Array;
   readonly referenceFieldByRule: Int32Array;
@@ -713,9 +795,13 @@ export function executeCompactSemanticRecipes(
   const nodeCount = nodes.length / NODE_WORDS;
   const ruleLimit = prepared.defineFieldByRule.length;
 
-  const definitions: SemanticDefinition[] = [];
+  let defCount = 0;
+  let defCap = 0;
+  let defStarts = EMPTY_I32;
+  let defEnds = EMPTY_I32;
+  let defNodeIds = EMPTY_I32;
+  let symWords = EMPTY_I32;
   const definitionByName = new Map<string, number>();
-  const symbolWords: number[] = [];
 
   if (prepared.hasDefine) {
     const defineFieldByRule = prepared.defineFieldByRule;
@@ -752,32 +838,56 @@ export function executeCompactSemanticRecipes(
         });
         continue;
       }
-      const symbol = definitions.length;
+      if (defCount === defCap) {
+        let nextCap = defCap * 2;
+        if (nextCap === 0) {
+          nextCap = 64;
+        }
+        const nextStarts = new Int32Array(nextCap);
+        const nextEnds = new Int32Array(nextCap);
+        const nextNodeIds = new Int32Array(nextCap);
+        const nextSymWords = new Int32Array(nextCap * 6);
+        if (defCount > 0) {
+          nextStarts.set(defStarts);
+          nextEnds.set(defEnds);
+          nextNodeIds.set(defNodeIds);
+          nextSymWords.set(symWords);
+        }
+        defStarts = nextStarts;
+        defEnds = nextEnds;
+        defNodeIds = nextNodeIds;
+        symWords = nextSymWords;
+        defCap = nextCap;
+      }
+      const symbol = defCount;
       definitionByName.set(name, symbol);
-      definitions.push({
-        start: nodes[nodeOffset + 2],
-        end: nodes[nodeOffset + 3],
-        nodeId,
-        symbol,
-      });
-      symbolWords.push(0, 0, tokenIndex, -1, -1, nodeId);
+      defStarts[symbol] = nodes[nodeOffset + 2];
+      defEnds[symbol] = nodes[nodeOffset + 3];
+      defNodeIds[symbol] = nodeId;
+      const symOffset = symbol * 6;
+      symWords[symOffset] = 0;
+      symWords[symOffset + 1] = 0;
+      symWords[symOffset + 2] = tokenIndex;
+      symWords[symOffset + 3] = -1;
+      symWords[symOffset + 4] = -1;
+      symWords[symOffset + 5] = nodeId;
+      defCount += 1;
     }
   }
 
-  const referencesByDefinition: (number[] | undefined)[] = new Array(
-    definitions.length,
-  );
+  let referencesByDefinition: (number[] | undefined)[] | undefined;
   let hasReferences = false;
   if (prepared.hasReference) {
     const referenceFieldByRule = prepared.referenceFieldByRule;
     const primitiveNames = prepared.primitiveNames;
     let orderedDefinitionSpans = true;
-    for (let index = 1; index < definitions.length; index += 1) {
-      if (definitions[index].start < definitions[index - 1].end) {
+    for (let index = 1; index < defCount; index += 1) {
+      if (defStarts[index] < defEnds[index - 1]) {
         orderedDefinitionSpans = false;
         break;
       }
     }
+    let defCursor = 0;
     for (
       let nodeId = 0, nodeOffset = 0;
       nodeId < nodeCount;
@@ -813,60 +923,88 @@ export function executeCompactSemanticRecipes(
         }
         continue;
       }
+      if (defCount === 0) {
+        continue;
+      }
       const nodeStart = nodes[nodeOffset + 2];
       const nodeEnd = nodes[nodeOffset + 3];
-      let owner: SemanticDefinition | undefined;
+      let ownerSymbol = -1;
       if (orderedDefinitionSpans) {
         // The first end covering the reference preserves definition-order
         // ownership, including empty spans at adjoining definition boundaries.
-        let low = 0;
-        let high = definitions.length;
-        while (low < high) {
-          const middle = (low + high) >>> 1;
-          if (definitions[middle].end < nodeEnd) {
-            low = middle + 1;
-          } else {
-            high = middle;
+        let low = defCursor;
+        if (
+          low < defCount &&
+          defEnds[low] >= nodeEnd &&
+          (low === 0 || defEnds[low - 1] < nodeEnd)
+        ) {
+          // Exact lower bound at current cursor.
+        } else if (
+          low + 1 < defCount &&
+          defEnds[low] < nodeEnd &&
+          defEnds[low + 1] >= nodeEnd
+        ) {
+          low += 1;
+          defCursor = low;
+        } else {
+          low = 0;
+          let high = defCount;
+          while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (defEnds[middle] < nodeEnd) {
+              low = middle + 1;
+            } else {
+              high = middle;
+            }
+          }
+          if (low < defCount) {
+            defCursor = low;
           }
         }
-        if (low < definitions.length && definitions[low].start <= nodeStart) {
-          owner = definitions[low];
+        if (low < defCount && defStarts[low] <= nodeStart) {
+          ownerSymbol = low;
         }
       } else {
-        for (let defIndex = 0; defIndex < definitions.length; defIndex += 1) {
-          const definition = definitions[defIndex];
-          if (nodeStart >= definition.start && nodeEnd <= definition.end) {
-            owner = definition;
+        for (let defIndex = 0; defIndex < defCount; defIndex += 1) {
+          if (
+            nodeStart >= defStarts[defIndex] && nodeEnd <= defEnds[defIndex]
+          ) {
+            ownerSymbol = defIndex;
             break;
           }
         }
       }
-      if (owner === undefined) {
+      if (ownerSymbol < 0) {
         continue;
       }
+      if (referencesByDefinition === undefined) {
+        referencesByDefinition = new Array(defCount);
+      }
       hasReferences = true;
-      const references = referencesByDefinition[owner.symbol];
+      const references = referencesByDefinition[ownerSymbol];
       if (references === undefined) {
-        referencesByDefinition[owner.symbol] = [target];
+        referencesByDefinition[ownerSymbol] = [target];
       } else {
         references.push(target);
       }
     }
   }
 
-  if (hasReferences) {
+  if (hasReferences && referencesByDefinition !== undefined) {
     reportReferenceCycles(
-      definitions,
+      defCount,
+      defStarts,
+      defEnds,
+      defNodeIds,
       referencesByDefinition,
       diagnostics,
     );
   }
 
-  const tokenCount = tokens.length / TOKEN_WORDS;
   for (
-    let tokenIndex = 0, tokenOffset = 0;
-    tokenIndex < tokenCount;
-    tokenIndex += 1, tokenOffset += TOKEN_WORDS
+    let tokenOffset = 0, limit = tokens.length;
+    tokenOffset < limit;
+    tokenOffset += TOKEN_WORDS
   ) {
     const tokenStart = tokens[tokenOffset + 1];
     const tokenEnd = tokens[tokenOffset + 2];
@@ -900,7 +1038,7 @@ export function executeCompactSemanticRecipes(
         code: DIAGNOSTIC_INTEGER_BOUNDS,
         start: tokenStart,
         end: tokenEnd,
-        subjectId: tokenIndex,
+        subjectId: tokenOffset >>> 2,
         parameter0: 0,
         parameter1: 0,
       });
@@ -943,7 +1081,14 @@ export function executeCompactSemanticRecipes(
     }
   }
 
-  return new Int32Array(symbolWords);
+  if (defCount === 0) {
+    return new Int32Array(0);
+  }
+  const requiredWords = defCount * 6;
+  if (symWords.length === requiredWords) {
+    return symWords;
+  }
+  return symWords.slice(0, requiredWords);
 }
 
 function compactTokenForField(
@@ -995,11 +1140,14 @@ function isDecimalIntegerSpan(
 }
 
 function reportReferenceCycles(
-  definitions: readonly SemanticDefinition[],
+  defCount: number,
+  defStarts: Int32Array,
+  defEnds: Int32Array,
+  defNodeIds: Int32Array,
   referencesByDefinition: readonly (readonly number[] | undefined)[],
   diagnostics: RawDiagnostic[],
 ): void {
-  const states = new Uint8Array(definitions.length);
+  const states = new Uint8Array(defCount);
   const visit = (symbol: number): void => {
     const state = states[symbol];
     if ((state & 2) !== 0) {
@@ -1007,12 +1155,11 @@ function reportReferenceCycles(
     }
     if ((state & 1) !== 0) {
       if ((state & 4) === 0) {
-        const definition = definitions[symbol];
         diagnostics.push({
           code: DIAGNOSTIC_REFERENCE_CYCLE,
-          start: definition.start,
-          end: definition.end,
-          subjectId: definition.nodeId,
+          start: defStarts[symbol],
+          end: defEnds[symbol],
+          subjectId: defNodeIds[symbol],
           parameter0: symbol,
           parameter1: 0,
         });
@@ -1029,7 +1176,7 @@ function reportReferenceCycles(
     }
     states[symbol] = (states[symbol] & ~1) | 2;
   };
-  for (let index = 0; index < definitions.length; index += 1) {
-    visit(definitions[index].symbol);
+  for (let symbol = 0; symbol < defCount; symbol += 1) {
+    visit(symbol);
   }
 }

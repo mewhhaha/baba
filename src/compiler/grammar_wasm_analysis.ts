@@ -60,7 +60,10 @@ export function analyzeGrammarDocumentForWasm(
   document: GrammarDocument,
   options: AnalyzeGrammarDocumentForWasmOptions = {},
 ): AnalyzedGrammar {
-  const source = analyzeGrammar(document, { rootRule: options.rootRule });
+  const source = analyzeGrammar(document, {
+    rootRule: options.rootRule,
+    skipTokenPatternAnalysis: true,
+  });
   const diagnostics: Diagnostic[] = [];
   diagnostics.push(...publicSourceDiagnostics(source.diagnostics));
   collectWasmSubsetDiagnostics(document, source, diagnostics);

@@ -1892,23 +1892,57 @@ export class WebGpuLexer {
         if (recordFormat === "compact") {
           records = new Uint32Array(compactRecords);
         } else {
-          records = new Int32Array(emitted * HOST_RECORD_I32_COUNT);
+          const expanded = new Int32Array(emitted * HOST_RECORD_I32_COUNT);
           let start = 0;
           const compactLimit = emitted * COMPACT_RECORD_U32_COUNT;
-          for (
-            let compactOffset = 0, hostOffset = 0;
-            compactOffset < compactLimit;
-            compactOffset += COMPACT_RECORD_U32_COUNT,
-              hostOffset += HOST_RECORD_I32_COUNT
-          ) {
+          const unrolledLimit = compactLimit - 8;
+          let compactOffset = 0;
+          let hostOffset = 0;
+          while (compactOffset <= unrolledLimit) {
+            const end0 = compactRecords[compactOffset];
+            const packed0 = compactRecords[compactOffset + 1];
+            expanded[hostOffset] = (packed0 & 0xFFFF) - 1;
+            expanded[hostOffset + 1] = start;
+            expanded[hostOffset + 2] = end0;
+            expanded[hostOffset + 3] = (packed0 >>> 16) - 1;
+
+            const end1 = compactRecords[compactOffset + 2];
+            const packed1 = compactRecords[compactOffset + 3];
+            expanded[hostOffset + 4] = (packed1 & 0xFFFF) - 1;
+            expanded[hostOffset + 5] = end0;
+            expanded[hostOffset + 6] = end1;
+            expanded[hostOffset + 7] = (packed1 >>> 16) - 1;
+
+            const end2 = compactRecords[compactOffset + 4];
+            const packed2 = compactRecords[compactOffset + 5];
+            expanded[hostOffset + 8] = (packed2 & 0xFFFF) - 1;
+            expanded[hostOffset + 9] = end1;
+            expanded[hostOffset + 10] = end2;
+            expanded[hostOffset + 11] = (packed2 >>> 16) - 1;
+
+            const end3 = compactRecords[compactOffset + 6];
+            const packed3 = compactRecords[compactOffset + 7];
+            expanded[hostOffset + 12] = (packed3 & 0xFFFF) - 1;
+            expanded[hostOffset + 13] = end2;
+            expanded[hostOffset + 14] = end3;
+            expanded[hostOffset + 15] = (packed3 >>> 16) - 1;
+
+            start = end3;
+            compactOffset += 8;
+            hostOffset += 16;
+          }
+          while (compactOffset < compactLimit) {
             const end = compactRecords[compactOffset];
             const packedSpecAndState = compactRecords[compactOffset + 1];
-            records[hostOffset] = (packedSpecAndState & 0xFFFF) - 1;
-            records[hostOffset + 1] = start;
-            records[hostOffset + 2] = end;
-            records[hostOffset + 3] = (packedSpecAndState >>> 16) - 1;
+            expanded[hostOffset] = (packedSpecAndState & 0xFFFF) - 1;
+            expanded[hostOffset + 1] = start;
+            expanded[hostOffset + 2] = end;
+            expanded[hostOffset + 3] = (packedSpecAndState >>> 16) - 1;
             start = end;
+            compactOffset += COMPACT_RECORD_U32_COUNT;
+            hostOffset += HOST_RECORD_I32_COUNT;
           }
+          records = expanded;
         }
         copyOutMs = performance.now() - mapEnd;
       }

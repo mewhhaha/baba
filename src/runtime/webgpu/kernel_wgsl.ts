@@ -180,9 +180,28 @@ export function packedDenseWordCount(
   return Math.ceil(stateCount / packing) * classCount;
 }
 
+export function passXTileSize(stateCount: number): number {
+  const wg = passXWorkgroup(stateCount);
+  if (wg > 128) {
+    return 128;
+  }
+  return wg;
+}
+
+export function passXAsciiWords(classCount: number): number {
+  if (classCount <= 255) {
+    return 32;
+  }
+  return 128;
+}
+
+export function passXAcceptWords(stateCount: number): number {
+  return Math.ceil(stateCount / 2);
+}
+
 /**
- * Workgroup storage `pass_x` needs: the packed DFA tables, four rotating
- * columns of two u32 per state, one classified source tile, and two coalesced
+ * Workgroup storage `pass_x` needs: the packed DFA tables, three rotating
+ * columns of vec2<u32> per state, one classified source tile, and two coalesced
  * output tile buffers. Independent of `SEG_SIZE`.
  */
 export function passXWorkgroupBytes(
@@ -190,15 +209,20 @@ export function passXWorkgroupBytes(
   classCount: number,
 ): number {
   const denseWords = packedDenseWordCount(stateCount, classCount);
-  const tableWords = 128 + stateCount + denseWords;
-  const tileWords = 3 * passXWorkgroup(stateCount);
-  return (tableWords + 8 * stateCount + tileWords) * 4;
+  const tableWords = passXAsciiWords(classCount) +
+    passXAcceptWords(stateCount) + denseWords;
+  const tileWords = 3 * passXTileSize(stateCount);
+  return (tableWords + 6 * stateCount + tileWords) * 4;
 }
 
 /** Workgroup storage for pass_x when the dense table stays in device storage. */
-export function passXStorageWorkgroupBytes(stateCount: number): number {
-  return (128 + stateCount + 8 * stateCount + 3 * passXWorkgroup(stateCount)) *
-    4;
+export function passXStorageWorkgroupBytes(
+  stateCount: number,
+  classCount = 256,
+): number {
+  const tableWords = passXAsciiWords(classCount) + passXAcceptWords(stateCount);
+  const tileWords = 3 * passXTileSize(stateCount);
+  return (tableWords + 6 * stateCount + tileWords) * 4;
 }
 
 /** Workgroup storage `pass_y` needs: three u32 per state. */
@@ -336,7 +360,11 @@ export function packTables(
     words[rangesOffset + index * 3 + 2] = range.classId;
   }
 
-  const workgroupTableBytes = (128 + plan.stateCount + denseWords) * 4;
+  const workgroupTableBytes = (
+    passXAsciiWords(alphabet.classCount) +
+    passXAcceptWords(plan.stateCount) +
+    denseWords
+  ) * 4;
   return {
     words,
     asciiOffset,
@@ -373,19 +401,27 @@ export function buildKernelSource(
   // requirement is checked against the device limit that was actually requested,
   // not against a constant chosen on one adapter.
   const passXBytes = passXWorkgroupBytes(packed.stateCount, packed.classCount);
-  const storagePassXBytes = passXStorageWorkgroupBytes(packed.stateCount);
+  const storagePassXBytes = passXStorageWorkgroupBytes(
+    packed.stateCount,
+    packed.classCount,
+  );
   const useStorageTable = passXBytes > maxComputeWorkgroupStorageSize;
+  const tileSize = passXTileSize(packed.stateCount);
+  const asciiPacked = packed.classCount <= 255;
+  const acceptWords = passXAcceptWords(packed.stateCount);
   if (
     useStorageTable &&
     storagePassXBytes > maxComputeWorkgroupStorageSize
   ) {
     throw new Error(
       `pass_x needs ${passXBytes} B of workgroup storage: the DFA tables ` +
-        `(128 + stateCount ${packed.stateCount} + stateCount*classCount ${denseLength} i32) ` +
-        `plus four rotating columns of two u32 per state (${
-          8 * packed.stateCount * 4
+        `(${
+          passXAsciiWords(packed.classCount)
+        } + acceptWords ${acceptWords} + dense ${denseLength} i32) ` +
+        `plus three rotating columns of vec2<u32> per state (${
+          6 * packed.stateCount * 4
         } B) and a classification tile (${
-          passXWorkgroup(packed.stateCount) * 4
+          tileSize * 4
         } B); this device reports maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B. ` +
         `The storage-buffer fallback needs ${storagePassXBytes} B, ` +
         `but this device reports maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B.`,
@@ -437,24 +473,18 @@ export function buildKernelSource(
           let nextState = dense_transition(cls, q);
           if (nextState >= 0) {
             let t = u32(nextState);
-            // Identity element when the run leaves the segment alive in state t.
-            var nw0: u32 = t;
-            var nw1: u32 = 0u;
-            if (np < limit) {
-              nw0 = col[nextSlot * STATE_COUNT + t];
-              nw1 = col[(nextSlot + 1u) * STATE_COUNT + t];
-            }
-            if ((nw1 >> 16u) != 0u) {
+            let nw = col[readSlot * STATE_COUNT + t];
+            if ((nw.y >> 16u) != 0u) {
               // A later accept exists in the suffix, and the later one wins.
-              w0_${slot} = nw0;
-              w1_${slot} = nw1;
+              w0_${slot} = nw.x;
+              w1_${slot} = nw.y;
             } else {
-              let sp = wgAccept[t];
-              if (sp >= 0) {
-                w0_${slot} = (nw0 & 0xFFFFu) | ((t + 1u) << 16u);
-                w1_${slot} = (np - nominal) | ((u32(sp) + 1u) << 16u);
+              let sp1 = (wgAccept[t >> 1u] >> ((t & 1u) * 16u)) & 0xFFFFu;
+              if (sp1 != 0u) {
+                w0_${slot} = (nw.x & 0xFFFFu) | ((t + 1u) << 16u);
+                w1_${slot} = (np - nominal) | (sp1 << 16u);
               } else {
-                w0_${slot} = nw0 & 0xFFFFu;
+                w0_${slot} = nw.x & 0xFFFFu;
                 w1_${slot} = 0u;
               }
             }
@@ -513,8 +543,7 @@ export function buildKernelSource(
     `      {
         let q = li + ${slot}u * PASS_X_WG;
         if (q < STATE_COUNT) {
-          col[writeSlot * STATE_COUNT + q] = w0_${slot};
-          col[(writeSlot + 1u) * STATE_COUNT + q] = w1_${slot};
+          col[writeSlot * STATE_COUNT + q] = vec2<u32>(w0_${slot}, w1_${slot});
           if (q == START_STATE) {
             // Buffer in workgroup memory so the tile flushes coalesced once
             // per tile instead of issuing single-lane global writes inside the
@@ -525,6 +554,26 @@ export function buildKernelSource(
         }
       }`
   ).join("\n");
+
+  let wgAsciiDecl: string;
+  let wgAsciiLoad: string;
+  let asciiLookupExpr: string;
+  if (asciiPacked) {
+    wgAsciiDecl = `var<workgroup> wgAscii: array<u32, 32>;`;
+    wgAsciiLoad = `  for (var i = li; i < 32u; i += PASS_X_WG) {\n` +
+      `    let b = TBL_ASCII + i * 4u;\n` +
+      `    wgAscii[i] = (u32(tables[b]) & 0xFFu) |\n` +
+      `      ((u32(tables[b + 1u]) & 0xFFu) << 8u) |\n` +
+      `      ((u32(tables[b + 2u]) & 0xFFu) << 16u) |\n` +
+      `      ((u32(tables[b + 3u]) & 0xFFu) << 24u);\n` +
+      `  }`;
+    asciiLookupExpr = `return (wgAscii[cp >> 2u] >> ((cp & 3u) * 8u)) & 0xFFu;`;
+  } else {
+    wgAsciiDecl = `var<workgroup> wgAscii: array<i32, 128>;`;
+    wgAsciiLoad =
+      `  for (var i = li; i < 128u; i += PASS_X_WG) { wgAscii[i] = tables[TBL_ASCII + i]; }`;
+    asciiLookupExpr = `return u32(wgAscii[cp]);`;
+  }
 
   let wgDenseDecl = "";
   let wgDenseLoad = "";
@@ -583,6 +632,8 @@ const CHUNK_LOG2: u32 = ${chunkLog2}u;
 // segment boundaries while small inputs use shorter sweeps.
 override SEG_LOG2: u32 = ${SEG_LOG2}u;
 const PASS_X_WG: u32 = ${passXWg}u;
+const PASS_X_TILE: u32 = ${tileSize}u;
+const ACCEPT_WORDS: u32 = ${acceptWords}u;
 const STATES_PER_THREAD: u32 = ${statesPerThread}u;
 const PASS_Z_WG: u32 = ${PASS_Z_WORKGROUP}u;
 const PASS_B_WG: u32 = ${PASS_B_WORKGROUP}u;
@@ -624,8 +675,8 @@ struct Params {
 
 // --- shared helpers ---------------------------------------------------------
 
-var<workgroup> wgAscii: array<i32, 128>;
-var<workgroup> wgAccept: array<i32, ${packed.stateCount}>;
+${wgAsciiDecl}
+var<workgroup> wgAccept: array<u32, ${acceptWords}>;
 ${wgDenseDecl}
 
 fn read_unit(i: u32) -> u32 {
@@ -648,7 +699,7 @@ fn decode_width(i: u32, n: u32) -> u32 {
 
 fn class_of(cp: u32) -> u32 {
   if (cp < 128u) {
-    return u32(wgAscii[cp]);
+    ${asciiLookupExpr}
   }
   var lo: i32 = 0;
   var hi: i32 = RANGE_COUNT - 1;
@@ -704,24 +755,32 @@ fn seg_start(k: u32, n: u32) -> u32 {
 // "w1 >> 16 == 0" means no accept in this suffix; "exitState == DEAD" means the
 // run died before reaching the segment end.
 
-// Four rotating columns x two u32 x stateCount. A step reads columns p+1 and p+2
-// and writes column p; with four slots those never collide, so one barrier per
-// step is sufficient. Independent of SEG_SIZE.
-var<workgroup> col: array<u32, ${8 * packed.stateCount}>;
+// Three rotating columns x vec2<u32> x stateCount. A step reads column p+1 or
+// p+2 and writes column p; with three slots rotated in registers those never
+// collide, and vec2<u32> packs each column entry into a single 64-bit LDS op.
+var<workgroup> col: array<vec2<u32>, ${3 * packed.stateCount}>;
 // Class ids are validated nonnegative i32 values, leaving bit 31 available for
 // width - 1. Each invocation classifies a distinct offset, then all DFA states
 // share the result while applying the existing backward recurrence.
-var<workgroup> classifiedSource: array<u32, ${passXWg}>;
-var<workgroup> tileOut0: array<u32, ${passXWg}>;
-var<workgroup> tileOut1: array<u32, ${passXWg}>;
+var<workgroup> classifiedSource: array<u32, ${tileSize}>;
+var<workgroup> tileOut0: array<u32, ${tileSize}>;
+var<workgroup> tileOut1: array<u32, ${tileSize}>;
 
 @compute @workgroup_size(${passXWg})
 fn pass_x(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) li: u32,
 ) {
-  for (var i = li; i < 128u; i += PASS_X_WG) { wgAscii[i] = tables[TBL_ASCII + i]; }
-  for (var i = li; i < STATE_COUNT; i += PASS_X_WG) { wgAccept[i] = tables[TBL_ACCEPT + i]; }
+${wgAsciiLoad}
+  for (var i = li; i < ACCEPT_WORDS; i += PASS_X_WG) {
+    let s0 = i * 2u;
+    let a0 = u32(tables[TBL_ACCEPT + s0] + 1);
+    var a1: u32 = 0u;
+    if (s0 + 1u < STATE_COUNT) {
+      a1 = u32(tables[TBL_ACCEPT + s0 + 1u] + 1);
+    }
+    wgAccept[i] = (a0 & 0xFFFFu) | ((a1 & 0xFFFFu) << 16u);
+  }
 ${wgDenseLoad}
   workgroupBarrier();
 
@@ -744,15 +803,28 @@ ${
     // overwritten.
     workgroupBarrier();
 
+    // Seed column 0 with the identity element for the segment boundary p == limit.
+    // Because seg_start never splits a surrogate pair across limit, every step
+    // satisfies np = p + width <= limit and reads valid initialized columns.
+    for (var i = 0u; i < STATES_PER_THREAD; i += 1u) {
+      let q = li + i * PASS_X_WG;
+      if (q < STATE_COUNT) {
+        col[q] = vec2<u32>(q, 0u);
+      }
+    }
+    var next1Slot: u32 = 0u;
+    var next2Slot: u32 = 1u;
+    var writeSlot: u32 = 2u;
+
     var tileLimit = limit;
     loop {
       if (tileLimit <= base) { break; }
       var tileBase = base;
-      if (tileLimit - base > PASS_X_WG) {
-        tileBase = tileLimit - PASS_X_WG;
+      if (tileLimit - base > PASS_X_TILE) {
+        tileBase = tileLimit - PASS_X_TILE;
       }
       let sourcePosition = tileBase + li;
-      if (sourcePosition < tileLimit) {
+      if (li < PASS_X_TILE && sourcePosition < tileLimit) {
         let unit = read_unit(sourcePosition);
         var cp: u32 = unit;
         var width: u32 = 1u;
@@ -779,41 +851,38 @@ ${
         let width = 1u + (classified >> 31u);
         // The segment boundary never splits a pair, so np <= limit always.
         let np = p + width;
-        let nextSlot = (np & 3u) * 2u;
+        let readSlot = select(next1Slot, next2Slot, width == 2u);
 
 ${passXCompute}
 
-        let writeSlot = (p & 3u) * 2u;
 ${passXStore}
+        let oldNext2 = next2Slot;
+        next2Slot = next1Slot;
+        next1Slot = writeSlot;
+        writeSlot = oldNext2;
         // This also finishes every classifiedSource read before the next tile
         // overwrites it, so the cooperative load needs only one extra barrier.
         workgroupBarrier();
       }
       // Coalesced flush of the start-state scratch handoff for pass_z.
       let outPos = tileBase + li;
-      if (outPos < tileLimit) {
+      if (li < PASS_X_TILE && outPos < tileLimit) {
         nextPos[outPos] = tileOut0[li];
         packedRec[outPos] = tileOut1[li];
       }
       tileLimit = tileBase;
     }
 
-    // M_k = E_base. An empty segment contributes the identity element. This runs
-    // once per segment rather than once per code unit, so the loop stays a loop.
-    let baseSlot = (base & 3u) * 2u;
+    // M_k = E_base. After the last step (or if base == limit), next1Slot holds
+    // either E_base or the seeded identity element.
     for (var i = 0u; i < STATES_PER_THREAD; i += 1u) {
       let q = li + i * PASS_X_WG;
       if (q < STATE_COUNT) {
-        var m0: u32 = q;
-        var m1: u32 = 0u;
-        if (base < limit) {
-          m0 = col[baseSlot * STATE_COUNT + q];
-          m1 = col[(baseSlot + 1u) * STATE_COUNT + q];
-        }
+        let m = col[next1Slot * STATE_COUNT + q];
         let o = params.segSumOff + (seg * STATE_COUNT + q) * 3u;
-        aux[o] = m0;
-        aux[o + 1u] = nominal + (m1 & 0xFFFFu);
-        aux[o + 2u] = m1 >> 16u;
+        aux[o] = m.x;
+        aux[o + 1u] = nominal + (m.y & 0xFFFFu);
+        aux[o + 2u] = m.y >> 16u;
       }
     }
 

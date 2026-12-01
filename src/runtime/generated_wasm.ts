@@ -1336,22 +1336,21 @@ interface SourcePiece {
 }
 
 class ExternalSourceSnapshot implements SourceSnapshot {
-  #materialized: string | undefined;
-  #pieceStarts: readonly number[] | undefined;
-  #selectedPieceIndex = 0;
-  #selectedPiece: SourcePiece | undefined;
-  #selectedPieceStart = 0;
-  #selectedPieceEnd = 0;
+  private materialized: string | undefined;
+  private pieceStarts: Int32Array | undefined;
+  private pieceIndex = 0;
+  private piece: SourcePiece | undefined;
+  private pieceStart = 0;
+  private pieceEnd = 0;
 
   constructor(
     readonly version: number,
     private readonly pieces: readonly SourcePiece[],
     readonly length: number,
   ) {
-    this.#selectedPiece = pieces[0];
-    if (this.#selectedPiece !== undefined) {
-      this.#selectedPieceEnd = this.#selectedPiece.end -
-        this.#selectedPiece.start;
+    this.piece = pieces[0];
+    if (this.piece !== undefined) {
+      this.pieceEnd = this.piece.end - this.piece.start;
     }
   }
 
@@ -1364,12 +1363,12 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       pieces.push({ source, start: 0, end: source.length });
     }
     const snapshot = new ExternalSourceSnapshot(0, pieces, source.length);
-    snapshot.#materialized = source;
+    snapshot.materialized = source;
     const resident = sourceCache.source;
     if (
       resident === source ||
       (resident instanceof ExternalSourceSnapshot &&
-        resident.#materialized === source)
+        resident.materialized === source)
     ) {
       sourceCache.source = snapshot;
     }
@@ -1386,80 +1385,101 @@ class ExternalSourceSnapshot implements SourceSnapshot {
     if (selectedEnd <= selectedStart) {
       return "";
     }
-    if (this.#materialized !== undefined) {
-      return this.#materialized.slice(selectedStart, selectedEnd);
+    const materialized = this.materialized;
+    if (materialized !== undefined) {
+      return materialized.slice(selectedStart, selectedEnd);
     }
-    const piece = this.#selectedPiece;
+    const piece = this.piece;
+    const pieceStart = this.pieceStart;
     if (
-      piece !== undefined && selectedStart >= this.#selectedPieceStart &&
-      selectedEnd <= this.#selectedPieceEnd
+      piece !== undefined && selectedStart >= pieceStart &&
+      selectedEnd <= this.pieceEnd
     ) {
+      const localBase = piece.start - pieceStart;
       return piece.source.slice(
-        piece.start + selectedStart - this.#selectedPieceStart,
-        piece.start + selectedEnd - this.#selectedPieceStart,
+        localBase + selectedStart,
+        localBase + selectedEnd,
       );
     }
     return this.slicePieces(selectedStart, selectedEnd);
   }
 
   private slicePieces(selectedStart: number, selectedEnd: number): string {
-    let piece = this.#selectedPiece;
+    let piece = this.piece;
     if (piece === undefined) {
       throw new Error("Nonempty source snapshot has no selected piece.");
     }
-    let offset = this.#selectedPieceStart;
-    if (
-      selectedStart < offset ||
-      selectedStart >= offset + piece.end - piece.start
-    ) {
-      let starts = this.#pieceStarts;
-      if (starts === undefined) {
-        const indexed: number[] = [];
-        let pieceOffset = 0;
-        for (const part of this.pieces) {
-          indexed.push(pieceOffset);
-          pieceOffset += part.end - part.start;
+    let offset = this.pieceStart;
+    let pieceEnd = this.pieceEnd;
+    if (selectedStart < offset || selectedStart >= pieceEnd) {
+      const nextIndex = this.pieceIndex + 1;
+      const nextPiece = this.pieces[nextIndex];
+      if (
+        nextPiece !== undefined &&
+        selectedStart >= pieceEnd &&
+        selectedStart < pieceEnd + (nextPiece.end - nextPiece.start)
+      ) {
+        offset = pieceEnd;
+        piece = nextPiece;
+        pieceEnd = offset + (piece.end - piece.start);
+        this.pieceIndex = nextIndex;
+        this.piece = piece;
+        this.pieceStart = offset;
+        this.pieceEnd = pieceEnd;
+      } else {
+        let starts = this.pieceStarts;
+        if (starts === undefined) {
+          const pieceCount = this.pieces.length;
+          const indexed = new Int32Array(pieceCount);
+          let pieceOffset = 0;
+          for (let i = 0; i < pieceCount; i++) {
+            indexed[i] = pieceOffset;
+            const part = this.pieces[i];
+            pieceOffset += part.end - part.start;
+          }
+          starts = indexed;
+          this.pieceStarts = indexed;
         }
-        starts = indexed;
-        this.#pieceStarts = indexed;
+        let lower = 0;
+        let upper = starts.length;
+        while (lower + 1 < upper) {
+          const middle = (lower + upper) >>> 1;
+          if (starts[middle] <= selectedStart) lower = middle;
+          else upper = middle;
+        }
+        piece = this.pieces[lower];
+        offset = starts[lower];
+        if (piece === undefined || offset === undefined) {
+          throw new Error("Source snapshot piece index is incomplete.");
+        }
+        pieceEnd = offset + (piece.end - piece.start);
+        this.pieceIndex = lower;
+        this.piece = piece;
+        this.pieceStart = offset;
+        this.pieceEnd = pieceEnd;
       }
-      let lower = 0;
-      let upper = starts.length;
-      while (lower + 1 < upper) {
-        const middle = lower + Math.floor((upper - lower) / 2);
-        if (starts[middle] <= selectedStart) lower = middle;
-        else upper = middle;
-      }
-      piece = this.pieces[lower];
-      offset = starts[lower];
-      if (piece === undefined || offset === undefined) {
-        throw new Error("Source snapshot piece index is incomplete.");
-      }
-      this.#selectedPieceIndex = lower;
-      this.#selectedPiece = piece;
-      this.#selectedPieceStart = offset;
-      this.#selectedPieceEnd = offset + piece.end - piece.start;
     }
-    if (selectedEnd <= offset + piece.end - piece.start) {
+    if (selectedEnd <= pieceEnd) {
+      const localBase = piece.start - offset;
       return piece.source.slice(
-        piece.start + selectedStart - offset,
-        piece.start + selectedEnd - offset,
+        localBase + selectedStart,
+        localBase + selectedEnd,
       );
     }
     const parts: string[] = [];
     for (
-      let index = this.#selectedPieceIndex;
+      let index = this.pieceIndex;
       index < this.pieces.length;
       index++
     ) {
-      const piece = this.pieces[index];
-      if (piece === undefined) {
+      const part = this.pieces[index];
+      if (part === undefined) {
         throw new Error("Source snapshot slice has a missing piece.");
       }
-      const pieceLength = piece.end - piece.start;
-      const pieceEnd = offset + pieceLength;
-      if (pieceEnd <= selectedStart) {
-        offset = pieceEnd;
+      const pieceLength = part.end - part.start;
+      const partEnd = offset + pieceLength;
+      if (partEnd <= selectedStart) {
+        offset = partEnd;
         continue;
       }
       if (offset >= selectedEnd) {
@@ -1468,19 +1488,19 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       const localStart = Math.max(0, selectedStart - offset);
       const localEnd = Math.min(pieceLength, selectedEnd - offset);
       parts.push(
-        piece.source.slice(piece.start + localStart, piece.start + localEnd),
+        part.source.slice(part.start + localStart, part.start + localEnd),
       );
-      offset = pieceEnd;
+      offset = partEnd;
     }
     return parts.join("");
   }
 
   text(): string {
-    if (this.#materialized !== undefined) {
-      return this.#materialized;
+    if (this.materialized !== undefined) {
+      return this.materialized;
     }
-    this.#materialized = this.slice(0, this.length);
-    return this.#materialized;
+    this.materialized = this.slice(0, this.length);
+    return this.materialized;
   }
 
   static writeResidentSource(
@@ -1496,7 +1516,7 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       resident === source ||
       (typeof source === "string" &&
         resident instanceof ExternalSourceSnapshot &&
-        resident.#materialized === source)
+        resident.materialized === source)
     ) {
       cache.source = source;
       return view;
@@ -1505,7 +1525,7 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       update === undefined ||
       (resident !== update.previousSource &&
         (typeof resident !== "string" ||
-          resident !== update.previousSource.#materialized))
+          resident !== update.previousSource.materialized))
     ) {
       if (typeof source === "string") {
         writeExternalWasmSourceRange(view, sourcePtr, source, 0, source.length);
@@ -1565,11 +1585,11 @@ class ExternalSourceSnapshot implements SourceSnapshot {
     start: number,
     end: number,
   ): void {
-    if (this.#materialized !== undefined) {
+    if (this.materialized !== undefined) {
       writeExternalWasmSourceRange(
         view,
         sourcePtr,
-        this.#materialized,
+        this.materialized,
         start,
         end,
       );
@@ -1760,12 +1780,17 @@ function externalParseTextEdits(
 const MAX_INCREMENTAL_CHUNK_TOKENS = 1024;
 
 class ExternalIncrementalLexChunk {
+  readonly tokenEnd: number;
+
   constructor(
     readonly records: Int32Array,
     readonly tokenStart: number,
     readonly offsetDelta: number,
     private dependencyEnd: number | undefined,
-  ) {}
+  ) {
+    this.tokenEnd = tokenStart +
+      records.length / WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+  }
 
   get maxDependencyEnd(): number {
     let end = this.dependencyEnd;
@@ -1853,7 +1878,7 @@ function appendExternalIncrementalLexChunks(
 }
 
 class ExternalIncrementalLexState {
-  #selectedChunk: ExternalIncrementalLexChunk | undefined;
+  private selectedChunk: ExternalIncrementalLexChunk | undefined;
 
   private constructor(
     readonly chunks: readonly ExternalIncrementalLexChunk[],
@@ -1883,18 +1908,17 @@ class ExternalIncrementalLexState {
     if (index < 0 || index >= this.count) {
       throw new Error(`Incremental token record ${index} is missing.`);
     }
-    const selected = this.#selectedChunk;
+    const selected = this.selectedChunk;
     if (
       selected !== undefined && index >= selected.tokenStart &&
-      index < selected.tokenStart + selected.records.length /
-            WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
+      index < selected.tokenEnd
     ) {
       return selected;
     }
     let lower = 0;
     let upper = this.chunks.length;
     while (lower + 1 < upper) {
-      const middle = lower + Math.floor((upper - lower) / 2);
+      const middle = (lower + upper) >>> 1;
       const chunk = this.chunks[middle];
       if (chunk === undefined) {
         throw new Error("Incremental lexer chunk is missing.");
@@ -1909,7 +1933,7 @@ class ExternalIncrementalLexState {
     if (chunk === undefined) {
       throw new Error(`Incremental token record ${index} has no chunk.`);
     }
-    this.#selectedChunk = chunk;
+    this.selectedChunk = chunk;
     return chunk;
   }
 
@@ -2146,8 +2170,8 @@ class ExternalIncrementalLexState {
 }
 
 class ExternalSnapshotTokenTape implements TokenTape {
-  #cache: (Token | undefined)[] | undefined;
-  #chunk: ExternalIncrementalLexChunk | undefined;
+  private cache: (Token | undefined)[] | undefined;
+  private chunk: ExternalIncrementalLexChunk | undefined;
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
@@ -2168,10 +2192,10 @@ class ExternalSnapshotTokenTape implements TokenTape {
     ) {
       return undefined;
     }
-    let cache = this.#cache;
+    let cache = this.cache;
     if (cache === undefined) {
       cache = new Array(this.keptCount + 1);
-      this.#cache = cache;
+      this.cache = cache;
     }
     const cached = cache[index];
     if (cached !== undefined) {
@@ -2189,14 +2213,13 @@ class ExternalSnapshotTokenTape implements TokenTape {
         }
         recordIndex = selected;
       }
-      let chunk = this.#chunk;
+      let chunk = this.chunk;
       if (
         chunk === undefined || recordIndex < chunk.tokenStart ||
-        recordIndex >= chunk.tokenStart + chunk.records.length /
-              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
+        recordIndex >= chunk.tokenEnd
       ) {
         chunk = this.state.chunkForToken(recordIndex);
-        this.#chunk = chunk;
+        this.chunk = chunk;
       }
       token = materializeExternalSnapshotToken(
         this.metadata,
@@ -3254,7 +3277,7 @@ function externalIncrementalParseResult<Root extends RuleCursor>(
  * `keptCount` real tokens followed by a synthetic EOF token.
  */
 class ExternalTokenTape implements TokenTape {
-  #cache: (Token | undefined)[] | undefined;
+  private cache: (Token | undefined)[] | undefined;
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
@@ -3275,10 +3298,10 @@ class ExternalTokenTape implements TokenTape {
     ) {
       return undefined;
     }
-    let cache = this.#cache;
+    let cache = this.cache;
     if (cache === undefined) {
       cache = new Array(this.keptCount + 1);
-      this.#cache = cache;
+      this.cache = cache;
     }
     const cached = cache[index];
     if (cached !== undefined) {
@@ -4215,6 +4238,27 @@ function materializeExternalIslandCursorInRust(
   ) {
     throw new Error("Rust island materializer returned invalid tape counts.");
   }
+  const ruleWords = ruleCount * WASM_CURSOR_RULE_RECORD_I32_COUNT;
+  const childWords = childCount * WASM_CURSOR_CHILD_RECORD_I32_COUNT;
+  const fieldWords = fieldCount * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+  const valueWords = valueCount * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
+  let ruleRecords: Int32Array;
+  let childRefs: Int32Array;
+  let fieldRecords: Int32Array;
+  let valueRecords: Int32Array;
+  if (hostLittleEndian) {
+    const arena = new Uint8Array(view.buffer, rulePtr, cursor - rulePtr)
+      .slice().buffer;
+    ruleRecords = new Int32Array(arena, 0, ruleWords);
+    childRefs = new Int32Array(arena, childPtr - rulePtr, childWords);
+    fieldRecords = new Int32Array(arena, fieldPtr - rulePtr, fieldWords);
+    valueRecords = new Int32Array(arena, valuePtr - rulePtr, valueWords);
+  } else {
+    ruleRecords = copyI32Tape(view, rulePtr, ruleWords);
+    childRefs = copyI32Tape(view, childPtr, childWords);
+    fieldRecords = copyI32Tape(view, fieldPtr, fieldWords);
+    valueRecords = copyI32Tape(view, valuePtr, valueWords);
+  }
   const tape = new ExternalCursorTapeView(
     metadata,
     source,
@@ -4223,26 +4267,10 @@ function materializeExternalIslandCursorInRust(
       analysis.records.tokenPtr,
       tokenCount * WASM_TOKEN_RECORD_I32_COUNT,
     ),
-    copyI32Tape(
-      view,
-      rulePtr,
-      ruleCount * WASM_CURSOR_RULE_RECORD_I32_COUNT,
-    ),
-    copyI32Tape(
-      view,
-      childPtr,
-      childCount * WASM_CURSOR_CHILD_RECORD_I32_COUNT,
-    ),
-    copyI32Tape(
-      view,
-      fieldPtr,
-      fieldCount * WASM_CURSOR_FIELD_RECORD_I32_COUNT,
-    ),
-    copyI32Tape(
-      view,
-      valuePtr,
-      valueCount * WASM_CURSOR_VALUE_RECORD_I32_COUNT,
-    ),
+    ruleRecords,
+    childRefs,
+    fieldRecords,
+    valueRecords,
     new Int32Array(0),
   );
   const root = tape.cursorForRuleRef(rootRef);

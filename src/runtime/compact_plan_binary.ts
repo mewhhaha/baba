@@ -395,18 +395,30 @@ function readValueWithTag(
     const values = new Array<CompactValue>(length);
     const source = reader.source;
     const sourceLength = source.length;
+    let offset = reader.offset;
     for (let index = 0; index < length; index += 1) {
-      const offset = reader.offset;
       if (offset + 2 <= sourceLength && source[offset] === 3) {
         const first = source[offset + 1];
         if (first < 0x80) {
-          reader.offset = offset + 2;
+          offset += 2;
           values[index] = (first >>> 1) ^ -(first & 1);
           continue;
         }
+        if (offset + 3 <= sourceLength) {
+          const second = source[offset + 2];
+          if (second < 0x80) {
+            offset += 3;
+            const raw = (first & 0x7f) | (second << 7);
+            values[index] = (raw >>> 1) ^ -(raw & 1);
+            continue;
+          }
+        }
       }
+      reader.offset = offset;
       values[index] = readValue(reader, strings);
+      offset = reader.offset;
     }
+    reader.offset = offset;
     return values;
   }
   if (tag === 6) {
@@ -421,28 +433,164 @@ function readValueWithTag(
   throw new Error(`Unknown compact plan value tag ${tag}.`);
 }
 
+// Reusable tiny stack for iterative skipValue (no allocation per skipped plan).
+let skipStackCounts = new Int32Array(64);
+let skipStackModes = new Uint8Array(64);
+
 function skipValue(reader: Reader, stringCount: number): void {
   const source = reader.source;
   const sourceLength = source.length;
   let offset = reader.offset;
-  // Iterative stack avoids JS recursion overhead on deeply nested plans while
-  // still validating every wire tag, varint, and string table index.
+  // Fully iterative stack over both arrays (mode 0) and objects (mode 1):
+  // zero JS recursion, zero reader.offset ping-pong, while still validating
+  // every wire tag, varint, and string table index.
   let remaining = 1;
-  while (remaining > 0) {
-    // Dense transition arrays are long runs of small zigzag-encoded integers.
-    while (
-      remaining > 0 &&
-      offset + 2 <= sourceLength &&
-      source[offset] === 3 &&
-      source[offset + 1] < 0x80
-    ) {
-      offset += 2;
-      remaining -= 1;
-    }
+  let mode = 0;
+  let depth = 0;
+
+  while (true) {
     if (remaining === 0) {
-      break;
+      if (depth === 0) {
+        break;
+      }
+      depth -= 1;
+      remaining = skipStackCounts[depth];
+      mode = skipStackModes[depth];
+      continue;
     }
-    remaining -= 1;
+
+    if (mode === 0) {
+      // Dense transition arrays are long runs of 1-byte and 2-byte zigzag ints.
+      while (
+        remaining >= 4 &&
+        offset + 8 <= sourceLength &&
+        source[offset] === 3 &&
+        source[offset + 1] < 0x80 &&
+        source[offset + 2] === 3 &&
+        source[offset + 3] < 0x80 &&
+        source[offset + 4] === 3 &&
+        source[offset + 5] < 0x80 &&
+        source[offset + 6] === 3 &&
+        source[offset + 7] < 0x80
+      ) {
+        offset += 8;
+        remaining -= 4;
+      }
+      while (
+        remaining > 0 &&
+        offset + 2 <= sourceLength &&
+        source[offset] === 3
+      ) {
+        const b1 = source[offset + 1];
+        if (b1 < 0x80) {
+          offset += 2;
+          remaining -= 1;
+        } else if (offset + 3 <= sourceLength && source[offset + 2] < 0x80) {
+          offset += 3;
+          remaining -= 1;
+        } else {
+          break;
+        }
+      }
+      if (remaining === 0) {
+        continue;
+      }
+      remaining -= 1;
+    } else {
+      // Fast-skip consecutive primitive object fields (1- or 2-byte key + primitive value).
+      while (remaining > 0 && offset + 3 <= sourceLength) {
+        let nextOff = offset;
+        const key0 = source[nextOff];
+        nextOff += 1;
+        let keyId: number;
+        if (key0 < 0x80) {
+          keyId = key0;
+        } else {
+          const key1 = source[nextOff];
+          if (key1 >= 0x80) {
+            break;
+          }
+          nextOff += 1;
+          keyId = (key0 & 0x7f) | (key1 << 7);
+        }
+        if (keyId >= stringCount || nextOff >= sourceLength) {
+          break;
+        }
+        const valTag = source[nextOff];
+        nextOff += 1;
+        if (valTag === 3) {
+          if (nextOff >= sourceLength) {
+            break;
+          }
+          const v0 = source[nextOff];
+          if (v0 < 0x80) {
+            offset = nextOff + 1;
+            remaining -= 1;
+            continue;
+          }
+          if (nextOff + 1 < sourceLength && source[nextOff + 1] < 0x80) {
+            offset = nextOff + 2;
+            remaining -= 1;
+            continue;
+          }
+          break;
+        }
+        if (valTag === 4) {
+          if (nextOff >= sourceLength) {
+            break;
+          }
+          const s0 = source[nextOff];
+          if (s0 < 0x80) {
+            if (s0 < stringCount) {
+              offset = nextOff + 1;
+              remaining -= 1;
+              continue;
+            }
+            break;
+          }
+          if (nextOff + 1 < sourceLength) {
+            const s1 = source[nextOff + 1];
+            if (s1 < 0x80 && ((s0 & 0x7f) | (s1 << 7)) < stringCount) {
+              offset = nextOff + 2;
+              remaining -= 1;
+              continue;
+            }
+          }
+          break;
+        }
+        if (valTag <= 2) {
+          offset = nextOff;
+          remaining -= 1;
+          continue;
+        }
+        break;
+      }
+      if (remaining === 0) {
+        continue;
+      }
+      // mode === 1: object entry -> read string key id, then fall through to its value.
+      remaining -= 1;
+      if (offset >= sourceLength) {
+        throw new Error("Unexpected end of compact plan.");
+      }
+      const keyFirst = source[offset];
+      offset += 1;
+      let keyId: number;
+      if (keyFirst < 0x80) {
+        keyId = keyFirst;
+      } else if (offset < sourceLength && source[offset] < 0x80) {
+        keyId = (keyFirst & 0x7f) | (source[offset] << 7);
+        offset += 1;
+      } else {
+        reader.offset = offset - 1;
+        keyId = reader.varUint();
+        offset = reader.offset;
+      }
+      if (keyId >= stringCount) {
+        throw new Error(`Invalid string id ${keyId}.`);
+      }
+    }
+
     if (offset >= sourceLength) {
       throw new Error("Unexpected end of compact plan.");
     }
@@ -455,7 +603,11 @@ function skipValue(reader: Reader, stringCount: number): void {
       const first = source[offset];
       offset += 1;
       if (first >= 0x80) {
-        offset = skipVarUintContinuation(source, offset, sourceLength);
+        if (offset < sourceLength && source[offset] < 0x80) {
+          offset += 1;
+        } else {
+          offset = skipVarUintContinuation(source, offset, sourceLength);
+        }
       }
       continue;
     }
@@ -474,6 +626,14 @@ function skipValue(reader: Reader, stringCount: number): void {
         }
         continue;
       }
+      if (offset + 1 < sourceLength && source[offset + 1] < 0x80) {
+        const stringId = (first & 0x7f) | (source[offset + 1] << 7);
+        offset += 2;
+        if (stringId >= stringCount) {
+          throw new Error(`Invalid string id ${stringId}.`);
+        }
+        continue;
+      }
       reader.offset = offset;
       const stringId = reader.varUint();
       if (stringId >= stringCount) {
@@ -487,29 +647,74 @@ function skipValue(reader: Reader, stringCount: number): void {
         throw new Error("Unexpected end of compact plan.");
       }
       const first = source[offset];
+      let length: number;
       if (first < 0x80) {
         offset += 1;
-        remaining += first;
+        length = first;
+      } else {
+        reader.offset = offset;
+        length = reader.varUint();
+        offset = reader.offset;
+      }
+      if (length === 0) {
         continue;
       }
-      reader.offset = offset;
-      const length = reader.varUint();
-      offset = reader.offset;
-      remaining += length;
+      if (mode === 0) {
+        remaining += length;
+      } else {
+        if (remaining > 0) {
+          if (depth >= skipStackCounts.length) {
+            const nextCounts = new Int32Array(skipStackCounts.length * 2);
+            nextCounts.set(skipStackCounts, 0);
+            skipStackCounts = nextCounts;
+            const nextModes = new Uint8Array(skipStackModes.length * 2);
+            nextModes.set(skipStackModes, 0);
+            skipStackModes = nextModes;
+          }
+          skipStackCounts[depth] = remaining;
+          skipStackModes[depth] = 1;
+          depth += 1;
+        }
+        remaining = length;
+        mode = 0;
+      }
       continue;
     }
     if (tag === 6) {
-      reader.offset = offset;
-      const length = reader.varUint();
-      offset = reader.offset;
-      for (let index = 0; index < length; index += 1) {
+      if (offset >= sourceLength) {
+        throw new Error("Unexpected end of compact plan.");
+      }
+      const first = source[offset];
+      let length: number;
+      if (first < 0x80) {
+        offset += 1;
+        length = first;
+      } else {
         reader.offset = offset;
-        const stringId = reader.varUint();
-        if (stringId >= stringCount) {
-          throw new Error(`Invalid string id ${stringId}.`);
-        }
-        skipValue(reader, stringCount);
+        length = reader.varUint();
         offset = reader.offset;
+      }
+      if (length === 0) {
+        continue;
+      }
+      if (mode === 1) {
+        remaining += length;
+      } else {
+        if (remaining > 0) {
+          if (depth >= skipStackCounts.length) {
+            const nextCounts = new Int32Array(skipStackCounts.length * 2);
+            nextCounts.set(skipStackCounts, 0);
+            skipStackCounts = nextCounts;
+            const nextModes = new Uint8Array(skipStackModes.length * 2);
+            nextModes.set(skipStackModes, 0);
+            skipStackModes = nextModes;
+          }
+          skipStackCounts[depth] = remaining;
+          skipStackModes[depth] = 0;
+          depth += 1;
+        }
+        remaining = length;
+        mode = 1;
       }
       continue;
     }

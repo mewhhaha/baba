@@ -10,6 +10,7 @@ import {
   compileStrictIslandParserProgram,
   IslandValidationSession,
 } from "../src/runtime/island_parser.ts";
+import { islandParserWasmBytes } from "../src/runtime/island_parser_wasm_bytes.ts";
 
 const GRAMMAR = String.raw`
 skip WS = /[ \t\r\n]+/ ;
@@ -167,4 +168,122 @@ Deno.test("Rust SIMD island compilation rejects the recursive root island", () =
       ),
     "not a terminal-only long region",
   );
+});
+
+Deno.test("Rust SIMD island LUT cache invalidates on in-place table mutation across all LUT tiers", () => {
+  interface RawExports extends WebAssembly.Exports {
+    readonly memory: WebAssembly.Memory;
+    readonly buffer_base: () => number;
+    readonly validate_island_scalar: (
+      tokens: number,
+      tokenCount: number,
+      transitions: number,
+      terminalCount: number,
+      stateCount: number,
+      startState: number,
+      acceptingMask: number,
+    ) => number;
+    readonly validate_island_simd: (
+      tokens: number,
+      tokenCount: number,
+      transitions: number,
+      terminalCount: number,
+      stateCount: number,
+      startState: number,
+      acceptingMask: number,
+    ) => number;
+  }
+  const instance = new WebAssembly.Instance(
+    new WebAssembly.Module(new Uint8Array(islandParserWasmBytes())),
+  );
+  const exports = instance.exports as RawExports;
+  const base = exports.buffer_base();
+  const transPtr = (base + 15) & ~15;
+  const tokensPtr = transPtr + 16 * 16;
+  const viewU8 = new Uint8Array(exports.memory.buffer);
+  const viewU16 = new Uint16Array(exports.memory.buffer);
+
+  const lengths = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 24, 31, 32, 33, 64, 65];
+  for (const terminalCount of [3, 4, 6, 8, 9]) {
+    const stateCount = 6;
+    const acceptingMask = 1 << 5;
+    // Build deterministic DFA transitions for terminalCount terminals.
+    for (let t = 0; t < terminalCount; t += 1) {
+      for (let s = 0; s < 16; s += 1) {
+        let next = 7;
+        if (s < stateCount) {
+          if (t === terminalCount - 1) {
+            next = 5;
+          } else {
+            next = (s + t + 1) % 5;
+          }
+        }
+        viewU8[transPtr + t * 16 + s] = next;
+      }
+    }
+    for (const length of lengths) {
+      for (let i = 0; i < length; i += 1) {
+        let tok = i % (terminalCount - 1);
+        if (i === length - 1) {
+          tok = terminalCount - 1;
+        }
+        viewU16[(tokensPtr >>> 1) + i] = tok;
+      }
+      const scalar = exports.validate_island_scalar(
+        tokensPtr,
+        length,
+        transPtr,
+        terminalCount,
+        stateCount,
+        0,
+        acceptingMask,
+      );
+      const simd = exports.validate_island_simd(
+        tokensPtr,
+        length,
+        transPtr,
+        terminalCount,
+        stateCount,
+        0,
+        acceptingMask,
+      );
+      assertEquals(simd, scalar);
+    }
+
+    // Mutate the transition table in place at the exact same pointer:
+    // break the terminating transition on terminalCount - 1 so accepted input
+    // must immediately become rejected without reusing stale LUT entries.
+    const length = 65;
+    for (let i = 0; i < length - 1; i += 1) {
+      viewU16[(tokensPtr >>> 1) + i] = i % (terminalCount - 1);
+    }
+    viewU16[(tokensPtr >>> 1) + length - 1] = terminalCount - 1;
+    assertEquals(
+      exports.validate_island_simd(
+        tokensPtr,
+        length,
+        transPtr,
+        terminalCount,
+        stateCount,
+        0,
+        acceptingMask,
+      ),
+      1,
+    );
+    for (let s = 0; s < stateCount; s += 1) {
+      viewU8[transPtr + (terminalCount - 1) * 16 + s] = 7;
+    }
+    assertEquals(
+      exports.validate_island_simd(
+        tokensPtr,
+        length,
+        transPtr,
+        terminalCount,
+        stateCount,
+        0,
+        acceptingMask,
+      ),
+      0,
+    );
+  }
 });

@@ -44,6 +44,41 @@ const NODE_ARENA_WORDS = 6;
 const EDGE_ARENA_WORDS = 4;
 
 const EMPTY_I32 = new Int32Array(0);
+const CPU_TEXT_ENCODER = new TextEncoder();
+
+interface CpuFrontendScratch {
+  u8: Uint8Array;
+  outputIndex: Int32Array;
+  terminal: Int32Array;
+  delimiterClose: Int32Array;
+  stackExpectedClose: Int32Array;
+  stackSyntaxIndex: Int32Array;
+  activeIsland: Int32Array;
+  activeStart: Int32Array;
+  activeLimit: Int32Array;
+  nodeArena: Int32Array;
+  edgeArena: Int32Array;
+  preorder: Int32Array;
+  stack: Int32Array;
+}
+
+function createCpuFrontendScratch(): CpuFrontendScratch {
+  return {
+    u8: new Uint8Array(0),
+    outputIndex: EMPTY_I32,
+    terminal: EMPTY_I32,
+    delimiterClose: EMPTY_I32,
+    stackExpectedClose: new Int32Array(64),
+    stackSyntaxIndex: new Int32Array(64),
+    activeIsland: new Int32Array(32),
+    activeStart: new Int32Array(32),
+    activeLimit: new Int32Array(32),
+    nodeArena: EMPTY_I32,
+    edgeArena: EMPTY_I32,
+    preorder: EMPTY_I32,
+    stack: new Int32Array(64),
+  };
+}
 
 interface PreparedState {
   readonly accepting: boolean;
@@ -112,6 +147,33 @@ interface IslandExecutionContext {
 
 const PREPARED_CPU_PLANS = new WeakMap<GpuFrontendPlan, PreparedCpuPlan>();
 const LEXER_ASCII_TABLES = new WeakMap<LexerPlanTables, Int32Array>();
+const LEXER_ASCII_U8_TABLES = new WeakMap<LexerPlanTables, Uint8Array | null>();
+
+function getPreparedAsciiTransitionsU8(
+  lexer: LexerPlanTables,
+  asciiTransitions: Int32Array,
+): Uint8Array | null {
+  const cached = LEXER_ASCII_U8_TABLES.get(lexer);
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (lexer.stateCount > 255) {
+    LEXER_ASCII_U8_TABLES.set(lexer, null);
+    return null;
+  }
+  const length = lexer.stateCount * ASCII_CLASS_LIMIT;
+  const table = new Uint8Array(length);
+  for (let index = 0; index < length; index += 1) {
+    const target = asciiTransitions[index];
+    if (target < 0) {
+      table[index] = 255;
+    } else {
+      table[index] = target;
+    }
+  }
+  LEXER_ASCII_U8_TABLES.set(lexer, table);
+  return table;
+}
 
 function getPreparedAsciiTransitions(lexer: LexerPlanTables): Int32Array {
   if (lexer.asciiTransitions !== null) {
@@ -450,6 +512,7 @@ export function ingestCpuFrontend(
   lexer: LexerPlanTables,
   source: string,
   options: CpuFrontendOptions,
+  providedScratch?: CpuFrontendScratch,
 ): GpuFrontendResult {
   if (
     options.maxTokens !== undefined &&
@@ -463,21 +526,32 @@ export function ingestCpuFrontend(
   const started = performance.now();
   const prepared = getPreparedCpuPlan(plan);
   const asciiTransitions = getPreparedAsciiTransitions(lexer);
+  const asciiTransitionsU8 = getPreparedAsciiTransitionsU8(
+    lexer,
+    asciiTransitions,
+  );
+  let scratch = providedScratch;
+  if (scratch === undefined) {
+    scratch = createCpuFrontendScratch();
+  }
   const afterUpload = performance.now();
   const rawDiagnostics: RawDiagnostic[] = [];
   const lexed = lex(
     source,
     lexer,
     asciiTransitions,
+    asciiTransitionsU8,
     prepared.terminalClassification,
     rawDiagnostics,
     options.maxTokens,
+    scratch,
   );
   const afterLex = performance.now();
   const syntax = extractSyntaxAndMatchDelimiters(
     lexed,
     prepared,
     rawDiagnostics,
+    scratch,
   );
   const afterDelimiters = performance.now();
   let exec: IslandExecutionContext | undefined;
@@ -489,6 +563,7 @@ export function ingestCpuFrontend(
       plan.rootIsland,
       prepared,
       rawDiagnostics,
+      scratch,
     );
     exec = islandResult.exec;
     rootSlot = islandResult.rootSlot;
@@ -501,8 +576,8 @@ export function ingestCpuFrontend(
         lexed,
         exec,
         rootSlot,
-        prepared,
         options,
+        scratch,
       );
       const symbols = executeCompactSemanticRecipes(
         program,
@@ -553,22 +628,31 @@ export function ingestCpuFrontend(
 export class CpuFrontend {
   readonly plan: GpuFrontendPlan;
   readonly lexer: LexerPlanTables;
+  readonly #scratch: CpuFrontendScratch;
 
   private constructor(plan: GpuFrontendPlan, lexer: LexerPlanTables) {
     this.plan = plan;
     this.lexer = lexer;
+    this.#scratch = createCpuFrontendScratch();
   }
 
   static create(planBytes: Uint8Array): CpuFrontend {
     const plan = decodeGpuFrontendPlan(planBytes);
     const lexer = decodeLexerPlanTables(planBytes);
     getPreparedCpuPlan(plan);
-    getPreparedAsciiTransitions(lexer);
+    const ascii = getPreparedAsciiTransitions(lexer);
+    getPreparedAsciiTransitionsU8(lexer, ascii);
     return new CpuFrontend(plan, lexer);
   }
 
   ingest(source: string, options: CpuFrontendOptions = {}): GpuFrontendResult {
-    return ingestCpuFrontend(this.plan, this.lexer, source, options);
+    return ingestCpuFrontend(
+      this.plan,
+      this.lexer,
+      source,
+      options,
+      this.#scratch,
+    );
   }
 }
 
@@ -576,9 +660,11 @@ function lex(
   source: string,
   lexer: LexerPlanTables,
   asciiTransitions: Int32Array,
+  asciiTransitionsU8: Uint8Array | null,
   terminalClassification: Int32Array,
   diagnostics: RawDiagnostic[],
   maxTokens: number | undefined,
+  scratch: CpuFrontendScratch,
 ): LexedTokens {
   const sourceLength = source.length;
   const startState = lexer.startState;
@@ -594,81 +680,157 @@ function lex(
   let syntaxCount = 0;
   let position = 0;
 
-  while (position < sourceLength) {
-    let state = startState;
-    let cursor = position;
-    let acceptedEnd = -1;
-    let acceptedSpec = -1;
-    while (cursor < sourceLength) {
-      const first = source.charCodeAt(cursor);
-      let target: number;
-      let width = 1;
-      if (first < ASCII_CLASS_LIMIT) {
-        target = asciiTransitions[(state << 7) + first];
-      } else {
-        let codePoint = first;
-        if (first >= 0xd800 && first <= 0xdbff && cursor + 1 < sourceLength) {
-          const second = source.charCodeAt(cursor + 1);
+  let asciiFast = false;
+  let bytes: Uint8Array | null = null;
+  if (asciiTransitionsU8 !== null && sourceLength > 0) {
+    if (scratch.u8.length < sourceLength) {
+      scratch.u8 = new Uint8Array(sourceLength);
+    }
+    const encoded = CPU_TEXT_ENCODER.encodeInto(
+      source,
+      scratch.u8.subarray(0, sourceLength),
+    );
+    if (encoded.read === sourceLength && encoded.written === sourceLength) {
+      asciiFast = true;
+      bytes = scratch.u8;
+    }
+  }
+
+  if (asciiFast && asciiTransitionsU8 !== null && bytes !== null) {
+    while (position < sourceLength) {
+      let state = startState;
+      let cursor = position;
+      let acceptedEnd = -1;
+      let acceptedSpec = -1;
+      while (cursor < sourceLength) {
+        const target = asciiTransitionsU8[(state << 7) + bytes[cursor]];
+        if (target === 255) {
+          break;
+        }
+        cursor += 1;
+        state = target;
+        const spec = acceptSpecByState[state];
+        if (spec >= 0) {
+          acceptedEnd = cursor;
+          acceptedSpec = spec;
+        }
+      }
+      if (acceptedEnd < 0) {
+        diagnostics.push({
+          code: DIAGNOSTIC_LEXICAL,
+          start: position,
+          end: position + 1,
+          subjectId: position,
+          parameter0: bytes[position],
+          parameter1: 0,
+        });
+        position += 1;
+        continue;
+      }
+      if (acceptedSpec < 0 || acceptedSpec >= classLength) {
+        throw new Error(
+          `GPU frontend terminal classification has no lexer spec ${acceptedSpec}.`,
+        );
+      }
+      const terminal = terminalClassification[acceptedSpec];
+      if (tokenCount === capacity) {
+        capacity *= 2;
+        const grown = new Int32Array(capacity * TOKEN_WORDS);
+        grown.set(records);
+        records = grown;
+      }
+      const base = tokenCount * TOKEN_WORDS;
+      records[base] = terminal;
+      records[base + 1] = position;
+      records[base + 2] = acceptedEnd;
+      records[base + 3] = acceptedSpec;
+      tokenCount += 1;
+      if (terminal >= 0) {
+        syntaxCount += 1;
+      }
+      position = acceptedEnd;
+    }
+  } else {
+    while (position < sourceLength) {
+      let state = startState;
+      let cursor = position;
+      let acceptedEnd = -1;
+      let acceptedSpec = -1;
+      while (cursor < sourceLength) {
+        const first = source.charCodeAt(cursor);
+        let target: number;
+        let width = 1;
+        if (first < ASCII_CLASS_LIMIT) {
+          target = asciiTransitions[(state << 7) + first];
+        } else {
+          let codePoint = first;
+          if (
+            first >= 0xd800 && first <= 0xdbff && cursor + 1 < sourceLength
+          ) {
+            const second = source.charCodeAt(cursor + 1);
+            if (second >= 0xdc00 && second <= 0xdfff) {
+              codePoint = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
+              width = 2;
+            }
+          }
+          target = planTransition(lexer, state, codePoint);
+        }
+        if (target < 0) {
+          break;
+        }
+        cursor += width;
+        state = target;
+        const spec = acceptSpecByState[state];
+        if (spec >= 0) {
+          acceptedEnd = cursor;
+          acceptedSpec = spec;
+        }
+      }
+      if (acceptedEnd < 0) {
+        const first = source.charCodeAt(position);
+        let width = 1;
+        if (
+          first >= 0xd800 && first <= 0xdbff && position + 1 < sourceLength
+        ) {
+          const second = source.charCodeAt(position + 1);
           if (second >= 0xdc00 && second <= 0xdfff) {
-            codePoint = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
             width = 2;
           }
         }
-        target = planTransition(lexer, state, codePoint);
+        diagnostics.push({
+          code: DIAGNOSTIC_LEXICAL,
+          start: position,
+          end: position + width,
+          subjectId: position,
+          parameter0: first,
+          parameter1: 0,
+        });
+        position += width;
+        continue;
       }
-      if (target < 0) {
-        break;
+      if (acceptedSpec < 0 || acceptedSpec >= classLength) {
+        throw new Error(
+          `GPU frontend terminal classification has no lexer spec ${acceptedSpec}.`,
+        );
       }
-      cursor += width;
-      state = target;
-      const spec = acceptSpecByState[state];
-      if (spec >= 0) {
-        acceptedEnd = cursor;
-        acceptedSpec = spec;
+      const terminal = terminalClassification[acceptedSpec];
+      if (tokenCount === capacity) {
+        capacity *= 2;
+        const grown = new Int32Array(capacity * TOKEN_WORDS);
+        grown.set(records);
+        records = grown;
       }
-    }
-    if (acceptedEnd < 0) {
-      const first = source.charCodeAt(position);
-      let width = 1;
-      if (first >= 0xd800 && first <= 0xdbff && position + 1 < sourceLength) {
-        const second = source.charCodeAt(position + 1);
-        if (second >= 0xdc00 && second <= 0xdfff) {
-          width = 2;
-        }
+      const base = tokenCount * TOKEN_WORDS;
+      records[base] = terminal;
+      records[base + 1] = position;
+      records[base + 2] = acceptedEnd;
+      records[base + 3] = acceptedSpec;
+      tokenCount += 1;
+      if (terminal >= 0) {
+        syntaxCount += 1;
       }
-      diagnostics.push({
-        code: DIAGNOSTIC_LEXICAL,
-        start: position,
-        end: position + width,
-        subjectId: position,
-        parameter0: first,
-        parameter1: 0,
-      });
-      position += width;
-      continue;
+      position = acceptedEnd;
     }
-    if (acceptedSpec < 0 || acceptedSpec >= classLength) {
-      throw new Error(
-        `GPU frontend terminal classification has no lexer spec ${acceptedSpec}.`,
-      );
-    }
-    const terminal = terminalClassification[acceptedSpec];
-    if (tokenCount === capacity) {
-      capacity *= 2;
-      const grown = new Int32Array(capacity * TOKEN_WORDS);
-      grown.set(records);
-      records = grown;
-    }
-    const base = tokenCount * TOKEN_WORDS;
-    records[base] = terminal;
-    records[base + 1] = position;
-    records[base + 2] = acceptedEnd;
-    records[base + 3] = acceptedSpec;
-    tokenCount += 1;
-    if (terminal >= 0) {
-      syntaxCount += 1;
-    }
-    position = acceptedEnd;
   }
   if (maxTokens !== undefined && tokenCount > maxTokens) {
     diagnostics.push({
@@ -687,14 +849,22 @@ function extractSyntaxAndMatchDelimiters(
   lexed: LexedTokens,
   prepared: PreparedCpuPlan,
   diagnostics: RawDiagnostic[],
+  scratch: CpuFrontendScratch,
 ): SyntaxView {
   const records = lexed.records;
   const tokenCount = lexed.tokenCount;
   const syntaxCount = lexed.syntaxCount;
-  const outputIndex = new Int32Array(syntaxCount);
-  const terminal = new Int32Array(syntaxCount);
-  const delimiterClose = new Int32Array(syntaxCount);
-  delimiterClose.fill(-1);
+  if (scratch.outputIndex.length < syntaxCount) {
+    scratch.outputIndex = new Int32Array(syntaxCount);
+    scratch.terminal = new Int32Array(syntaxCount);
+    scratch.delimiterClose = new Int32Array(syntaxCount);
+  }
+  const outputIndex = scratch.outputIndex;
+  const terminal = scratch.terminal;
+  const delimiterClose = scratch.delimiterClose;
+  if (syntaxCount > 0) {
+    delimiterClose.fill(-1, 0, syntaxCount);
+  }
 
   if (!prepared.hasDelimiters) {
     let syntaxWrite = 0;
@@ -713,9 +883,9 @@ function extractSyntaxAndMatchDelimiters(
   const openByClose = prepared.openByClose;
   const delimiterLimit = closeByOpen.length;
 
-  let stackCapacity = 64;
-  let stackExpectedClose = new Int32Array(stackCapacity);
-  let stackSyntaxIndex = new Int32Array(stackCapacity);
+  let stackExpectedClose = scratch.stackExpectedClose;
+  let stackSyntaxIndex = scratch.stackSyntaxIndex;
+  let stackCapacity = stackExpectedClose.length;
   let stackTop = 0;
   let syntaxWrite = 0;
 
@@ -740,9 +910,11 @@ function extractSyntaxAndMatchDelimiters(
         const grownClose = new Int32Array(stackCapacity);
         grownClose.set(stackExpectedClose);
         stackExpectedClose = grownClose;
+        scratch.stackExpectedClose = grownClose;
         const grownIndex = new Int32Array(stackCapacity);
         grownIndex.set(stackSyntaxIndex);
         stackSyntaxIndex = grownIndex;
+        scratch.stackSyntaxIndex = grownIndex;
       }
       stackExpectedClose[stackTop] = expectedClose;
       stackSyntaxIndex[stackTop] = syntaxIdx;
@@ -801,6 +973,7 @@ function createIslandExecutionContext(
   syntax: SyntaxView,
   rootIsland: number,
   prepared: PreparedCpuPlan,
+  scratch: CpuFrontendScratch,
 ): IslandExecutionContext {
   let nodeCapacity = (syntax.count >>> 1) + 16;
   if (nodeCapacity < 16) {
@@ -810,6 +983,12 @@ function createIslandExecutionContext(
   if (edgeCapacity < 32) {
     edgeCapacity = 32;
   }
+  if (scratch.nodeArena.length < nodeCapacity * NODE_ARENA_WORDS) {
+    scratch.nodeArena = new Int32Array(nodeCapacity * NODE_ARENA_WORDS);
+  }
+  if (scratch.edgeArena.length < edgeCapacity * EDGE_ARENA_WORDS) {
+    scratch.edgeArena = new Int32Array(edgeCapacity * EDGE_ARENA_WORDS);
+  }
   return {
     tokenRecords,
     syntaxOutputIndex: syntax.outputIndex,
@@ -817,15 +996,15 @@ function createIslandExecutionContext(
     syntaxDelimiterClose: syntax.delimiterClose,
     syntaxCount: syntax.count,
     prepared,
-    activeIsland: new Int32Array(32),
-    activeStart: new Int32Array(32),
-    activeLimit: new Int32Array(32),
+    activeIsland: scratch.activeIsland,
+    activeStart: scratch.activeStart,
+    activeLimit: scratch.activeLimit,
     activeDepth: 0,
-    nodeArena: new Int32Array(nodeCapacity * NODE_ARENA_WORDS),
-    nodeCapacity,
+    nodeArena: scratch.nodeArena,
+    nodeCapacity: (scratch.nodeArena.length / NODE_ARENA_WORDS) | 0,
     nodeCount: 0,
-    edgeArena: new Int32Array(edgeCapacity * EDGE_ARENA_WORDS),
-    edgeCapacity,
+    edgeArena: scratch.edgeArena,
+    edgeCapacity: (scratch.edgeArena.length / EDGE_ARENA_WORDS) | 0,
     edgeCount: 0,
     farthestToken: 0,
     farthestIsland: rootIsland,
@@ -840,14 +1019,21 @@ function executeRootIsland(
   rootIsland: number,
   prepared: PreparedCpuPlan,
   diagnostics: RawDiagnostic[],
+  scratch: CpuFrontendScratch,
 ): { readonly exec: IslandExecutionContext; readonly rootSlot: number } {
   const exec = createIslandExecutionContext(
     tokenRecords,
     syntax,
     rootIsland,
     prepared,
+    scratch,
   );
   let rootSlot = runIsland(rootIsland, 0, syntax.count, exec, true);
+  scratch.activeIsland = exec.activeIsland;
+  scratch.activeStart = exec.activeStart;
+  scratch.activeLimit = exec.activeLimit;
+  scratch.nodeArena = exec.nodeArena;
+  scratch.edgeArena = exec.edgeArena;
   if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
     return { exec, rootSlot };
   }
@@ -861,6 +1047,11 @@ function executeRootIsland(
   exec.farthestState = 0;
   exec.lastNextToken = 0;
   rootSlot = runIsland(rootIsland, 0, syntax.count, exec, false);
+  scratch.activeIsland = exec.activeIsland;
+  scratch.activeStart = exec.activeStart;
+  scratch.activeLimit = exec.activeLimit;
+  scratch.nodeArena = exec.nodeArena;
+  scratch.edgeArena = exec.edgeArena;
   if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
     return { exec, rootSlot };
   }
@@ -890,32 +1081,13 @@ function executeRootIsland(
   return { exec, rootSlot: -1 };
 }
 
-function appendArenaEdge(
-  exec: IslandExecutionContext,
-  field: number,
-  targetCategory: number,
-  targetId: number,
-  lastEdge: number,
-): number {
-  const edgeSlot = exec.edgeCount;
-  if (edgeSlot === exec.edgeCapacity) {
-    const grownCapacity = exec.edgeCapacity * 2;
-    const grown = new Int32Array(grownCapacity * EDGE_ARENA_WORDS);
-    grown.set(exec.edgeArena);
-    exec.edgeArena = grown;
-    exec.edgeCapacity = grownCapacity;
-  }
-  const edgeArena = exec.edgeArena;
-  const base = edgeSlot * EDGE_ARENA_WORDS;
-  edgeArena[base] = field;
-  edgeArena[base + 1] = targetCategory;
-  edgeArena[base + 2] = targetId;
-  edgeArena[base + 3] = -1;
-  if (lastEdge >= 0) {
-    edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
-  }
-  exec.edgeCount = edgeSlot + 1;
-  return edgeSlot;
+function growEdgeArena(exec: IslandExecutionContext): Int32Array {
+  const grownCapacity = exec.edgeCapacity * 2;
+  const grown = new Int32Array(grownCapacity * EDGE_ARENA_WORDS);
+  grown.set(exec.edgeArena);
+  exec.edgeArena = grown;
+  exec.edgeCapacity = grownCapacity;
+  return grown;
 }
 
 function runIsland(
@@ -931,12 +1103,18 @@ function runIsland(
   const activeIsland = exec.activeIsland;
   const activeStart = exec.activeStart;
   const activeLimit = exec.activeLimit;
-  for (let frame = activeDepth - 1; frame >= 0; frame -= 1) {
-    if (activeStart[frame] !== start || activeLimit[frame] !== limit) {
-      break;
-    }
-    if (activeIsland[frame] === islandId) {
-      return -1;
+  if (
+    activeDepth > 0 &&
+    activeStart[activeDepth - 1] === start &&
+    activeLimit[activeDepth - 1] === limit
+  ) {
+    for (let frame = activeDepth - 1; frame >= 0; frame -= 1) {
+      if (activeStart[frame] !== start || activeLimit[frame] !== limit) {
+        break;
+      }
+      if (activeIsland[frame] === islandId) {
+        return -1;
+      }
     }
   }
 
@@ -1001,87 +1179,112 @@ function runIsland(
 
     const islandInputs = statePlan.islandInputs;
     const totalIslandTransitions = islandInputs.length;
+    if (totalIslandTransitions === 0) {
+      if (termTarget < 0) {
+        break;
+      }
+      const edgeSlot = exec.edgeCount;
+      let edgeArena = exec.edgeArena;
+      if (edgeSlot === exec.edgeCapacity) {
+        edgeArena = growEdgeArena(exec);
+      }
+      const base = edgeSlot * EDGE_ARENA_WORDS;
+      edgeArena[base] = termField;
+      edgeArena[base + 1] = 0;
+      edgeArena[base + 2] = syntaxOutputIndex[cursor];
+      edgeArena[base + 3] = -1;
+      if (lastEdge >= 0) {
+        edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
+      } else {
+        firstEdge = edgeSlot;
+      }
+      exec.edgeCount = edgeSlot + 1;
+      lastEdge = edgeSlot;
+      edgeCount += 1;
+      state = termTarget;
+      cursor += 1;
+      continue;
+    }
+
     let bestNestedSlot = -1;
     let bestNestedNext = -1;
     let bestNestedTarget = -1;
     let bestNestedField = 0;
 
-    if (totalIslandTransitions > 0) {
-      let iterStart = 0;
-      let iterEnd = totalIslandTransitions;
-      let usePrunedList = false;
-      const rowStarts = statePlan.islandRowStarts;
-      const byTerminal = statePlan.islandByTerminal;
-      if (prune && tokenTerminal + 1 < rowStarts.length) {
-        iterStart = rowStarts[tokenTerminal];
-        iterEnd = rowStarts[tokenTerminal + 1];
-        usePrunedList = true;
-      }
+    let iterStart = 0;
+    let iterEnd = totalIslandTransitions;
+    let usePrunedList = false;
+    const rowStarts = statePlan.islandRowStarts;
+    const byTerminal = statePlan.islandByTerminal;
+    if (prune && tokenTerminal + 1 < rowStarts.length) {
+      iterStart = rowStarts[tokenTerminal];
+      iterEnd = rowStarts[tokenTerminal + 1];
+      usePrunedList = true;
+    }
 
-      for (let iter = iterStart; iter < iterEnd; iter += 1) {
-        let index = iter;
-        if (usePrunedList) {
-          index = byTerminal[iter];
-        }
-        const nestedIsland = islandInputs[index];
-        if (nestedIsland >= boundaryKinds.length) {
-          throw new Error(
-            `GPU frontend plan has no boundary for island ${nestedIsland}.`,
-          );
-        }
-        const boundaryKind = boundaryKinds[nestedIsland];
-        let nestedLimit = limit;
-        let requiresExactLimit = false;
-        if (
-          boundaryKind === BOUNDARY_PAIRED ||
-          boundaryKind === BOUNDARY_SEPARATED
-        ) {
-          if (tokenTerminal !== boundaryOpenTerminals[nestedIsland]) {
-            continue;
-          }
-          const close = syntaxDelimiterClose[cursor];
-          if (close < 0 || close >= limit) {
-            continue;
-          }
-          nestedLimit = close + 1;
-          requiresExactLimit = true;
-        }
-        const savedNodeCount = exec.nodeCount;
-        const savedEdgeCount = exec.edgeCount;
-        const childSlot = runIsland(
-          nestedIsland,
-          cursor,
-          nestedLimit,
-          exec,
-          prune,
-        );
-        if (childSlot < 0) {
-          exec.nodeCount = savedNodeCount;
-          exec.edgeCount = savedEdgeCount;
-          continue;
-        }
-        const childNext = exec.lastNextToken;
-        if (requiresExactLimit && childNext !== nestedLimit) {
-          exec.nodeCount = savedNodeCount;
-          exec.edgeCount = savedEdgeCount;
-          continue;
-        }
-        if (bestNestedSlot >= 0) {
-          if (bestNestedNext === childNext) {
-            exec.activeDepth = activeDepth;
-            return -1;
-          }
-          if (bestNestedNext > childNext) {
-            exec.nodeCount = savedNodeCount;
-            exec.edgeCount = savedEdgeCount;
-            continue;
-          }
-        }
-        bestNestedSlot = childSlot;
-        bestNestedNext = childNext;
-        bestNestedTarget = statePlan.islandTargets[index];
-        bestNestedField = statePlan.islandFields[index];
+    for (let iter = iterStart; iter < iterEnd; iter += 1) {
+      let index = iter;
+      if (usePrunedList) {
+        index = byTerminal[iter];
       }
+      const nestedIsland = islandInputs[index];
+      if (nestedIsland >= boundaryKinds.length) {
+        throw new Error(
+          `GPU frontend plan has no boundary for island ${nestedIsland}.`,
+        );
+      }
+      const boundaryKind = boundaryKinds[nestedIsland];
+      let nestedLimit = limit;
+      let requiresExactLimit = false;
+      if (
+        boundaryKind === BOUNDARY_PAIRED ||
+        boundaryKind === BOUNDARY_SEPARATED
+      ) {
+        if (tokenTerminal !== boundaryOpenTerminals[nestedIsland]) {
+          continue;
+        }
+        const close = syntaxDelimiterClose[cursor];
+        if (close < 0 || close >= limit) {
+          continue;
+        }
+        nestedLimit = close + 1;
+        requiresExactLimit = true;
+      }
+      const savedNodeCount = exec.nodeCount;
+      const savedEdgeCount = exec.edgeCount;
+      const childSlot = runIsland(
+        nestedIsland,
+        cursor,
+        nestedLimit,
+        exec,
+        prune,
+      );
+      if (childSlot < 0) {
+        exec.nodeCount = savedNodeCount;
+        exec.edgeCount = savedEdgeCount;
+        continue;
+      }
+      const childNext = exec.lastNextToken;
+      if (requiresExactLimit && childNext !== nestedLimit) {
+        exec.nodeCount = savedNodeCount;
+        exec.edgeCount = savedEdgeCount;
+        continue;
+      }
+      if (bestNestedSlot >= 0) {
+        if (bestNestedNext === childNext) {
+          exec.activeDepth = activeDepth;
+          return -1;
+        }
+        if (bestNestedNext > childNext) {
+          exec.nodeCount = savedNodeCount;
+          exec.edgeCount = savedEdgeCount;
+          continue;
+        }
+      }
+      bestNestedSlot = childSlot;
+      bestNestedNext = childNext;
+      bestNestedTarget = statePlan.islandTargets[index];
+      bestNestedField = statePlan.islandFields[index];
     }
 
     if (
@@ -1092,16 +1295,22 @@ function runIsland(
         exec.activeDepth = activeDepth;
         return -1;
       }
-      const edgeSlot = appendArenaEdge(
-        exec,
-        termField,
-        0,
-        syntaxOutputIndex[cursor],
-        lastEdge,
-      );
-      if (firstEdge < 0) {
+      const edgeSlot = exec.edgeCount;
+      let edgeArena = exec.edgeArena;
+      if (edgeSlot === exec.edgeCapacity) {
+        edgeArena = growEdgeArena(exec);
+      }
+      const base = edgeSlot * EDGE_ARENA_WORDS;
+      edgeArena[base] = termField;
+      edgeArena[base + 1] = 0;
+      edgeArena[base + 2] = syntaxOutputIndex[cursor];
+      edgeArena[base + 3] = -1;
+      if (lastEdge >= 0) {
+        edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
+      } else {
         firstEdge = edgeSlot;
       }
+      exec.edgeCount = edgeSlot + 1;
       lastEdge = edgeSlot;
       edgeCount += 1;
       state = termTarget;
@@ -1111,16 +1320,22 @@ function runIsland(
     if (bestNestedSlot < 0) {
       break;
     }
-    const edgeSlot = appendArenaEdge(
-      exec,
-      bestNestedField,
-      1,
-      bestNestedSlot,
-      lastEdge,
-    );
-    if (firstEdge < 0) {
+    const edgeSlot = exec.edgeCount;
+    let edgeArena = exec.edgeArena;
+    if (edgeSlot === exec.edgeCapacity) {
+      edgeArena = growEdgeArena(exec);
+    }
+    const base = edgeSlot * EDGE_ARENA_WORDS;
+    edgeArena[base] = bestNestedField;
+    edgeArena[base + 1] = 1;
+    edgeArena[base + 2] = bestNestedSlot;
+    edgeArena[base + 3] = -1;
+    if (lastEdge >= 0) {
+      edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
+    } else {
       firstEdge = edgeSlot;
     }
+    exec.edgeCount = edgeSlot + 1;
     lastEdge = edgeSlot;
     edgeCount += 1;
     state = bestNestedTarget;
@@ -1153,7 +1368,7 @@ function runIsland(
   }
   const nodeArena = exec.nodeArena;
   const nodeBase = nodeSlot * NODE_ARENA_WORDS;
-  nodeArena[nodeBase] = islandId;
+  nodeArena[nodeBase] = island.ruleId;
   nodeArena[nodeBase + 1] = nodeStart;
   nodeArena[nodeBase + 2] = end;
   nodeArena[nodeBase + 3] = firstEdge;
@@ -1168,8 +1383,8 @@ function materializeProgram(
   lexed: LexedTokens,
   exec: IslandExecutionContext,
   rootSlot: number,
-  prepared: PreparedCpuPlan,
   options: CpuFrontendOptions,
+  scratch: CpuFrontendScratch,
 ): CompactFrontendProgram {
   const nodeArena = exec.nodeArena;
   const edgeArena = exec.edgeArena;
@@ -1178,8 +1393,11 @@ function materializeProgram(
   const rootEnd = nodeArena[rootBase + 2];
 
   // Iterative preorder traversal over reachable nodes in the flat arena.
-  const preorder = new Int32Array(exec.nodeCount);
-  let stack = new Int32Array(Math.max(64, Math.min(exec.nodeCount, 4096)));
+  if (scratch.preorder.length < exec.nodeCount) {
+    scratch.preorder = new Int32Array(exec.nodeCount);
+  }
+  const preorder = scratch.preorder;
+  let stack = scratch.stack;
   let stackTop = 0;
   stack[stackTop] = rootSlot;
   stackTop += 1;
@@ -1204,6 +1422,7 @@ function materializeProgram(
           const grown = new Int32Array(stack.length * 2);
           grown.set(stack);
           stack = grown;
+          scratch.stack = grown;
         }
         stack[stackTop] = edgeArena[eBase + 2];
         stackTop += 1;
@@ -1250,7 +1469,6 @@ function materializeProgram(
 
   const nodeRecords = new Int32Array(nodeCount * NODE_WORDS);
   const edgeRecords = new Int32Array(edgeCount * EDGE_WORDS);
-  const islands = prepared.islands;
   let edgeOffset = 0;
 
   for (let nodeIndex = 0; nodeIndex < nodeCount; nodeIndex += 1) {
@@ -1258,7 +1476,7 @@ function materializeProgram(
     const arenaBase = slot * NODE_ARENA_WORDS;
     const nodeEdgeCount = nodeArena[arenaBase + 4];
     const nodeBase = nodeIndex * NODE_WORDS;
-    nodeRecords[nodeBase] = islands[nodeArena[arenaBase]].ruleId;
+    nodeRecords[nodeBase] = nodeArena[arenaBase];
     nodeRecords[nodeBase + 1] = 0;
     nodeRecords[nodeBase + 2] = nodeArena[arenaBase + 1];
     nodeRecords[nodeBase + 3] = nodeArena[arenaBase + 2];

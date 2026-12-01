@@ -23,7 +23,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/compact_plan_binary.ts",
       role: "compact-runtime-metadata-codec",
-      hash: "fnv1a64:fabbb39889b5eaac",
+      hash: "fnv1a64:418928127741bd3c",
     },
     {
       path: "src/targets/runtime/parser_plan_contract.ts",
@@ -33,12 +33,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/wasm_plan.ts",
       role: "combined-wasm-parser-plan-format",
-      hash: "fnv1a64:df6040d894fb48fd",
+      hash: "fnv1a64:a8b9f1f3f901a912",
     },
     {
       path: "src/runtime/generated_wasm.ts",
       role: "generated-wasm-parser-loader",
-      hash: "fnv1a64:c4883b232949c5c6",
+      hash: "fnv1a64:742ed2001ec3a1ca",
     },
     {
       path: "src/runtime/island_parser.ts",
@@ -58,7 +58,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/island_parser_wasm_bytes.ts",
       role: "island-parser-embedded-bytes",
-      hash: "fnv1a64:d125af6abd28024d",
+      hash: "fnv1a64:8554c7d75813bd9d",
     },
     {
       path: "src/targets/runtime/diagnostic_codes.ts",
@@ -103,12 +103,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/wasm_engine_rs/src/lib.rs",
       role: "wasm-core-runtime-rust-source",
-      hash: "fnv1a64:1cc41646adff0f94",
+      hash: "fnv1a64:d8504f6bbe3cfd79",
     },
     {
       path: "src/targets/runtime/wasm_core_runtime_bytes.ts",
       role: "wasm-core-runtime-embedded-bytes",
-      hash: "fnv1a64:08f36243ddf86c2f",
+      hash: "fnv1a64:c4b93acee009637c",
     },
     {
       path: "src/targets/runtime/island_parser_rs/Cargo.toml",
@@ -128,7 +128,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/island_parser_rs/src/lib.rs",
       role: "island-parser-rust-source",
-      hash: "fnv1a64:587a284ea2b08d5c",
+      hash: "fnv1a64:aca70dbca0df8df4",
     },
     {
       path: "src/targets/runtime/provenance.ts",
@@ -137,7 +137,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     },
   ] as const;
 
-export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:d6dcd311fb714ee1" as const;
+export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:281c0524367c0872" as const;
 
 export const RUNTIME_IMPLEMENTATION_METADATA: RuntimeImplementationMetadata = {
   format: RUNTIME_IMPLEMENTATION_FORMAT,

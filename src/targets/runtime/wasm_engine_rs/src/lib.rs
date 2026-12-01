@@ -91,6 +91,8 @@ extern "C" {
 }
 
 const MAX_SELF_LOOP_LUT_STATES: usize = 1024;
+const MAX_U8_ASCII_STATES: usize = 254;
+const MAX_ISLAND_FUSED_TERMINALS: usize = 256;
 
 static mut PLAN_BASE: i32 = -1;
 static mut PLAN_LENGTH: i32 = 0;
@@ -100,6 +102,11 @@ static mut SELF_LOOP_PLAN_GEN: u32 = 1;
 static mut SELF_LOOP_LUT_GEN: [u32; MAX_SELF_LOOP_LUT_STATES] = [0; MAX_SELF_LOOP_LUT_STATES];
 static mut SELF_LOOP_LUTS: [[u8; 16]; MAX_SELF_LOOP_LUT_STATES] =
     [[0; 16]; MAX_SELF_LOOP_LUT_STATES];
+static mut ASCII_U8_PLAN_GEN: u32 = 0;
+static mut ASCII_U8_TABLE: [u8; MAX_U8_ASCII_STATES * 128] = [0; MAX_U8_ASCII_STATES * 128];
+static mut ISLAND_FUSED_PLAN_GEN: u32 = 0;
+static mut ISLAND_FUSED_TRANS: [i32; MAX_ISLAND_FUSED_TERMINALS * 8] =
+    [0; MAX_ISLAND_FUSED_TERMINALS * 8];
 
 #[inline]
 unsafe fn load_i32(addr: i32) -> i32 {
@@ -649,6 +656,9 @@ pub extern "C" fn lex_all(
         return LEX_STATUS_MEMO_REQUIRED;
     }
     if !cursor.memo_enabled && cursor.tables.all_accepts_fast && cursor.tables.ascii_i16_ptr > 0 {
+        if cursor.tables.state_count > 0 && (cursor.tables.state_count as usize) <= MAX_U8_ASCII_STATES {
+            return lex_all_fast_ascii_u8(&cursor.tables, src, len, tokens, cursor.memo_words);
+        }
         return lex_all_fast_ascii_i16(&cursor.tables, src, len, tokens, cursor.memo_words);
     }
     let mut count = 0;
@@ -758,6 +768,284 @@ unsafe fn simd_skip_self_loop(mut ptr: usize, src_end: usize, state: usize) -> u
         ptr += 16;
     }
     ptr
+}
+
+#[cold]
+#[inline(never)]
+fn ensure_ascii_u8_table(ascii_i16_ptr: usize, state_count: i32, plan_gen: u32) {
+    let total = (state_count as usize) << 7;
+    let dst = core::ptr::addr_of_mut!(ASCII_U8_TABLE) as *mut u8;
+    let mut i = 0usize;
+    while i < total {
+        let t = unsafe { core::ptr::read_unaligned((ascii_i16_ptr + (i << 1)) as *const i16) as i32 };
+        let b = if (t as u32) < (state_count as u32) {
+            t as u8
+        } else {
+            0xFF
+        };
+        unsafe {
+            *dst.add(i) = b;
+        }
+        i += 1;
+    }
+    unsafe {
+        ASCII_U8_PLAN_GEN = plan_gen;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn build_self_loop_lut_u8(ascii_u8_ptr: usize, state: i32, gen: u32) {
+    let s = state as usize;
+    let row_ptr = ascii_u8_ptr + (s << 7);
+    let target_byte = state as u8;
+    let mut lut = [0u8; 16];
+    let mut c = 0usize;
+    while c < 128 {
+        let b = unsafe { *((row_ptr + c) as *const u8) };
+        if b == target_byte {
+            lut[c & 15] |= 1u8 << (c >> 4);
+        }
+        c += 1;
+    }
+    unsafe {
+        SELF_LOOP_LUTS[s] = lut;
+        SELF_LOOP_LUT_GEN[s] = gen;
+    }
+}
+
+fn lex_all_fast_ascii_u8(
+    tables: &LexerTables,
+    src: i32,
+    len: i32,
+    tokens: i32,
+    memo_words: i32,
+) -> i32 {
+    let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
+    if unsafe { ASCII_U8_PLAN_GEN } != plan_gen {
+        ensure_ascii_u8_table(
+            (tables.ascii_i16_ptr as u32) as usize,
+            tables.state_count,
+            plan_gen,
+        );
+    }
+    let src_base = (src as u32) as usize;
+    let src_end = src_base + ((len as u32 as usize) << 1);
+    let ascii_u8_ptr = core::ptr::addr_of!(ASCII_U8_TABLE) as usize;
+    let fast_specs_ptr = (tables.fast_specs as u32) as usize;
+    let start_state = tables.start_state;
+    let state_count = tables.state_count as u32;
+    let len_i64 = len as i64;
+    let mut offset_ptr = src_base;
+    let mut out_ptr = (tokens as u32) as usize;
+    let mut count = 0_i32;
+    let mut wasted = 0_i64;
+
+    while offset_ptr < src_end {
+        let start_ptr = offset_ptr;
+        let mut ptr = start_ptr;
+        let mut state = start_state;
+        let mut best_spec = -1_i32;
+        let mut best_end_ptr = start_ptr;
+        let mut best_state = -1_i32;
+
+        while ptr < src_end {
+            let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
+            let target: i32;
+            let next_ptr: usize;
+            if unit < 128 {
+                let cell = ascii_u8_ptr + ((state as usize) << 7) + (unit as usize);
+                target = unsafe { *(cell as *const u8) as i32 };
+                next_ptr = ptr + 2;
+            } else {
+                let (t, width_bytes) = step_non_ascii(
+                    tables,
+                    state,
+                    src,
+                    len,
+                    ((ptr - src_base) >> 1) as i32,
+                    unit,
+                );
+                target = t;
+                next_ptr = ptr + width_bytes;
+            }
+            if (target as u32) >= state_count {
+                break;
+            }
+            let prev_state = state;
+            ptr = next_ptr;
+            state = target;
+            if state == prev_state && ptr + 16 <= src_end {
+                let s = state as usize;
+                if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
+                    build_self_loop_lut_u8(ascii_u8_ptr, state, plan_gen);
+                }
+                ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
+            }
+            let accept = unsafe {
+                core::ptr::read_unaligned((fast_specs_ptr + ((state as usize) << 2)) as *const i32)
+            };
+            if accept >= 0 {
+                best_spec = accept;
+                best_end_ptr = ptr;
+                best_state = state;
+            }
+        }
+
+        if ptr != best_end_ptr {
+            wasted += ((ptr - best_end_ptr) >> 1) as i64;
+            if memo_words > 0 && wasted > len_i64 {
+                return LEX_STATUS_MEMO_REQUIRED;
+            }
+        }
+
+        let start_idx = ((start_ptr - src_base) >> 1) as i32;
+        let spec: i32;
+        let end_idx: i32;
+        if best_spec >= 0 {
+            spec = best_spec;
+            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
+            offset_ptr = best_end_ptr;
+        } else {
+            let decoded = decode_code_point(src, start_idx, len);
+            spec = -1;
+            end_idx = start_idx + decoded.width;
+            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
+        }
+
+        unsafe {
+            let lo = (spec as u32 as u64) | ((start_idx as u32 as u64) << 32);
+            let hi = (end_idx as u32 as u64) | ((best_state as u32 as u64) << 32);
+            core::ptr::write_unaligned(out_ptr as *mut u64, lo);
+            core::ptr::write_unaligned((out_ptr + 8) as *mut u64, hi);
+        }
+        out_ptr += 16;
+        count += 1;
+    }
+    count
+}
+
+fn lex_incremental_fast_ascii_u8(
+    tables: &LexerTables,
+    src: i32,
+    len: i32,
+    start: i32,
+    minimum_end: i32,
+    tokens: i32,
+    memo_words: i32,
+) -> i32 {
+    let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
+    if unsafe { ASCII_U8_PLAN_GEN } != plan_gen {
+        ensure_ascii_u8_table(
+            (tables.ascii_i16_ptr as u32) as usize,
+            tables.state_count,
+            plan_gen,
+        );
+    }
+    let src_base = (src as u32) as usize;
+    let src_end = src_base + ((len as u32 as usize) << 1);
+    let min_end_ptr = src_base + ((minimum_end as u32 as usize) << 1);
+    let ascii_u8_ptr = core::ptr::addr_of!(ASCII_U8_TABLE) as usize;
+    let fast_specs_ptr = (tables.fast_specs as u32) as usize;
+    let start_state = tables.start_state;
+    let state_count = tables.state_count as u32;
+    let len_i64 = len as i64;
+    let mut offset_ptr = src_base + ((start as u32 as usize) << 1);
+    let mut out_ptr = (tokens as u32) as usize;
+    let mut count = 0_i32;
+    let mut wasted = 0_i64;
+
+    while offset_ptr < min_end_ptr {
+        let start_ptr = offset_ptr;
+        let mut ptr = start_ptr;
+        let mut state = start_state;
+        let mut best_spec = -1_i32;
+        let mut best_end_ptr = start_ptr;
+        let mut best_state = -1_i32;
+        let mut dependency_end_ptr = start_ptr;
+
+        while ptr < src_end {
+            let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
+            let target: i32;
+            let next_ptr: usize;
+            if unit < 128 {
+                let cell = ascii_u8_ptr + ((state as usize) << 7) + (unit as usize);
+                target = unsafe { *(cell as *const u8) as i32 };
+                next_ptr = ptr + 2;
+            } else {
+                let (t, width_bytes) = step_non_ascii(
+                    tables,
+                    state,
+                    src,
+                    len,
+                    ((ptr - src_base) >> 1) as i32,
+                    unit,
+                );
+                target = t;
+                next_ptr = ptr + width_bytes;
+            }
+            if next_ptr > dependency_end_ptr {
+                dependency_end_ptr = next_ptr;
+            }
+            if (target as u32) >= state_count {
+                break;
+            }
+            let prev_state = state;
+            ptr = next_ptr;
+            state = target;
+            if state == prev_state && ptr + 16 <= src_end {
+                let s = state as usize;
+                if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
+                    build_self_loop_lut_u8(ascii_u8_ptr, state, plan_gen);
+                }
+                ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
+                if ptr > dependency_end_ptr {
+                    dependency_end_ptr = ptr;
+                }
+            }
+            let accept = unsafe {
+                core::ptr::read_unaligned((fast_specs_ptr + ((state as usize) << 2)) as *const i32)
+            };
+            if accept >= 0 {
+                best_spec = accept;
+                best_end_ptr = ptr;
+                best_state = state;
+            }
+        }
+
+        if ptr != best_end_ptr {
+            wasted += ((ptr - best_end_ptr) >> 1) as i64;
+            if memo_words > 0 && wasted > len_i64 {
+                return LEX_STATUS_MEMO_REQUIRED;
+            }
+        }
+
+        let start_idx = ((start_ptr - src_base) >> 1) as i32;
+        let spec: i32;
+        let end_idx: i32;
+        if best_spec >= 0 {
+            spec = best_spec;
+            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
+            offset_ptr = best_end_ptr;
+        } else {
+            let decoded = decode_code_point(src, start_idx, len);
+            spec = -1;
+            end_idx = start_idx + decoded.width;
+            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
+        }
+        let dep_idx = ((dependency_end_ptr - src_base) >> 1) as i32;
+
+        unsafe {
+            let lo = (spec as u32 as u64) | ((start_idx as u32 as u64) << 32);
+            let hi = (end_idx as u32 as u64) | ((best_state as u32 as u64) << 32);
+            core::ptr::write_unaligned(out_ptr as *mut u64, lo);
+            core::ptr::write_unaligned((out_ptr + 8) as *mut u64, hi);
+            core::ptr::write_unaligned((out_ptr + 16) as *mut i32, dep_idx);
+        }
+        out_ptr += 20;
+        count += 1;
+    }
+    count
 }
 
 fn lex_all_fast_ascii_i16(
@@ -1166,6 +1454,17 @@ pub extern "C" fn lex_incremental(
         return LEX_STATUS_MEMO_REQUIRED;
     }
     if !cursor.memo_enabled && cursor.tables.all_accepts_fast && cursor.tables.ascii_i16_ptr > 0 {
+        if cursor.tables.state_count > 0 && (cursor.tables.state_count as usize) <= MAX_U8_ASCII_STATES {
+            return lex_incremental_fast_ascii_u8(
+                &cursor.tables,
+                src,
+                len,
+                start,
+                minimum_end,
+                tokens,
+                cursor.memo_words,
+            );
+        }
         return lex_incremental_fast_ascii_i16(
             &cursor.tables,
             src,
@@ -1741,6 +2040,45 @@ fn analyze_island_post_error_tail(
     return_island_failure(parse_status, result, error_record, state)
 }
 
+#[cold]
+#[inline(never)]
+fn ensure_island_fused_table(plan: &IslandRuntimePlan, plan_gen: u32) {
+    let state_count = plan.state_count;
+    let state_count_u32 = state_count as u32;
+    let terminal_count = plan.terminal_count;
+    let transitions_ptr = (plan.transitions as u32) as usize;
+    let fields_ptr = (plan.fields as u32) as usize;
+    let dst = core::ptr::addr_of_mut!(ISLAND_FUSED_TRANS) as *mut i32;
+    let mut term = 0;
+    while term < terminal_count {
+        let mut s = 0;
+        while s < state_count {
+            let ti = (term * state_count + s) as usize;
+            let target =
+                unsafe { core::ptr::read_unaligned((transitions_ptr + (ti << 2)) as *const i32) };
+            let field =
+                unsafe { core::ptr::read_unaligned((fields_ptr + (ti << 2)) as *const i32) };
+            let packed_target = if (target as u32) < state_count_u32 {
+                target & 0xFF
+            } else if target == state_count {
+                0xFE
+            } else {
+                0xFF
+            };
+            // Encode field + 1 in bits 8..31 (arithmetic right shift recovers field).
+            let packed = packed_target | ((field + 1) << 8);
+            unsafe {
+                *dst.add(((term as usize) << 3) | (s as usize)) = packed;
+            }
+            s += 1;
+        }
+        term += 1;
+    }
+    unsafe {
+        ISLAND_FUSED_PLAN_GEN = plan_gen;
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn analyze_island_records(
     tokens: i32,
@@ -1766,6 +2104,14 @@ pub extern "C" fn analyze_island_records(
     let spec_terminals = (plan.spec_terminals as u32) as usize;
     let transitions_ptr = (plan.transitions as u32) as usize;
     let fields_ptr = (plan.fields as u32) as usize;
+    let use_fused = plan.terminal_count <= MAX_ISLAND_FUSED_TERMINALS as i32 && state_count <= 7;
+    if use_fused {
+        let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
+        if unsafe { ISLAND_FUSED_PLAN_GEN } != plan_gen {
+            ensure_island_fused_table(&plan, plan_gen);
+        }
+    }
+    let fused_ptr = core::ptr::addr_of!(ISLAND_FUSED_TRANS) as usize;
 
     let mut structural_count = 0;
     let mut state = start_state;
@@ -1775,103 +2121,205 @@ pub extern "C" fn analyze_island_records(
     let mut record_index = 0;
     let mut record_ptr = (tokens as u32) as usize;
 
-    while record_index < raw_count {
-        let spec = unsafe { core::ptr::read_unaligned(record_ptr as *const i32) };
-        if (spec as u32) >= spec_count_u32 {
-            if spec < 0 {
-                return return_island_failure(
-                    ISLAND_STATUS_LEXICAL,
-                    result,
+    if use_fused {
+        while record_index < raw_count {
+            let spec = unsafe { core::ptr::read_unaligned(record_ptr as *const i32) };
+            if (spec as u32) >= spec_count_u32 {
+                if spec < 0 {
+                    return return_island_failure(
+                        ISLAND_STATUS_LEXICAL,
+                        result,
+                        record_index,
+                        start_state,
+                    );
+                }
+                return ISLAND_STATUS_INVALID;
+            }
+            let terminal = unsafe {
+                core::ptr::read_unaligned((spec_terminals + ((spec as usize) << 2)) as *const i32)
+            };
+            if terminal < 0 {
+                record_ptr += 16;
+                record_index += 1;
+                continue;
+            }
+            if (terminal as u32) >= terminal_count_u32 {
+                return ISLAND_STATUS_INVALID;
+            }
+            if structural_count == max_actions {
+                return analyze_island_post_error_tail(
+                    tokens,
+                    raw_count,
+                    record_index + 1,
+                    max_actions,
+                    structural_count + 1,
+                    ISLAND_STATUS_TRACE_LIMIT,
                     record_index,
                     start_state,
+                    &plan,
+                    result,
                 );
             }
-            return ISLAND_STATUS_INVALID;
-        }
-        let terminal = unsafe {
-            core::ptr::read_unaligned((spec_terminals + ((spec as usize) << 2)) as *const i32)
-        };
-        if terminal < 0 {
-            record_ptr += 16;
-            record_index += 1;
-            continue;
-        }
-        if (terminal as u32) >= terminal_count_u32 {
-            return ISLAND_STATUS_INVALID;
-        }
-        if structural_count == max_actions {
-            return analyze_island_post_error_tail(
-                tokens,
-                raw_count,
-                record_index + 1,
-                max_actions,
-                structural_count + 1,
-                ISLAND_STATUS_TRACE_LIMIT,
-                record_index,
-                start_state,
-                &plan,
-                result,
-            );
-        }
-        structural_count += 1;
+            structural_count += 1;
 
-        let transition_index = (terminal * state_count + state) as usize;
-        let target = unsafe {
-            core::ptr::read_unaligned((transitions_ptr + (transition_index << 2)) as *const i32)
-        };
-        if (target as u32) >= state_count_u32 {
-            let status = if target == state_count {
-                if state == start_state && region_count > 0 {
-                    ISLAND_STATUS_TRAILING
-                } else {
-                    ISLAND_STATUS_UNEXPECTED
-                }
-            } else {
-                ISLAND_STATUS_INVALID
+            let packed = unsafe {
+                *((fused_ptr + ((((terminal as usize) << 3) | (state as usize)) << 2)) as *const i32)
             };
-            return analyze_island_post_error_tail(
-                tokens,
-                raw_count,
-                record_index + 1,
-                max_actions,
-                structural_count,
-                status,
-                record_index,
-                state,
-                &plan,
-                result,
-            );
-        }
-        if unsafe {
-            core::ptr::read_unaligned((fields_ptr + (transition_index << 2)) as *const i32)
-        } >= 0
-        {
-            transition_field_count += 1;
-        }
-        state = target;
-        region_token_count += 1;
-        if terminal == boundary_terminal {
-            if accepting_mask & (1 << state) == 0 {
-                let err_rec = next_structural_record(tokens, raw_count, record_index + 1, &plan);
+            let target = packed & 0xFF;
+            if target >= 0xFE {
+                let status = if target == 0xFE {
+                    if state == start_state && region_count > 0 {
+                        ISLAND_STATUS_TRAILING
+                    } else {
+                        ISLAND_STATUS_UNEXPECTED
+                    }
+                } else {
+                    ISLAND_STATUS_INVALID
+                };
                 return analyze_island_post_error_tail(
                     tokens,
                     raw_count,
                     record_index + 1,
                     max_actions,
                     structural_count,
-                    ISLAND_STATUS_UNEXPECTED,
-                    err_rec,
+                    status,
+                    record_index,
                     state,
                     &plan,
                     result,
                 );
             }
-            region_count += 1;
-            region_token_count = 0;
-            state = start_state;
+            if (packed >> 8) > 0 {
+                transition_field_count += 1;
+            }
+            state = target;
+            region_token_count += 1;
+            if terminal == boundary_terminal {
+                if accepting_mask & (1 << state) == 0 {
+                    let err_rec =
+                        next_structural_record(tokens, raw_count, record_index + 1, &plan);
+                    return analyze_island_post_error_tail(
+                        tokens,
+                        raw_count,
+                        record_index + 1,
+                        max_actions,
+                        structural_count,
+                        ISLAND_STATUS_UNEXPECTED,
+                        err_rec,
+                        state,
+                        &plan,
+                        result,
+                    );
+                }
+                region_count += 1;
+                region_token_count = 0;
+                state = start_state;
+            }
+            record_ptr += 16;
+            record_index += 1;
         }
-        record_ptr += 16;
-        record_index += 1;
+    } else {
+        while record_index < raw_count {
+            let spec = unsafe { core::ptr::read_unaligned(record_ptr as *const i32) };
+            if (spec as u32) >= spec_count_u32 {
+                if spec < 0 {
+                    return return_island_failure(
+                        ISLAND_STATUS_LEXICAL,
+                        result,
+                        record_index,
+                        start_state,
+                    );
+                }
+                return ISLAND_STATUS_INVALID;
+            }
+            let terminal = unsafe {
+                core::ptr::read_unaligned((spec_terminals + ((spec as usize) << 2)) as *const i32)
+            };
+            if terminal < 0 {
+                record_ptr += 16;
+                record_index += 1;
+                continue;
+            }
+            if (terminal as u32) >= terminal_count_u32 {
+                return ISLAND_STATUS_INVALID;
+            }
+            if structural_count == max_actions {
+                return analyze_island_post_error_tail(
+                    tokens,
+                    raw_count,
+                    record_index + 1,
+                    max_actions,
+                    structural_count + 1,
+                    ISLAND_STATUS_TRACE_LIMIT,
+                    record_index,
+                    start_state,
+                    &plan,
+                    result,
+                );
+            }
+            structural_count += 1;
+
+            let transition_index = (terminal * state_count + state) as usize;
+            let target = unsafe {
+                core::ptr::read_unaligned(
+                    (transitions_ptr + (transition_index << 2)) as *const i32,
+                )
+            };
+            if (target as u32) >= state_count_u32 {
+                let status = if target == state_count {
+                    if state == start_state && region_count > 0 {
+                        ISLAND_STATUS_TRAILING
+                    } else {
+                        ISLAND_STATUS_UNEXPECTED
+                    }
+                } else {
+                    ISLAND_STATUS_INVALID
+                };
+                return analyze_island_post_error_tail(
+                    tokens,
+                    raw_count,
+                    record_index + 1,
+                    max_actions,
+                    structural_count,
+                    status,
+                    record_index,
+                    state,
+                    &plan,
+                    result,
+                );
+            }
+            if unsafe {
+                core::ptr::read_unaligned((fields_ptr + (transition_index << 2)) as *const i32)
+            } >= 0
+            {
+                transition_field_count += 1;
+            }
+            state = target;
+            region_token_count += 1;
+            if terminal == boundary_terminal {
+                if accepting_mask & (1 << state) == 0 {
+                    let err_rec =
+                        next_structural_record(tokens, raw_count, record_index + 1, &plan);
+                    return analyze_island_post_error_tail(
+                        tokens,
+                        raw_count,
+                        record_index + 1,
+                        max_actions,
+                        structural_count,
+                        ISLAND_STATUS_UNEXPECTED,
+                        err_rec,
+                        state,
+                        &plan,
+                        result,
+                    );
+                }
+                region_count += 1;
+                region_token_count = 0;
+                state = start_state;
+            }
+            record_ptr += 16;
+            record_index += 1;
+        }
     }
     unsafe {
         store_i32(
@@ -1947,57 +2395,59 @@ struct CursorTapeArena {
 }
 
 impl CursorTapeArena {
+    #[inline]
     fn store_rule(&self, index: i32, rule: CursorRuleRecord) {
-        let record = cursor_rule_address(self.rules, index);
+        let record = (cursor_rule_address(self.rules, index) as u32) as usize;
         unsafe {
-            store_i32(record, rule.rule);
-            store_i32(record + 4, rule.span_start);
-            store_i32(record + 8, rule.span_end);
-            store_i32(record + 12, rule.token_start);
-            store_i32(record + 16, rule.token_end);
-            store_i32(record + 20, rule.child_start);
-            store_i32(record + 24, rule.child_count);
-            store_i32(record + 28, rule.field_start);
-            store_i32(record + 32, rule.field_count);
+            let w01 = (rule.rule as u32 as u64) | ((rule.span_start as u32 as u64) << 32);
+            let w23 = (rule.span_end as u32 as u64) | ((rule.token_start as u32 as u64) << 32);
+            let w45 = (rule.token_end as u32 as u64) | ((rule.child_start as u32 as u64) << 32);
+            let w67 = (rule.child_count as u32 as u64) | ((rule.field_start as u32 as u64) << 32);
+            core::ptr::write_unaligned(record as *mut u64, w01);
+            core::ptr::write_unaligned((record + 8) as *mut u64, w23);
+            core::ptr::write_unaligned((record + 16) as *mut u64, w45);
+            core::ptr::write_unaligned((record + 24) as *mut u64, w67);
+            core::ptr::write_unaligned((record + 32) as *mut i32, rule.field_count);
         }
     }
 
+    #[inline]
     fn append_child(&mut self, previous: i32, reference: i32) -> i32 {
         if self.child_count >= self.child_capacity {
             return -1;
         }
         let node = self.child_count;
-        let record = cursor_child_address(self.children, node);
+        let record = (cursor_child_address(self.children, node) as u32) as usize;
         unsafe {
-            store_i32(record, reference);
-            store_i32(record + 4, -1);
+            let pair = (reference as u32 as u64) | (0xFFFF_FFFF_u64 << 32);
+            core::ptr::write_unaligned(record as *mut u64, pair);
             if previous >= 0 {
                 store_i32(cursor_child_address(self.children, previous) + 4, node);
             }
         }
-        self.child_count += 1;
+        self.child_count = node + 1;
         node
     }
 
+    #[inline]
     fn append_field(&mut self, field: i32, reference: i32) -> bool {
         if self.field_count >= self.field_capacity || self.value_count >= self.value_capacity {
             return false;
         }
         let value_id = self.value_count;
-        let value_record = cursor_value_address(self.values, value_id);
+        let value_record = (cursor_value_address(self.values, value_id) as u32) as usize;
         unsafe {
-            store_i32(value_record, CURSOR_VALUE_REF);
-            store_i32(value_record + 4, reference);
-            store_i32(value_record + 8, 0);
-            store_i32(value_record + 12, 0);
+            let vlo = (CURSOR_VALUE_REF as u32 as u64) | ((reference as u32 as u64) << 32);
+            core::ptr::write_unaligned(value_record as *mut u64, vlo);
+            core::ptr::write_unaligned((value_record + 8) as *mut u64, 0u64);
         }
-        let field_record = cursor_field_address(self.fields, self.field_count);
+        let field_record = (cursor_field_address(self.fields, self.field_count) as u32) as usize;
         unsafe {
-            store_i32(field_record, field);
-            store_i32(field_record + 4, value_id);
+            let fpair = (field as u32 as u64) | ((value_id as u32 as u64) << 32);
+            core::ptr::write_unaligned(field_record as *mut u64, fpair);
         }
         self.field_count += 1;
-        self.value_count += 1;
+        self.value_count = value_id + 1;
         true
     }
 }
@@ -2138,6 +2588,14 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
     let root_rule = unsafe { load_i32(plan.address + ISLAND_CONFIG_ROOT_RULE * 4) };
     let region_rule_id = unsafe { load_i32(plan.address + ISLAND_CONFIG_REGION_RULE * 4) };
     let root_field = unsafe { load_i32(plan.address + ISLAND_CONFIG_ROOT_FIELD * 4) };
+    let use_fused = plan.terminal_count <= MAX_ISLAND_FUSED_TERMINALS as i32 && state_count <= 7;
+    if use_fused {
+        let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
+        if unsafe { ISLAND_FUSED_PLAN_GEN } != plan_gen {
+            ensure_island_fused_table(&plan, plan_gen);
+        }
+    }
+    let fused_ptr = core::ptr::addr_of!(ISLAND_FUSED_TRANS) as usize;
     let mut state = start_state;
     let mut cursor_token_count = 0;
     let mut tape = CursorTapeArena {
@@ -2237,16 +2695,34 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
         }
         previous_region_child = child;
         region_child_count += 1;
-        let transition_index = (terminal * state_count + state) as usize;
-        let target = unsafe {
-            core::ptr::read_unaligned((transitions_ptr + (transition_index << 2)) as *const i32)
-        };
-        if (target as u32) >= state_count_u32 {
-            return ISLAND_STATUS_INVALID;
+        let target: i32;
+        let field: i32;
+        if use_fused {
+            let packed = unsafe {
+                *((fused_ptr + ((((terminal as usize) << 3) | (state as usize)) << 2))
+                    as *const i32)
+            };
+            target = packed & 0xFF;
+            if target >= 0xFE {
+                return ISLAND_STATUS_INVALID;
+            }
+            field = (packed >> 8) - 1;
+        } else {
+            let transition_index = (terminal * state_count + state) as usize;
+            target = unsafe {
+                core::ptr::read_unaligned(
+                    (transitions_ptr + (transition_index << 2)) as *const i32,
+                )
+            };
+            if (target as u32) >= state_count_u32 {
+                return ISLAND_STATUS_INVALID;
+            }
+            field = unsafe {
+                core::ptr::read_unaligned(
+                    (fields_plan_ptr + (transition_index << 2)) as *const i32,
+                )
+            };
         }
-        let field = unsafe {
-            core::ptr::read_unaligned((fields_plan_ptr + (transition_index << 2)) as *const i32)
-        };
         if field >= 0 {
             if !tape.append_field(field, cursor_token_index * 2 + 1) {
                 return ISLAND_STATUS_CAPACITY;

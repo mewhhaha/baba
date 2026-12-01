@@ -43,6 +43,7 @@ import {
 
 interface AnalyzeGrammarOptions {
   readonly rootRule?: string;
+  readonly skipTokenPatternAnalysis?: boolean;
 }
 
 interface AnalyzerContext {
@@ -132,7 +133,9 @@ export function analyzeGrammar(
       }
     });
   }
-  analyzeTokenPatterns(context, reachableTokens);
+  if (options.skipTokenPatternAnalysis !== true) {
+    analyzeTokenPatterns(context, reachableTokens);
+  }
   for (const rule of context.rules) {
     if (reachableRules.has(rule.id)) {
       continue;
@@ -1001,6 +1004,9 @@ function analyzeRuleFacts(context: AnalyzerContext): void {
 }
 
 function detectPrattLeftRecursion(context: AnalyzerContext): void {
+  if (context.expressionIslands.length === 0) {
+    return;
+  }
   const nullableRules = new Map<GrammarRuleId, boolean>();
   for (const rule of context.rules) {
     nullableRules.set(rule.id, rule.nullable);
