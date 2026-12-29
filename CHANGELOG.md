@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skip field schemas and table encoding during validation when they are unused.
+  Allocate field type sets only for unions.
 - Index Tree-sitter fields and highlight suppressions once. Preserve selector
   paths in diagnostics and keep capture ordering stable.
 - Use reachable combined lexer states to skip disjoint token comparisons and
@@ -16,9 +18,9 @@
 - Decode grammar syntax from compact Wasm records and release idle parser
   memory. Share inherited mode names and preserve nesting checks when a previous
   expression in a group failed to parse.
-- Compile shared input prefixes once per island and account for dense table
-  bytes while emitting them. Keep one Rust scan loop for ordinary and
-  incremental ASCII lexing with both table widths.
+- Compile shared island transitions once. Compute exact size and state
+  diagnostics without allocating oversize dense tables. Keep one Rust scan loop
+  for ordinary and incremental ASCII lexing with both table widths.
 - Share immutable lexer chunks between document versions, compact token and
   field records, and avoid copying plan sections during generation. Preserve
   leading U+FEFF in literals and reject invalid sparse DFA entries.

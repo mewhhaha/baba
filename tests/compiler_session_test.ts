@@ -25,6 +25,28 @@ function snapshot(value: unknown) {
   });
 }
 
+Deno.test("validation primes the lexer without binding fields from the old grammar", () => {
+  const cache: RuntimeLexerCache = {};
+  const initial = analyzeGrammarDocumentForWasm(parseGrammar(source));
+  for (const entry of [undefined, cache, cache]) {
+    const result = planRuntimeLexer(initial, {}, {
+      cache: entry,
+      diagnosticsOnly: true,
+    });
+    assert(!("lexer" in result));
+    assertEquals(result.diagnostics.length, 0);
+  }
+  assert(cache.entry);
+  const { lexer } = cache.entry.tables;
+  const renamed = parseGrammar(source.replace("name:", "value:"));
+  const plan = planRuntimeLexer(analyzeGrammarDocumentForWasm(renamed), {}, {
+    cache,
+  });
+  assert("lexer" in plan && plan.lexer === lexer);
+  assertEquals(plan.schemas[0].fields.length, 1);
+  assertEquals(plan.schemas[0].fields[0].name, "value");
+});
+
 Deno.test("compiler reuses lexer tables while rebinding fields and checking progress", () => {
   const cache: RuntimeLexerCache = {};
   const plan = (text: string) =>

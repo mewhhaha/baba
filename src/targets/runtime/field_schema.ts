@@ -23,7 +23,7 @@ interface Occurrence {
   array: boolean;
   nullable: boolean;
   branches: number;
-  types: Set<string>;
+  types: string | Set<string>;
 }
 
 type OccurrenceMap = Map<string, Occurrence>;
@@ -36,12 +36,13 @@ export function collectRuleFieldSchemas(
   );
   // Generated node names always end in Node before disambiguation.
   const used = new Map([["AnyRuleNode", 1], ["RootNode", 1]]);
-  const nodeTypes = new Map<number, string>();
+  const nodeTypes = new Array<string>(analyzed.rules.length);
   for (const { id, name } of rules) {
-    const words = name.split(/[^A-Za-z0-9]+/).filter(Boolean);
-    let stem = words.map((word) => word[0].toUpperCase() + word.slice(1)).join(
-      "",
-    );
+    const words = name.match(/[A-Za-z0-9]+/g);
+    let stem = "";
+    if (words) {
+      for (const word of words) stem += word[0].toUpperCase() + word.slice(1);
+    }
     if (!stem) stem = name.replace(/[^_]/g, "") || "Rule";
     if (/^[0-9]/.test(stem)) stem = "_" + stem;
     const base = stem + "Node";
@@ -49,22 +50,24 @@ export function collectRuleFieldSchemas(
     used.set(base, count);
     let node = base;
     if (count > 1) node += count;
-    nodeTypes.set(id, node);
+    nodeTypes[id] = node;
   }
 
   return rules.map((rule) => {
-    const nodeType = nodeTypes.get(rule.id);
+    const nodeType = nodeTypes[rule.id];
     if (!nodeType) throw new Error(`Missing node type for '${rule.name}'.`);
     const occurrences: OccurrenceMap = new Map();
     collect(rule.expression, occurrences, false, false);
-    const fields = Array.from(occurrences, ([name, occurrence]) => {
-      const { array, types } = occurrence;
-      const nullable = !array && occurrence.nullable;
-      let type = [...types].sort().join(" | ");
+    const fields: RuleFieldInfo[] = [];
+    for (const [name, { array, nullable: optional, types }] of occurrences) {
+      const nullable = !array && optional;
+      let type = types;
+      if (typeof type !== "string") type = [...type].sort().join(" | ");
       if (array) type = `ReadonlyArray<${type}>`;
       else if (nullable) type += " | null";
-      return { name, type, array, nullable };
-    }).sort((a, b) => a.name.localeCompare(b.name));
+      fields.push({ name, type, array, nullable });
+    }
+    fields.sort((a, b) => a.name.localeCompare(b.name));
     return { ruleId: rule.id, ruleName: rule.name, nodeType, fields };
   });
 
@@ -83,7 +86,7 @@ export function collectRuleFieldSchemas(
           array,
           nullable,
           branches: 1,
-          types: new Set([expressionType(expr.expression)]),
+          types: expressionType(expr.expression),
         });
         return;
       case "sequence":
@@ -92,19 +95,11 @@ export function collectRuleFieldSchemas(
       case "choice": {
         const alternatives: OccurrenceMap = new Map();
         for (const option of expr.options) {
+          if (option.kind === "literal" || option.kind === "ref") continue;
           const branch: OccurrenceMap = new Map();
           collect(option, branch, array, nullable);
           for (const [name, field] of branch) {
-            const previous = alternatives.get(name);
-            if (!previous) {
-              field.branches = 1;
-              alternatives.set(name, field);
-              continue;
-            }
-            previous.branches++;
-            previous.nullable ||= field.nullable;
-            previous.array ||= field.array;
-            for (const type of field.types) previous.types.add(type);
+            addBinding(alternatives, name, field, true);
           }
         }
         for (const [name, field] of alternatives) {
@@ -137,7 +132,7 @@ export function collectRuleFieldSchemas(
       case "ref": {
         const ref = expr.reference;
         if (ref.kind === "rule") {
-          const node = nodeTypes.get(ref.ruleId);
+          const node = nodeTypes[ref.ruleId];
           if (!node) throw new Error(`Missing node type for '${expr.name}'.`);
           return node;
         }
@@ -167,14 +162,31 @@ export function collectRuleFieldSchemas(
   }
 }
 
-function addBinding(fields: OccurrenceMap, name: string, field: Occurrence) {
+function addBinding(
+  fields: OccurrenceMap,
+  name: string,
+  field: Occurrence,
+  alternative = false,
+) {
   const previous = fields.get(name);
   if (!previous) {
+    field.branches = 1;
     fields.set(name, field);
     return;
   }
-  previous.array = true;
-  for (const type of field.types) previous.types.add(type);
+  if (alternative) {
+    previous.branches++;
+    previous.nullable ||= field.nullable;
+    previous.array ||= field.array;
+  } else previous.array = true;
+
+  // Most fields have one type, even across many branches.
+  if (previous.types === field.types) return;
+  if (typeof previous.types === "string") {
+    previous.types = new Set([previous.types]);
+  }
+  if (typeof field.types === "string") previous.types.add(field.types);
+  else for (const type of field.types) previous.types.add(type);
 }
 
 export function collectRuntimeFieldSymbols(

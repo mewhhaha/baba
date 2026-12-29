@@ -140,8 +140,13 @@ export function planWasmTarget(
 ): WasmPlan | { diagnostics: readonly Diagnostic[] } {
   const diagnostics = wasmOptionsDiagnostics(options);
   if (diagnostics.some(isError)) return { diagnostics };
+  const diagnosticsOnly = validateOnly &&
+    options.generatedByteLimit === undefined && !options.reportStats;
   if (!runtimePlan) {
-    const result = planRuntimeLexer(analyzed, options, { cache });
+    const result = planRuntimeLexer(analyzed, options, {
+      cache,
+      diagnosticsOnly: diagnosticsOnly && metadata.gpuFrontend === undefined,
+    });
     if (!("lexer" in result)) return result;
     runtimePlan = result;
   }
@@ -226,13 +231,7 @@ export function planWasmTarget(
   if (diagnostics.some(isError)) {
     return { diagnostics };
   }
-  // Pure validation does not need to serialize the plan or emit TypeScript.
-  if (
-    validateOnly && options.generatedByteLimit === undefined &&
-    !options.reportStats
-  ) {
-    return { diagnostics };
-  }
+  if (diagnosticsOnly) return { diagnostics };
   const runtimeMetadata = createWasmRuntimeMetadata(
     analyzed,
     runtimePlan,

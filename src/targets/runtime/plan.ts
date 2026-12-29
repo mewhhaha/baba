@@ -167,7 +167,14 @@ function lexerKey(
 export function planRuntimeLexer<T extends { lr: ParserContext }>(
   analyzed: AnalyzedGrammar,
   options: RuntimeParserPlanningOptions = {},
-  { observe, config = WASM_RUNTIME_TARGET_CONFIG, buildParser, cache }: {
+  {
+    observe,
+    config = WASM_RUNTIME_TARGET_CONFIG,
+    buildParser,
+    cache,
+    diagnosticsOnly,
+  }: {
+    diagnosticsOnly?: boolean;
     observe?: RuntimePlanningObserver;
     config?: RuntimeParserTargetConfig;
     buildParser?: (terminals: RuntimeTerminals) => T;
@@ -190,22 +197,13 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
       const { terminals, diagnostics: errors } = collectRuntimeTerminals(
         analyzed,
       );
-      if (errors.length) {
+      if (errors.length || diagnosticsOnly) {
         for (const error of errors) {
           diagnostics.push(retargetRuntimeDiagnostic(error, config));
         }
         return { diagnostics: diagnostics.finish() };
       }
-      const schemas = collectRuleFieldSchemas(analyzed);
-      return {
-        ...previous.tables,
-        analyzed,
-        terminals,
-        schemas,
-        fields: collectRuntimeFieldSymbols(schemas),
-        parser: undefined,
-        diagnostics: errors,
-      };
+      return materialize(previous.tables, terminals, undefined, errors);
     }
   }
   const regexLimits = runtimeRegexLimits(options);
@@ -308,7 +306,7 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   mark("token-shadowing");
   shadowingAnalyses += checkCoverage(true);
   mark("unused-skips");
-  if (diagnostics.failed) {
+  if (diagnostics.failed || (diagnosticsOnly && !cache)) {
     return { diagnostics: diagnostics.finish() };
   }
 
@@ -319,10 +317,6 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
     dfa,
     regexAnalysis.trailingContextByTokenId,
   );
-  const schemas = collectRuleFieldSchemas(analyzed);
-  const fields = collectRuntimeFieldSymbols(schemas);
-  if (!parser) mark("lexer-encoding");
-
   const cappedDiagnostics = diagnostics.finish();
   const tables = {
     dfa,
@@ -342,15 +336,33 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   if (cache && key !== undefined && cappedDiagnostics.length === 0) {
     cache.entry = { key, tables };
   }
-  return {
-    analyzed,
-    terminals: terminalIndex.terminals,
-    schemas,
+  if (diagnosticsOnly) return { diagnostics: cappedDiagnostics };
+  const result = materialize(
+    tables,
+    terminalIndex.terminals,
     parser,
-    ...tables,
-    fields,
-    diagnostics: cappedDiagnostics,
-  };
+    cappedDiagnostics,
+  );
+  if (!parser) mark("lexer-encoding");
+  return result;
+
+  function materialize(
+    tables: LexerTables,
+    terminals: readonly TerminalInfo[],
+    parser: T | undefined,
+    diagnostics: readonly Diagnostic[],
+  ) {
+    const schemas = collectRuleFieldSchemas(analyzed);
+    return {
+      analyzed,
+      terminals,
+      schemas,
+      parser,
+      ...tables,
+      fields: collectRuntimeFieldSymbols(schemas),
+      diagnostics,
+    };
+  }
 }
 
 function retargetRuntimeDiagnostic(

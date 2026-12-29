@@ -10,7 +10,10 @@ import type {
   AnalyzedRule,
   RuleId,
 } from "./ir.ts";
-import { isExpressionNullable } from "./analyzed_grammar.ts";
+import {
+  isExpressionNullable,
+  visitAnalyzedExpression,
+} from "./analyzed_grammar.ts";
 import type { LexerPlan } from "../targets/runtime/lexer_plan.ts";
 
 import {
@@ -225,17 +228,36 @@ export interface GpuFrontendStatistics {
   readonly packedBytes: number;
 }
 
-interface NfaTransition {
-  readonly from: number;
-  readonly to: number;
-  readonly inputKind: "terminal" | "island" | "epsilon";
+interface NfaSymbol {
+  readonly key: string;
+  readonly inputKind: "terminal" | "island";
   readonly input: number;
-  readonly emit: GpuIslandEmitPlan | null;
+  readonly candidates: NfaTransition[];
+  count: number;
+  target?: number;
+}
+
+interface NfaTransition {
+  readonly symbol: NfaSymbol;
+  readonly to: NfaState;
+  readonly emit: GpuIslandEmitPlan;
+}
+
+interface NfaState {
+  readonly id: number;
+  readonly epsilon: NfaState[];
+  transition?: NfaTransition;
+  seen: number;
+  target?: number;
 }
 
 interface NfaFragment {
-  readonly start: number;
-  readonly end: number;
+  readonly start: NfaState;
+  readonly end: NfaState;
+}
+
+function nfaState(context: IslandCompilationContext): NfaState {
+  return { id: context.nextState++, epsilon: [], seen: -1 };
 }
 
 interface IslandCompilationContext {
@@ -245,7 +267,7 @@ interface IslandCompilationContext {
   readonly terminalByLiteralId: ReadonlyMap<number, TerminalPlan>;
   readonly terminalByTokenId: ReadonlyMap<number, TerminalPlan>;
   readonly diagnostics: Diagnostic[];
-  readonly transitions: NfaTransition[];
+  readonly symbols: Map<string, NfaSymbol>;
   readonly currentIsland: number;
   readonly selfPlaceholderAllowed: boolean;
   nextState: number;
@@ -385,35 +407,19 @@ export function compileGpuFrontendPlan(
     }
   }
 
-  validateSemanticMetadata(metadata, analyzed, ruleByName, diagnostics);
+  validateSemanticMetadata(metadata, ruleByName, diagnostics);
   if (diagnostics.some((diagnostic) => diagnostic.severity === "error")) {
     return { diagnostics };
   }
-  const limits = metadata.limits;
-  let maxLexerStates = DEFAULT_MAX_LEXER_STATES;
-  let maxIslandStates = DEFAULT_MAX_ISLAND_STATES;
-  let maxIslandTransitions = DEFAULT_MAX_ISLAND_TRANSITIONS;
-  let maxSemanticOpcodes = DEFAULT_MAX_SEMANTIC_OPCODES;
-  let maxPlanBytes = DEFAULT_MAX_PLAN_BYTES;
-  let contractionRounds = MAX_CONTRACTION_ROUNDS;
-  if (limits?.maxLexerStates !== undefined) {
-    maxLexerStates = limits.maxLexerStates;
-  }
-  if (limits?.maxIslandStates !== undefined) {
-    maxIslandStates = limits.maxIslandStates;
-  }
-  if (limits?.maxIslandTransitions !== undefined) {
-    maxIslandTransitions = limits.maxIslandTransitions;
-  }
-  if (limits?.maxSemanticOpcodes !== undefined) {
-    maxSemanticOpcodes = limits.maxSemanticOpcodes;
-  }
-  if (limits?.maxPlanBytes !== undefined) {
-    maxPlanBytes = limits.maxPlanBytes;
-  }
-  if (limits?.maxContractionRounds !== undefined) {
-    contractionRounds = limits.maxContractionRounds;
-  }
+  const { limits = {}, semantics } = metadata;
+  const {
+    maxLexerStates = DEFAULT_MAX_LEXER_STATES,
+    maxIslandStates = DEFAULT_MAX_ISLAND_STATES,
+    maxIslandTransitions = DEFAULT_MAX_ISLAND_TRANSITIONS,
+    maxSemanticOpcodes = DEFAULT_MAX_SEMANTIC_OPCODES,
+    maxPlanBytes = DEFAULT_MAX_PLAN_BYTES,
+    maxContractionRounds: contractionRounds = MAX_CONTRACTION_ROUNDS,
+  } = limits;
   if (contractionRounds > MAX_CONTRACTION_ROUNDS) {
     diagnostics.push(limitDiagnostic(
       "GPU_FRONTEND_CONTRACTION_ROUND_LIMIT",
@@ -448,29 +454,53 @@ export function compileGpuFrontendPlan(
     }
   }
   const islands: GpuIslandTransducerPlan[] = [];
+  let islandStates = 0;
+  let islandTransitions = 0;
   for (let index = 0; index < islandRules.length; index += 1) {
     const rule = islandRules[index];
-    if (rule === undefined) {
-      continue;
-    }
-    const transducer = compileIsland(
-      index,
-      rule,
+    const context: IslandCompilationContext = {
       analyzed,
       islandByRule,
       fieldIds,
       terminalByLiteralId,
       terminalByTokenId,
       diagnostics,
-      metadata.islands[index].boundary.kind !== "root",
+      currentIsland: index,
+      selfPlaceholderAllowed: metadata.islands[index].boundary.kind !== "root",
+      symbols: new Map(),
+      nextState: 0,
+    };
+    const fragment = compileExpression(
+      rule.expression,
+      context,
+      new Set([rule.id]),
+      -1,
     );
-    if (transducer !== undefined) {
-      islands[index] = transducer;
-    }
+    if (!fragment) continue;
+    const result = determinizeIsland(
+      rule,
+      fragment,
+      context,
+      maxIslandStates - islandStates,
+      maxIslandTransitions - islandTransitions,
+    );
+    if (!result) continue;
+    islandStates += result.stateCount;
+    islandTransitions += result.transitionCount;
+    if (
+      islandStates > maxIslandStates || islandTransitions > maxIslandTransitions
+    ) continue;
+    islands[index] = {
+      id: index,
+      ruleId: rule.id,
+      ruleName: rule.name,
+      startState: 0,
+      states: result.states,
+    };
   }
 
   const semanticRecipes: GpuSemanticRecipePlan[] = [];
-  for (const [ruleName, recipe] of Object.entries(metadata.semantics.rules)) {
+  for (const [ruleName, recipe] of Object.entries(semantics.rules)) {
     const rule = ruleByName.get(ruleName);
     if (rule === undefined) {
       continue;
@@ -490,19 +520,6 @@ export function compileGpuFrontendPlan(
       maxSemanticOpcodes,
     ));
   }
-  const islandStates = islands.reduce(
-    (total, island) => total + island.states.length,
-    0,
-  );
-  const islandTransitions = islands.reduce(
-    (total, island) =>
-      total +
-      island.states.reduce(
-        (stateTotal, state) => stateTotal + state.transitions.length,
-        0,
-      ),
-    0,
-  );
   if (islandStates > maxIslandStates) {
     diagnostics.push(limitDiagnostic(
       "GPU_FRONTEND_ISLAND_STATE_LIMIT",
@@ -531,12 +548,12 @@ export function compileGpuFrontendPlan(
   );
   for (
     const [subject, actual, limit] of [
-      ["nodes per token", nodesPerToken, limits?.maxNodesPerToken],
-      ["edges per token", edgesPerToken, limits?.maxEdgesPerToken],
+      ["nodes per token", nodesPerToken, limits.maxNodesPerToken],
+      ["edges per token", edgesPerToken, limits.maxEdgesPerToken],
       [
         "constraints per node",
         constraintsPerNode,
-        limits?.maxConstraintsPerNode,
+        limits.maxConstraintsPerNode,
       ],
     ] as const
   ) {
@@ -563,6 +580,8 @@ export function compileGpuFrontendPlan(
   }
   const compiled = compileExecutionPlan(
     islands,
+    islandStates,
+    maxPlanBytes,
     boundaries,
     compilerPlan.symbols.terminals,
     capacity,
@@ -572,32 +591,8 @@ export function compileGpuFrontendPlan(
   if (compiled === undefined) {
     return { diagnostics };
   }
-  const { execution, densePayloadBytes } = compiled;
-  let namespaces: readonly string[] = [];
-  if (metadata.semantics.namespaces !== undefined) {
-    namespaces = metadata.semantics.namespaces;
-  }
-  const planWithoutStatistics = {
-    format: GPU_FRONTEND_FORMAT,
-    version: GPU_FRONTEND_PLAN_VERSION,
-    semantics: GPU_FRONTEND_SEMANTICS,
-    throughput,
-    rootIsland: 0,
-    terminalClassification,
-    boundaries,
-    execution,
-    islands,
-    semanticRecipes,
-    primitives: sortedMappings(metadata.semantics.primitives),
-    operators: sortedMappings(metadata.semantics.operators),
-    scopes: ruleIds(metadata.semantics.scopes, ruleByName),
-    namespaces,
-    binders: ruleIds(metadata.semantics.binders, ruleByName),
-    references: ruleIds(metadata.semantics.references, ruleByName),
-    patterns: ruleIds(metadata.semantics.patterns, ruleByName),
-    typeEntries: ruleIds(metadata.semantics.typeEntries, ruleByName),
-    capacity,
-  };
+  const { execution, tableBytes } = compiled;
+  const { namespaces = [] } = semantics;
   const statistics = {
     lexerStates: compilerPlan.lexer.states.length,
     islandStates,
@@ -607,9 +602,8 @@ export function compileGpuFrontendPlan(
     maxEdgesPerToken: edgesPerToken,
     maxConstraintsPerNode: constraintsPerNode,
     locatorCount: execution.locators.length,
-    denseTransitionBytes: execution.denseTransitions.targets.length *
-      Uint32Array.BYTES_PER_ELEMENT *
-      3,
+    denseTransitionBytes: islandStates * execution.denseTransitions.symbols *
+      Uint32Array.BYTES_PER_ELEMENT * 3,
     maxCandidateMultiplicity: execution.bounds.candidatesPerToken,
     contractionRounds,
     regionScratchPerToken: execution.bounds.regionsPerToken,
@@ -620,11 +614,33 @@ export function compileGpuFrontendPlan(
     diagnosticScratchPerToken: execution.bounds.diagnosticsPerToken,
     packedBytes: 0,
   };
-  const plan: GpuFrontendPlan = { ...planWithoutStatistics, statistics };
-  // The dense table bodies were counted when filling them. Keep their
-  // brackets here so the byte count matches the complete serialized plan.
+  const plan: GpuFrontendPlan = {
+    format: GPU_FRONTEND_FORMAT,
+    version: GPU_FRONTEND_PLAN_VERSION,
+    semantics: GPU_FRONTEND_SEMANTICS,
+    throughput,
+    rootIsland: 0,
+    terminalClassification,
+    boundaries,
+    execution,
+    islands,
+    semanticRecipes,
+    primitives: sortedMappings(semantics.primitives),
+    operators: sortedMappings(semantics.operators),
+    scopes: ruleIds(semantics.scopes, ruleByName),
+    namespaces,
+    binders: ruleIds(semantics.binders, ruleByName),
+    references: ruleIds(semantics.references, ruleByName),
+    patterns: ruleIds(semantics.patterns, ruleByName),
+    typeEntries: ruleIds(semantics.typeEntries, ruleByName),
+    capacity,
+    statistics,
+  };
+  // State and dense array contents were counted when filling the tables.
+  // Leave their brackets here and let JSON encode user-supplied strings.
   const text = JSON.stringify({
     ...plan,
+    islands: islands.map((island) => ({ ...island, states: [] })),
     execution: {
       ...execution,
       denseTransitions: {
@@ -639,7 +655,7 @@ export function compileGpuFrontendPlan(
   if (/[\u0080-\uffff]/.test(text)) {
     textBytes = new TextEncoder().encode(text).length;
   }
-  const baseBytes = textBytes + densePayloadBytes;
+  const baseBytes = textBytes + tableBytes;
   // packedBytes contributes its own decimal width.
   let packedBytes = baseBytes;
   while (true) {
@@ -665,13 +681,15 @@ export function compileGpuFrontendPlan(
 
 function compileExecutionPlan(
   islands: readonly GpuIslandTransducerPlan[],
+  rows: number,
+  maxPlanBytes: number,
   boundaries: readonly GpuFrontendBoundaryPlan[],
   terminals: readonly TerminalPlan[],
   capacity: GpuFrontendCapacityPlan,
   throughput: "general" | "strict",
   diagnostics: Diagnostic[],
 ):
-  | { execution: GpuFrontendExecutionPlan; densePayloadBytes: number }
+  | { execution: GpuFrontendExecutionPlan; tableBytes: number }
   | undefined {
   const closerByOpener = new Map<number, number>();
   const closerTerminals = new Set<number>();
@@ -710,18 +728,15 @@ function compileExecutionPlan(
     return undefined;
   }
 
-  const firstTerminals = new Map<number, readonly number[]>();
-  const resolving = new Set<number>();
+  const firstTerminals: (readonly number[])[] = [];
 
   const resolveFirstTerminals = (island: number): readonly number[] => {
-    const cached = firstTerminals.get(island);
+    const cached = firstTerminals[island];
     if (cached !== undefined) {
       return cached;
     }
-    if (resolving.has(island)) {
-      return [];
-    }
-    resolving.add(island);
+    // A recursive reference contributes no new first terminal.
+    firstTerminals[island] = [];
     const transducer = islands[island];
     if (transducer === undefined) {
       throw new Error(`GPU frontend plan has no island ${island}.`);
@@ -742,9 +757,8 @@ function compileExecutionPlan(
         found.add(terminal);
       }
     }
-    resolving.delete(island);
     const ordered = [...found].sort((left, right) => left - right);
-    firstTerminals.set(island, ordered);
+    firstTerminals[island] = ordered;
     return ordered;
   };
 
@@ -777,21 +791,22 @@ function compileExecutionPlan(
   if (root === undefined) {
     throw new Error("GPU frontend plan has no root island.");
   }
-  const rootPlaceholders: number[] = [];
-  const seenRootPlaceholders = new Set<number>();
+  const rootPlaceholders = new Set<number>();
+  let rootLoop: GpuFrontendRootLoopPlan | null = null;
+  let rootLoops = 0;
   for (const state of root.states) {
     for (const transition of state.transitions) {
-      if (
-        transition.inputKind === "island" &&
-        !seenRootPlaceholders.has(transition.input)
-      ) {
-        seenRootPlaceholders.add(transition.input);
-        rootPlaceholders.push(transition.input);
+      if (transition.inputKind !== "island") continue;
+      rootPlaceholders.add(transition.input);
+      if (transition.target === state.id) {
+        rootLoops++;
+        rootLoop = { island: transition.input, state: state.id };
       }
     }
   }
-  const rootAnchors = rootPlaceholders.map((island, priority) => {
-    const startTerminals = firstTerminals.get(island);
+  if (rootLoops !== 1) rootLoop = null;
+  const rootAnchors = Array.from(rootPlaceholders, (island, priority) => {
+    const startTerminals = firstTerminals[island];
     if (startTerminals === undefined) {
       throw new Error(
         `GPU frontend root placeholder ${island} has no boundary locator.`,
@@ -799,25 +814,13 @@ function compileExecutionPlan(
     }
     return { island, startTerminals, priority };
   });
-  const rootLoops = root.states.flatMap((state) =>
-    state.transitions.filter((transition) =>
-      transition.inputKind === "island" && transition.target === state.id
-    ).map((transition) => ({
-      island: transition.input,
-      state: state.id,
-    }))
-  );
-  let rootLoop: GpuFrontendRootLoopPlan | null = null;
-  if (rootLoops.length === 1) {
-    rootLoop = rootLoops[0];
-  }
   if (throughput === "strict" && rootLoop === null) {
     diagnostics.push({
       code: "GPU_FRONTEND_STRICT_ROOT_LOOP",
       severity: "error",
       backend: "webgpu",
       message:
-        `GPU frontend strict throughput requires exactly one repeated root island; '${root.ruleName}' has ${rootLoops.length}.`,
+        `GPU frontend strict throughput requires exactly one repeated root island; '${root.ruleName}' has ${rootLoops}.`,
     });
   }
   if (throughput === "strict" && rootLoop !== null) {
@@ -857,88 +860,91 @@ function compileExecutionPlan(
   if (diagnostics.some((diagnostic) => diagnostic.severity === "error")) {
     return undefined;
   }
-  const longRegions = islands.filter((island) => {
-    if (island.states.length > MAX_PARALLEL_CHUNK_STATES) {
-      return false;
-    }
-    return !island.states.some((state) =>
-      state.transitions.some((transition) => transition.inputKind === "island")
-    );
-  }).map((island) => ({
-    island: island.id,
-    stateCount: island.states.length,
-  }));
-
+  const longRegions: GpuFrontendLongRegionPlan[] = [];
+  let summariesPerCandidate = 1;
   let terminalSymbols = 0;
   for (const terminal of terminals) {
     terminalSymbols = Math.max(terminalSymbols, terminal.id + 1);
   }
   const symbols = terminalSymbols + islands.length;
-  const rows = islands.reduce(
-    (total, island) => total + island.states.length,
-    0,
-  );
-  const targets = new Array<number>(rows * symbols).fill(-1);
-  const fields = new Array<number>(rows * symbols).fill(-1);
-  const kinds = new Array<number>(rows * symbols).fill(0);
+  const cells = rows * symbols;
+  // Even three single-digit JSON arrays cost six bytes per cell, less
+  // three trailing commas. Count oversize plans exactly without allocating them.
+  let size = cells;
+  if (cells * 6 - 3 > maxPlanBytes) size = 0;
+  const targets = new Array<number>(size).fill(-1);
+  const fields = new Array<number>(size).fill(-1);
+  const kinds = new Array<number>(size).fill(0);
   // A default cell contributes "-1,", "-1," and "0," to the three JSON
   // arrays. Omit their final commas. Kinds always remain one digit.
-  let densePayloadBytes = Math.max(0, targets.length * 8 - 3);
+  let tableBytes = Math.max(0, cells * 8 - 3);
+  // Fixed ASCII portions of a state and a transition, including a comma.
+  // Add decimal widths and kind names, and subtract one for true vs false.
+  const stateBytes = '{"id":0,"accepting":false,"transitions":[]},'.length - 1;
+  const transitionBytes =
+    '{"inputKind":"","input":0,"target":0,"emit":{"kind":"","field":0}},'
+      .length - 3;
   const contractions: GpuFrontendContractionPlan[] = [];
   let rowOffset = 0;
   for (const island of islands) {
-    const placeholderPriority: number[] = [];
-    const seenPlaceholders = new Set<number>();
+    const placeholders = new Set<number>();
+    const stateCount = island.states.length;
+    summariesPerCandidate = Math.max(summariesPerCandidate, stateCount);
+    tableBytes--; // Final state comma.
     for (const state of island.states) {
+      tableBytes += stateBytes + String(state.id).length;
+      if (state.accepting) tableBytes--;
+      if (state.transitions.length > 0) tableBytes--; // Final transition comma.
       for (const transition of state.transitions) {
         let symbol = transition.input;
         let kind = 1;
         if (transition.inputKind === "island") {
           symbol = terminalSymbols + transition.input;
           kind = 2;
-          if (!seenPlaceholders.has(transition.input)) {
-            seenPlaceholders.add(transition.input);
-            placeholderPriority.push(transition.input);
+          placeholders.add(transition.input);
+        }
+        if (size > 0) {
+          const index = (rowOffset + state.id) * symbols + symbol;
+          if (targets[index] !== -1) {
+            throw new Error(
+              `GPU frontend dense row ${
+                rowOffset + state.id
+              } has duplicate symbol ${symbol}.`,
+            );
           }
+          targets[index] = transition.target;
+          fields[index] = transition.emit.field;
+          kinds[index] = kind;
         }
-        const index = (rowOffset + state.id) * symbols + symbol;
-        if (targets[index] !== -1) {
-          throw new Error(
-            `GPU frontend dense row ${
-              rowOffset + state.id
-            } has duplicate symbol ${symbol}.`,
-          );
-        }
-        targets[index] = transition.target;
-        fields[index] = transition.emit.field;
-        kinds[index] = kind;
-        densePayloadBytes += String(transition.target).length +
-          String(transition.emit.field).length - 4;
+        // The target and field appear in both tables, replacing two -1s
+        // in the dense arrays.
+        const digits = String(transition.target).length +
+          String(transition.emit.field).length;
+        tableBytes += transitionBytes + transition.inputKind.length +
+          transition.emit.kind.length + String(transition.input).length +
+          2 * digits - 4;
       }
     }
-    contractions.push({ island: island.id, placeholderPriority });
-    rowOffset += island.states.length;
+    if (stateCount <= MAX_PARALLEL_CHUNK_STATES && placeholders.size === 0) {
+      longRegions.push({ island: island.id, stateCount });
+    }
+    contractions.push({
+      island: island.id,
+      placeholderPriority: [...placeholders],
+    });
+    rowOffset += stateCount;
   }
 
   const multiplicityByTerminal = new Map<number, number>();
+  let candidatesPerToken = 1;
   for (const locator of locators) {
     for (const terminal of locator.startTerminals) {
-      const current = multiplicityByTerminal.get(terminal);
-      if (current === undefined) {
-        multiplicityByTerminal.set(terminal, 1);
-      } else {
-        multiplicityByTerminal.set(terminal, current + 1);
-      }
+      let count = multiplicityByTerminal.get(terminal);
+      if (count === undefined) count = 0;
+      multiplicityByTerminal.set(terminal, count + 1);
+      candidatesPerToken = Math.max(candidatesPerToken, count + 1);
     }
   }
-  let candidatesPerToken = 1;
-  for (const multiplicity of multiplicityByTerminal.values()) {
-    candidatesPerToken = Math.max(candidatesPerToken, multiplicity);
-  }
-  const summariesPerCandidate = islands.reduce(
-    (maximum, island) => Math.max(maximum, island.states.length),
-    1,
-  );
   const execution: GpuFrontendExecutionPlan = {
     locators,
     rootAnchors,
@@ -962,7 +968,7 @@ function compileExecutionPlan(
       diagnosticsPerToken: 1,
     },
   };
-  return { execution, densePayloadBytes };
+  return { execution, tableBytes };
 }
 
 function compileBoundary(
@@ -1044,12 +1050,13 @@ function resolveBoundaryTerminal(
   diagnostics: Diagnostic[],
   path: string,
 ): number | undefined {
+  const quoted = JSON.stringify(name);
   const matches = terminals.filter((terminal) => {
     if (terminal.kind === "eof") {
       return name === "$EOF";
     }
     return terminal.display === name ||
-      terminal.display === JSON.stringify(name) ||
+      terminal.display === quoted ||
       terminal.key === name;
   });
   if (matches.length !== 1) {
@@ -1065,7 +1072,6 @@ function resolveBoundaryTerminal(
 
 function validateSemanticMetadata(
   metadata: GpuFrontendMetadata,
-  analyzed: AnalyzedGrammar,
   ruleByName: ReadonlyMap<string, AnalyzedRule>,
   diagnostics: Diagnostic[],
 ): void {
@@ -1086,13 +1092,12 @@ function validateSemanticMetadata(
         `metadata.gpuFrontend.semantics.rules.${ruleName}.opcode`,
       ));
     }
+    if (recipe.fields === undefined) continue;
     const fields = new Set<string>();
-    collectFields(rule.expression, fields);
-    let recipeFields: Readonly<Record<string, string>> = {};
-    if (recipe.fields !== undefined) {
-      recipeFields = recipe.fields;
-    }
-    for (const fieldName of Object.keys(recipeFields)) {
+    visitAnalyzedExpression(rule.expression, (expression) => {
+      if (expression.kind === "field") fields.add(expression.name);
+    });
+    for (const fieldName of Object.keys(recipe.fields)) {
       if (!fields.has(fieldName)) {
         diagnostics.push(metadataDiagnostic(
           "GPU_FRONTEND_INVALID_SEMANTIC_FIELD",
@@ -1124,42 +1129,6 @@ function validateSemanticMetadata(
       }
     }
   }
-  void analyzed;
-}
-
-function compileIsland(
-  id: number,
-  rule: AnalyzedRule,
-  analyzed: AnalyzedGrammar,
-  islandByRule: ReadonlyMap<RuleId, number>,
-  fieldIds: ReadonlyMap<string, number>,
-  terminalByLiteralId: ReadonlyMap<number, TerminalPlan>,
-  terminalByTokenId: ReadonlyMap<number, TerminalPlan>,
-  diagnostics: Diagnostic[],
-  selfPlaceholderAllowed: boolean,
-): GpuIslandTransducerPlan | undefined {
-  const context: IslandCompilationContext = {
-    analyzed,
-    islandByRule,
-    fieldIds,
-    terminalByLiteralId,
-    terminalByTokenId,
-    diagnostics,
-    transitions: [],
-    currentIsland: id,
-    selfPlaceholderAllowed,
-    nextState: 0,
-  };
-  const fragment = compileExpression(
-    rule.expression,
-    context,
-    new Set([rule.id]),
-    -1,
-  );
-  if (fragment === undefined) {
-    return undefined;
-  }
-  return determinizeIsland(id, rule, fragment, context);
 }
 
 function compileExpression(
@@ -1252,7 +1221,7 @@ function compileExpression(
     return fragment;
   }
   if (expression.kind === "sequence") {
-    const start = context.nextState++;
+    const start = nfaState(context);
     let previous = start;
     for (const child of expression.items) {
       const fragment = compileExpression(
@@ -1264,16 +1233,14 @@ function compileExpression(
       if (fragment === undefined) {
         return undefined;
       }
-      epsilon(context, previous, fragment.start);
+      previous.epsilon.push(fragment.start);
       previous = fragment.end;
     }
-    const end = context.nextState++;
-    epsilon(context, previous, end);
-    return { start, end };
+    return { start, end: previous };
   }
   if (expression.kind === "choice") {
-    const start = context.nextState++;
-    const end = context.nextState++;
+    const start = nfaState(context);
+    const end = nfaState(context);
     for (const option of expression.options) {
       const fragment = compileExpression(
         option,
@@ -1284,30 +1251,17 @@ function compileExpression(
       if (fragment === undefined) {
         return undefined;
       }
-      epsilon(context, start, fragment.start);
-      epsilon(context, fragment.end, end);
+      start.epsilon.push(fragment.start);
+      fragment.end.epsilon.push(end);
     }
     return { start, end };
   }
-  if (expression.kind === "optional") {
-    const start = context.nextState++;
-    const end = context.nextState++;
-    const fragment = compileExpression(
-      expression.expression,
-      context,
-      activeRules,
-      inheritedField,
-    );
-    if (fragment === undefined) {
-      return undefined;
-    }
-    epsilon(context, start, end);
-    epsilon(context, start, fragment.start);
-    epsilon(context, fragment.end, end);
-    return { start, end };
-  }
-  if (expression.kind === "repeat" || expression.kind === "repeat1") {
+  if (
+    expression.kind === "optional" || expression.kind === "repeat" ||
+    expression.kind === "repeat1"
+  ) {
     if (
+      expression.kind !== "optional" &&
       isExpressionNullable(
         expression.expression,
         context.analyzed.nullableRules,
@@ -1323,8 +1277,8 @@ function compileExpression(
       });
       return undefined;
     }
-    const start = context.nextState++;
-    const end = context.nextState++;
+    const start = nfaState(context);
+    const end = nfaState(context);
     const fragment = compileExpression(
       expression.expression,
       context,
@@ -1334,16 +1288,16 @@ function compileExpression(
     if (fragment === undefined) {
       return undefined;
     }
-    if (expression.kind === "repeat") {
-      epsilon(context, start, end);
+    if (expression.kind !== "repeat1") start.epsilon.push(end);
+    start.epsilon.push(fragment.start);
+    if (expression.kind !== "optional") {
+      fragment.end.epsilon.push(fragment.start);
     }
-    epsilon(context, start, fragment.start);
-    epsilon(context, fragment.end, fragment.start);
-    epsilon(context, fragment.end, end);
+    fragment.end.epsilon.push(end);
     return { start, end };
   }
-  const start = context.nextState++;
-  const end = context.nextState++;
+  const start = nfaState(context);
+  const end = nfaState(context);
   const item = compileExpression(
     expression.item,
     context,
@@ -1359,10 +1313,9 @@ function compileExpression(
   if (item === undefined || separator === undefined) {
     return undefined;
   }
-  epsilon(context, start, item.start);
-  epsilon(context, item.end, end);
-  epsilon(context, item.end, separator.start);
-  epsilon(context, separator.end, item.start);
+  start.epsilon.push(item.start);
+  item.end.epsilon.push(end, separator.start);
+  separator.end.epsilon.push(item.start);
   return { start, end };
 }
 
@@ -1393,199 +1346,151 @@ function consumingFragment(
   input: number,
   field: number,
 ): NfaFragment {
-  const start = context.nextState++;
-  const end = context.nextState++;
+  const start = nfaState(context);
+  const end = nfaState(context);
   let kind: GpuIslandEmitPlan["kind"] = "token";
   if (inputKind === "island") kind = "placeholder";
-  context.transitions.push({
-    from: start,
-    to: end,
-    inputKind,
-    input,
-    emit: { kind, field },
-  });
+  const key = `${inputKind}:${input}`;
+  let symbol = context.symbols.get(key);
+  if (!symbol) {
+    symbol = { key, inputKind, input, candidates: [], count: 0 };
+    context.symbols.set(key, symbol);
+  }
+  start.transition = { symbol, to: end, emit: { kind, field } };
   return { start, end };
 }
 
-function epsilon(
-  context: IslandCompilationContext,
-  from: number,
-  to: number,
-): void {
-  context.transitions.push({
-    from,
-    to,
-    inputKind: "epsilon",
-    input: -1,
-    emit: null,
-  });
-}
-
 function determinizeIsland(
-  id: number,
   rule: AnalyzedRule,
   fragment: NfaFragment,
   context: IslandCompilationContext,
-): GpuIslandTransducerPlan | undefined {
-  const nfaCount = context.nextState;
-  const allTransitions = context.transitions;
-
-  // Link each state's edges in source order. Reuse the buckets for a label
-  // across all subsets rather than recreating its string and candidate list.
-  interface Bucket {
-    key: string;
-    candidates: NfaTransition[];
+  stateLimit: number,
+  transitionLimit: number,
+):
+  | {
+    states: GpuIslandStatePlan[];
+    stateCount: number;
+    transitionCount: number;
   }
-  const buckets = new Map<string, Bucket>();
-  const byEdge = new Array<Bucket | null>(allTransitions.length);
-  const firstEdge = new Int32Array(nfaCount).fill(-1);
-  const nextEdge = new Int32Array(allTransitions.length);
-  for (let i = allTransitions.length - 1; i >= 0; i--) {
-    const edge = allTransitions[i];
-    nextEdge[i] = firstEdge[edge.from];
-    firstEdge[edge.from] = i;
-    if (edge.inputKind === "epsilon") {
-      byEdge[i] = null;
-      continue;
-    }
-    const key = `${edge.inputKind}:${edge.input}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { key, candidates: [] };
-      buckets.set(key, bucket);
-    }
-    byEdge[i] = bucket;
-  }
-
-  // A consuming destination is present in a closure exactly when it is
-  // one of its roots. Intern the roots before expanding each closure once.
-  const subsets = [[fragment.start]];
-  const ids = new Map<number | string, number>([[fragment.start, 0]]);
-  const seen = new Int32Array(nfaCount).fill(-1);
+  | undefined {
+  let transitionCount = 0;
+  // Each consuming edge has its own destination. Only that edge can
+  // introduce it to a closure, so intern subsets by their roots.
+  const subsets: (NfaState | NfaState[])[] = [fragment.start];
+  const queue: NfaState[] = [];
+  // Plan state numbering depends on lexicographic label order.
+  const compare = (left: NfaSymbol, right: NfaSymbol) => {
+    if (left.key < right.key) return -1;
+    if (left.key > right.key) return 1;
+    return 0;
+  };
+  const symbols = [...context.symbols.values()].sort(compare);
+  const multiple = new Map<string, number>();
   const states: GpuIslandStatePlan[] = [];
-  const outgoing: Bucket[] = [];
+  const outgoing: NfaSymbol[] = [];
   for (let stateId = 0; stateId < subsets.length; stateId++) {
     outgoing.length = 0;
-    const queue = subsets[stateId];
-    for (let i = 0; i < queue.length; i++) {
+    const roots = subsets[stateId];
+    let length = 0;
+    if (Array.isArray(roots)) {
+      for (const root of roots) queue[length++] = root;
+    } else {
+      queue[length++] = roots;
+    }
+    for (let i = 0; i < length; i++) {
       const state = queue[i];
-      if (seen[state] === stateId) continue;
-      seen[state] = stateId;
-      for (let e = firstEdge[state]; e >= 0; e = nextEdge[e]) {
-        const bucket = byEdge[e];
-        if (bucket === null) {
-          queue.push(allTransitions[e].to);
-          continue;
-        }
-        if (bucket.candidates.length === 0) outgoing.push(bucket);
-        bucket.candidates.push(allTransitions[e]);
+      if (state.seen === stateId) continue;
+      state.seen = stateId;
+      const edge = state.transition;
+      if (!edge) {
+        for (const to of state.epsilon) queue[length++] = to;
+        continue;
+      }
+      const symbol = edge.symbol;
+      const index = symbol.count++;
+      if (index === 0) outgoing.push(symbol);
+      // Repeated rows often reach exactly the same edges in the same
+      // order. Invalidate the cached target only when that list changes.
+      if (symbol.candidates[index] !== edge) {
+        symbol.candidates[index] = edge;
+        symbol.target = undefined;
       }
     }
-    queue.length = 0;
-    // Existing plans number states by lexicographic input label.
-    outgoing.sort((left, right) => {
-      if (left.key < right.key) return -1;
-      if (left.key > right.key) return 1;
-      return 0;
-    });
+    // For dense states, scan the sorted alphabet. For sparse states
+    // only sort and visit their outgoing labels.
+    let ordered = symbols;
+    if (outgoing.length * 2 < symbols.length) {
+      ordered = outgoing;
+      if (ordered.length > 1) ordered.sort(compare);
+    }
+    // After crossing a limit, continue counting and checking ambiguity
+    // for the same diagnostics, but stop materializing rejected rows.
+    transitionCount += outgoing.length;
+    const exceeded = stateId + 1 > stateLimit ||
+      transitionCount > transitionLimit;
     const transitions: GpuIslandTransitionPlan[] = [];
-    for (const { key, candidates } of outgoing) {
-      const first = candidates[0];
-      const firstEmit = first.emit;
-      if (firstEmit === null || first.inputKind === "epsilon") {
-        throw new Error(
-          `GPU frontend determinization retained epsilon transition ${key}.`,
-        );
+    for (const symbol of ordered) {
+      if (!symbol.count) continue;
+      const candidates = symbol.candidates;
+      if (candidates.length !== symbol.count) {
+        candidates.length = symbol.count;
+        symbol.target = undefined;
       }
-      for (let c = 1; c < candidates.length; c += 1) {
-        const candidateEmit = candidates[c].emit;
-        if (
-          candidateEmit === null ||
-          candidateEmit.kind !== firstEmit.kind ||
-          candidateEmit.field !== firstEmit.field
-        ) {
-          context.diagnostics.push({
-            code: "GPU_FRONTEND_NONDETERMINISTIC_ISLAND",
-            severity: "error",
-            backend: "webgpu",
-            message:
-              `GPU frontend island rule '${rule.name}' has ambiguous output for input ${key}.`,
-            span: rule.span,
-          });
-          return undefined;
+      symbol.count = 0;
+      const first = candidates[0];
+      let target = symbol.target;
+      if (target === undefined && candidates.length > 1) {
+        const destinations = [first.to];
+        for (let i = 1; i < candidates.length; i++) {
+          const candidate = candidates[i];
+          if (candidate.emit.field !== first.emit.field) {
+            context.diagnostics.push({
+              code: "GPU_FRONTEND_NONDETERMINISTIC_ISLAND",
+              severity: "error",
+              backend: "webgpu",
+              message:
+                `GPU frontend island rule '${rule.name}' has ambiguous output for input ${symbol.key}.`,
+              span: rule.span,
+            });
+            return undefined;
+          }
+          destinations.push(candidate.to);
+        }
+        destinations.sort((a, b) => a.id - b.id);
+        const key = destinations.map((root) => root.id).join(",");
+        target = multiple.get(key);
+        if (target === undefined) {
+          target = subsets.length;
+          multiple.set(key, target);
+          subsets.push(destinations);
+        }
+      } else if (target === undefined) {
+        target = first.to.target;
+        if (target === undefined) {
+          target = subsets.length;
+          first.to.target = target;
+          subsets.push(first.to);
         }
       }
-      let targetKey: number | string = first.to;
-      let roots: number[] | undefined;
-      if (candidates.length > 1) {
-        roots = candidates.map((candidate) => candidate.to).sort((a, b) =>
-          a - b
-        );
-        targetKey = roots.join(",");
+      symbol.target = target;
+      if (!exceeded) {
+        transitions.push({
+          inputKind: symbol.inputKind,
+          input: symbol.input,
+          target,
+          emit: first.emit,
+        });
       }
-      candidates.length = 0;
-      let target = ids.get(targetKey);
-      if (target === undefined) {
-        target = subsets.length;
-        ids.set(targetKey, target);
-        if (!roots) roots = [first.to];
-        subsets.push(roots);
-      }
-      transitions.push({
-        inputKind: first.inputKind,
-        input: first.input,
-        target,
-        emit: firstEmit,
+    }
+    if (!exceeded) {
+      states.push({
+        id: stateId,
+        accepting: fragment.end.seen === stateId,
+        transitions,
       });
     }
-    states.push({
-      id: stateId,
-      accepting: seen[fragment.end] === stateId,
-      transitions,
-    });
   }
-  return {
-    id,
-    ruleId: rule.id,
-    ruleName: rule.name,
-    startState: 0,
-    states,
-  };
-}
-
-function collectFields(
-  expression: AnalyzedExpression,
-  fields: Set<string>,
-): void {
-  if (expression.kind === "field") {
-    fields.add(expression.name);
-    collectFields(expression.expression, fields);
-    return;
-  }
-  if (
-    expression.kind === "optional" ||
-    expression.kind === "repeat" ||
-    expression.kind === "repeat1"
-  ) {
-    collectFields(expression.expression, fields);
-    return;
-  }
-  if (expression.kind === "sequence") {
-    for (const child of expression.items) {
-      collectFields(child, fields);
-    }
-    return;
-  }
-  if (expression.kind === "choice") {
-    for (const option of expression.options) {
-      collectFields(option, fields);
-    }
-    return;
-  }
-  if (expression.kind === "separated") {
-    collectFields(expression.item, fields);
-    collectFields(expression.separator, fields);
-  }
+  return { states, stateCount: subsets.length, transitionCount };
 }
 
 function sortedMappings(

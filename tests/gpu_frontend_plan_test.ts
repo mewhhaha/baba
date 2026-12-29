@@ -91,6 +91,22 @@ Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit",
     compile(source, { metadata }).diagnostics[0]?.code,
     "GPU_FRONTEND_PLAN_BYTE_LIMIT",
   );
+  metadata.gpuFrontend.limits = { maxPlanBytes: 1 };
+  assertEquals(
+    compile(source, { metadata }).diagnostics[0]?.message,
+    `GPU frontend generated ${maxPlanBytes} plan bytes, exceeding the configured limit (1).`,
+  );
+  metadata.gpuFrontend.limits = { maxIslandStates: 1, maxIslandTransitions: 1 };
+  const errors = compile(source, { metadata }).diagnostics;
+  assertEquals(errors.length, 2);
+  assertEquals(
+    errors[0].message,
+    "GPU frontend generated 4 island states, exceeding the configured limit (1).",
+  );
+  assertEquals(
+    errors[1].message,
+    "GPU frontend generated 5 island transitions, exceeding the configured limit (1).",
+  );
   const ambiguous = 'module = (first:"a" "b" | second:"a" "c")* ;';
   assertEquals(
     compile(ambiguous, { metadata }).diagnostics[0]?.code,
