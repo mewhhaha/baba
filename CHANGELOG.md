@@ -26,8 +26,9 @@
   leading U+FEFF in literals and reject invalid sparse DFA entries.
 - Add `createCompiler()` to reuse a clean Wasm lexer across rule edits and
   validation. Parse contextual token patterns once.
-- Build lexer states from active transition ranges. Refine only predecessors
-  affected by a partition split, reducing work on long shared token suffixes.
+- Size lexer edges to their contents, reuse recurring closures and refine sparse
+  transition ranges directly. Revisit only the predecessors affected by a
+  partition split.
 - Speed up grammar parsing, lexer minimization, cursor type generation, rule
   analysis and batched edits. Keep the portable LR reference planner out of the
   package.

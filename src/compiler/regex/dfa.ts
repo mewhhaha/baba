@@ -127,11 +127,14 @@ export function buildDfa(
     }
     sortPrefix(queue, count);
     const nfaStates = new Array<number>(count);
-    const accepts: number[] = [];
+    let accepts: number[] = [];
     for (let i = 0; i < count; i++) {
       const member = queue[i];
       nfaStates[i] = member;
-      for (const accept of nfa.states[member].accepts) accepts.push(accept);
+      for (const accept of nfa.states[member].accepts) {
+        if (accepts.length === 0) accepts = [accept];
+        else accepts.push(accept);
+      }
     }
     if (accepts.length > 1) {
       accepts.sort((a, b) => a - b);
@@ -163,9 +166,15 @@ export function buildDfa(
   const counts = new Uint32Array(nfaCount);
   const position = new Uint32Array(nfaCount);
   const active: number[] = [];
+  // Two overlapping classes, such as identifier and path, can recur
+  // between every keyword boundary. Retain just their latest closure.
+  let pairA = -1;
+  let pairB = -1;
+  let pairTarget = -1;
 
   for (const state of states) {
     let size = 0;
+    let sorted = true;
     for (const id of state.nfaStates) {
       for (const { target, ranges } of nfa.states[id].transitions) {
         if (nfa.states[target] === undefined) {
@@ -181,13 +190,15 @@ export function buildDfa(
           if (start < 0 || start > end || end > MAX_CODE_POINT) {
             throw new Error(`Invalid NFA transition range [${start}, ${end}].`);
           }
-          events[size++] = start * stride + target;
+          const event = start * stride + target;
+          if (size && event < events[size - 1]) sorted = false;
+          events[size++] = event;
           events[size++] = (end + 1) * stride + nfaCount + target;
         }
       }
     }
     if (size === 0) continue;
-    if (size > 2) sortPrefix(events, size);
+    if (!sorted) sortPrefix(events, size);
     const transitions: DfaTransition[] = [];
     let left = 0;
     for (let i = 0; i < size; i++) {
@@ -202,6 +213,15 @@ export function buildDfa(
             target = intern(active);
             singleTargets[root] = target;
           }
+        } else if (active.length === 2) {
+          const a = Math.min(active[0], active[1]);
+          const b = Math.max(active[0], active[1]);
+          if (a !== pairA || b !== pairB) {
+            pairA = a;
+            pairB = b;
+            pairTarget = intern(active);
+          }
+          target = pairTarget;
         } else {
           target = intern(active);
         }
@@ -308,73 +328,32 @@ export function minimizeDfa(dfa: Dfa): Dfa {
   }
   if (blockCount === stateCount) return dfa;
 
-  // Sparse lexers use range signatures, avoiding a state-by-class matrix.
-  // Unicode properties can span hundreds of ranges but only a few classes.
-  // Sample one point per class there so refinement only visits each once.
   const rows = dfa.states.map(orderedTransitions);
-  let transitionCount = 0;
-  for (const row of rows) transitionCount += row.length;
-  if (
-    stateCount > 8 && transitionCount > stateCount * 16 &&
-    transitionCount > stateCount * dfa.alphabet.classCount
-  ) {
-    const { asciiClasses, aboveAsciiRanges } = dfa.alphabet;
-    const representatives = new Map<number, number>();
-    for (let cp = 0; cp < asciiClasses.length; cp++) {
-      if (!representatives.has(asciiClasses[cp])) {
-        representatives.set(asciiClasses[cp], cp);
-      }
-    }
-    for (const range of aboveAsciiRanges) {
-      if (!representatives.has(range.classId)) {
-        representatives.set(range.classId, range.start);
-      }
-    }
-    expect(
-      representatives.size === dfa.alphabet.classCount,
-      "DFA alphabet has missing classes.",
-    );
-    const points = [...representatives.values()];
-    transitionCount = 0;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const reduced: DfaTransition[] = [];
-      let j = 0;
-      for (const cp of points) {
-        while (j < row.length && row[j].end < cp) j++;
-        if (j === row.length) break;
-        if (row[j].start <= cp) {
-          reduced.push({ start: cp, end: cp, target: row[j].target });
-        }
-      }
-      rows[i] = reduced;
-      transitionCount += reduced.length;
-    }
-  }
-  const signatures = new Int32Array(transitionCount * 3);
   const repStart = new Int32Array(stateCount);
   const repLength = new Int32Array(stateCount);
 
   // If a target partition splits, only predecessors of members transferred to
   // a smaller partition need another comparison. Their new target ids also
   // distinguish them from all untouched members of their current partition.
-  const sources = new Int32Array(transitionCount);
+  const sources: number[] = [];
   const incoming = new Int32Array(stateCount).fill(-1);
-  const prior = new Int32Array(transitionCount);
-  let edge = 0;
+  const prior: number[] = [];
+  let transitionCount = 0;
   const work: number[] = [];
   for (let state = 0; state < stateCount; state++) {
     if (sizes[partitionByState[state]] === 1) continue;
     work.push(state);
+    transitionCount += rows[state].length;
     for (const { target } of rows[state]) {
       const head = incoming[target];
       if (head >= 0 && sources[head] === state) continue;
-      sources[edge] = state;
-      prior[edge] = head;
-      incoming[target] = edge++;
+      incoming[target] = sources.length;
+      sources.push(state);
+      prior.push(head);
     }
   }
 
+  const signatures = new Int32Array(transitionCount * 3);
   const queued = new Uint8Array(stateCount);
   const splitHead = new Int32Array(stateCount).fill(-1);
   const groupNext = new Int32Array(stateCount);
@@ -517,10 +496,13 @@ export function minimizeDfa(dfa: Dfa): Dfa {
       }
       nfaStates = [...merged].sort((a, b) => a - b);
     }
-    const transitions: DfaTransition[] = [];
+    const transitions = new Array<DfaTransition>(
+      representative.transitions.length,
+    );
+    let used = 0;
     for (const transition of representative.transitions) {
       const target = ids[partitionByState[transition.target]];
-      const previous = transitions[transitions.length - 1];
+      const previous = transitions[used - 1];
       if (
         previous !== undefined &&
         previous.target === target &&
@@ -529,12 +511,13 @@ export function minimizeDfa(dfa: Dfa): Dfa {
         previous.end = transition.end;
         continue;
       }
-      transitions.push({
+      transitions[used++] = {
         start: transition.start,
         end: transition.end,
         target,
-      });
+      };
     }
+    transitions.length = used;
     states.push({
       id: states.length,
       nfaStates,

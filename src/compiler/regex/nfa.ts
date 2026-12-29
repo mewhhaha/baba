@@ -24,6 +24,8 @@ export interface Nfa {
   states: NfaState[];
 }
 
+// Every fragment has an unconnected exit. Wire it once, using exact-size
+// arrays for the common one- and two-edge transitions.
 interface Fragment {
   start: number;
   end: number;
@@ -36,7 +38,7 @@ export function buildRegexNfa(
 ): Nfa {
   const builder = new NfaBuilder(limits);
   const fragment = builder.build(ast);
-  builder.states[fragment.end].accepts.push(accept);
+  builder.states[fragment.end].accepts = [accept];
   return { start: fragment.start, states: builder.states };
 }
 
@@ -49,7 +51,7 @@ export function buildCombinedNfa(
   for (const spec of specs) {
     const fragment = builder.build(spec.ast);
     builder.states[start].epsilon.push(fragment.start);
-    builder.states[fragment.end].accepts.push(spec.accept);
+    builder.states[fragment.end].accepts = [spec.accept];
   }
   return { start, states: builder.states };
 }
@@ -96,7 +98,7 @@ class NfaBuilder {
   private empty(): Fragment {
     const start = this.state();
     const end = this.state();
-    this.states[start].epsilon.push(end);
+    this.states[start].epsilon = [end];
     return { start, end };
   }
 
@@ -117,7 +119,7 @@ class NfaBuilder {
       }
       previous = range.end;
     }
-    this.states[start].transitions.push({ ranges, target: end });
+    this.states[start].transitions = [{ ranges, target: end }];
     return { start, end };
   }
 
@@ -129,7 +131,7 @@ class NfaBuilder {
     const result = this.build(item(0));
     for (let i = 1; i < length; i++) {
       const next = this.build(item(i));
-      this.states[result.end].epsilon.push(next.start);
+      this.states[result.end].epsilon = [next.start];
       result.end = next.end;
     }
     return result;
@@ -140,7 +142,7 @@ class NfaBuilder {
     const end = this.state();
     for (const fragment of fragments) {
       this.states[start].epsilon.push(fragment.start);
-      this.states[fragment.end].epsilon.push(end);
+      this.states[fragment.end].epsilon = [end];
     }
     return { start, end };
   }
@@ -165,22 +167,22 @@ class NfaBuilder {
 
     const start = this.state();
     const end = this.state();
-    this.states[start].epsilon.push(requiredFragment.start);
+    this.states[start].epsilon = [requiredFragment.start];
 
     let tailStart = requiredFragment.end;
     if (max === null) {
       const loop = this.build(expression);
-      this.states[tailStart].epsilon.push(end, loop.start);
-      this.states[loop.end].epsilon.push(end, loop.start);
+      this.states[tailStart].epsilon = [end, loop.start];
+      this.states[loop.end].epsilon = [end, loop.start];
       return { start, end };
     }
 
     for (let index = min; index < max; index++) {
       const optional = this.build(expression);
-      this.states[tailStart].epsilon.push(end, optional.start);
+      this.states[tailStart].epsilon = [end, optional.start];
       tailStart = optional.end;
     }
-    this.states[tailStart].epsilon.push(end);
+    this.states[tailStart].epsilon = [end];
     return { start, end };
   }
 }
