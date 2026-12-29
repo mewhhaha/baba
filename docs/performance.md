@@ -66,7 +66,10 @@ The most relevant runtime benchmark fields are:
 - `artifactSizes.corePlanBinaryBytes`;
 - `artifactSizes.runtimeMetadataBinaryBytes`.
 
-Budgets live in `size-budgets.json`.
+See [current size limits](limits.md#size-budgets) and `size-budgets.json`. The
+scheduled workflow saves the benchmark JSON even when a budget check fails. The
+measurements later in this guide describe specific historical changes. Use the
+same fixtures, Deno version and sample counts for a fresh comparison.
 
 Compare two benchmark JSON files with:
 
@@ -92,12 +95,16 @@ rounds, including the final stable round.
 limits, statistics, custom output directories and `--list-files` still request
 the artifacts needed to check the result.
 
-DFA construction indexes NFA ranges by alphabet segment and expands only the
-current live subset. Alphabet construction advances through sorted transition
-rows once, and DFA intersection merges sorted rows instead of comparing every
-pair of ranges. Unordered or overlapping DFA rows retain their original lookup
-and witness ordering. State numbering, candidate sets, alphabet classes, and
-resource-limit diagnostics are preserved.
+For repeated calls, `createCompiler()` retains one clean Wasm lexer across rule
+edits. It invalidates the plan when lexer inputs change. Use standalone
+compilation for independent builds. Pure validation counts GPU plan bytes
+without creating dense tables, including on rejected plans.
+
+DFA construction visits the active transition ranges in each subset. Alphabet
+construction advances through sorted transition rows once, and DFA intersection
+merges sorted rows. Unordered or overlapping DFA rows retain their original
+lookup and witness ordering. State numbering, candidate sets, alphabet classes,
+and resource-limit diagnostics are preserved.
 
 Local compiler measurements with Deno 2.9.7 / V8 15.0.245.2-rusty, five warmups
 and 20 samples (median milliseconds):
@@ -146,9 +153,8 @@ Local results with Deno 2.9.4 / V8 15.0.245.2-rusty (median milliseconds):
 These measurements are workload-specific. Three Wasm lexer experiments were
 reverted because they slowed ordinary fixtures, even when one improved long
 string tokens. The retained changes leave the Wasm engine and plan formats
-unchanged. Published source and documentation grow by about 6.2 KB; the package
-payload budget increases from 1,360,000 to 1,367,000 bytes. The shared loader
-source shrinks by about 2.2 KB.
+unchanged. In that experiment, published source and documentation grew by about
+6.2 KB and the shared loader shrank by about 2.2 KB.
 
 ## Wasm Hot Paths
 
