@@ -320,8 +320,7 @@ pub extern "C" fn load_plan(ptr: i32, len: i32) -> i32 {
     {
         return 0;
     }
-    let all_accepts_fast =
-        plan_all_accepts_are_fast(ptr, core_byte_length, dfa_state_count);
+    let all_accepts_fast = plan_all_accepts_are_fast(ptr, core_byte_length, dfa_state_count);
     unsafe {
         PLAN_BASE = ptr;
         PLAN_LENGTH = len;
@@ -339,11 +338,7 @@ pub extern "C" fn load_plan(ptr: i32, len: i32) -> i32 {
     1
 }
 
-fn decode_table_bounds(
-    encoded: i32,
-    count: i32,
-    core_byte_length: i32,
-) -> Option<(i32, i32)> {
+fn decode_table_bounds(encoded: i32, count: i32, core_byte_length: i32) -> Option<(i32, i32)> {
     let (off, elem_bytes, kind) = if is_compact_u16_offset(encoded) {
         (compact_u16_offset(encoded), 2_i64, 1_i32)
     } else if is_compact_i16_offset(encoded) {
@@ -478,14 +473,8 @@ pub extern "C" fn lex_one(src: i32, len: i32, offset: i32, result: i32) -> i32 {
         index += decoded.width;
         state = target;
         let mut dependency_end = index;
-        let accept = selected_global_spec_tracked(
-            &tables,
-            src,
-            len,
-            index,
-            state,
-            &mut dependency_end,
-        );
+        let accept =
+            selected_global_spec_tracked(&tables, src, len, index, state, &mut dependency_end);
         if accept >= 0 {
             best_spec = accept;
             best_end = index;
@@ -651,56 +640,49 @@ pub extern "C" fn lex_all(
     if len <= 0 {
         return 0;
     }
-    let mut cursor = RawLexerCursor::new(len, memo, memo_capacity);
-    if !cursor.memo_enabled && cursor.memo_required < 0 {
+    let mut cursor = RawLexerCursor::new_at(0, len, memo, memo_capacity);
+    lex_records::<false>(&mut cursor, src, len, len, tokens)
+}
+
+fn lex_records<const INCREMENTAL: bool>(
+    cursor: &mut RawLexerCursor,
+    src: i32,
+    len: i32,
+    minimum_end: i32,
+    tokens: i32,
+) -> i32 {
+    if cursor.memo_required < 0 {
         return LEX_STATUS_MEMO_REQUIRED;
     }
-    if !cursor.memo_enabled && cursor.tables.all_accepts_fast && cursor.tables.ascii_i16_ptr > 0 {
-        if cursor.tables.state_count > 0 && (cursor.tables.state_count as usize) <= MAX_U8_ASCII_STATES {
-            return lex_all_fast_ascii_u8(&cursor.tables, src, len, tokens, cursor.memo_words);
-        }
-        return lex_all_fast_ascii_i16(&cursor.tables, src, len, tokens, cursor.memo_words);
+    if cursor.memo_enabled {
+        return lex_general::<INCREMENTAL, true>(cursor, src, len, minimum_end, tokens);
     }
+    if cursor.tables.all_accepts_fast && cursor.tables.ascii_i16_ptr > 0 {
+        if (cursor.tables.state_count as usize) <= MAX_U8_ASCII_STATES {
+            return lex_fast_ascii::<INCREMENTAL, true>(cursor, src, len, minimum_end, tokens);
+        }
+        return lex_fast_ascii::<INCREMENTAL, false>(cursor, src, len, minimum_end, tokens);
+    }
+    lex_general::<INCREMENTAL, false>(cursor, src, len, minimum_end, tokens)
+}
+
+fn lex_general<const INCREMENTAL: bool, const MEMO: bool>(
+    cursor: &mut RawLexerCursor,
+    src: i32,
+    len: i32,
+    minimum_end: i32,
+    tokens: i32,
+) -> i32 {
     let mut count = 0;
     let mut out_ptr = (tokens as u32) as usize;
-    let mut token = EMPTY_RAW_TOKEN;
-    if cursor.memo_enabled {
-        loop {
-            let status = next_raw_token::<false, true>(&mut cursor, src, len, &mut token);
-            if status == 0 {
-                return count;
-            }
-            if status == LEX_STATUS_MEMO_REQUIRED {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-            unsafe {
-                core::ptr::write_unaligned(out_ptr as *mut i32, token.spec);
-                core::ptr::write_unaligned((out_ptr + 4) as *mut i32, token.start);
-                core::ptr::write_unaligned((out_ptr + 8) as *mut i32, token.end);
-                core::ptr::write_unaligned((out_ptr + 12) as *mut i32, token.accepting_state);
-            }
-            out_ptr += 16;
-            count += 1;
-        }
-    } else {
-        loop {
-            let status = next_raw_token::<false, false>(&mut cursor, src, len, &mut token);
-            if status == 0 {
-                return count;
-            }
-            if status == LEX_STATUS_MEMO_REQUIRED {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-            unsafe {
-                core::ptr::write_unaligned(out_ptr as *mut i32, token.spec);
-                core::ptr::write_unaligned((out_ptr + 4) as *mut i32, token.start);
-                core::ptr::write_unaligned((out_ptr + 8) as *mut i32, token.end);
-                core::ptr::write_unaligned((out_ptr + 12) as *mut i32, token.accepting_state);
-            }
-            out_ptr += 16;
-            count += 1;
-        }
+    while cursor.offset < minimum_end {
+        let Some(token) = next_raw_token::<INCREMENTAL, MEMO>(cursor, src, len) else {
+            return LEX_STATUS_MEMO_REQUIRED;
+        };
+        out_ptr = unsafe { token.write::<INCREMENTAL>(out_ptr) };
+        count += 1;
     }
+    count
 }
 
 #[cold]
@@ -708,22 +690,21 @@ pub extern "C" fn lex_all(
 fn step_non_ascii(
     tables: &LexerTables,
     state: i32,
-    src: i32,
-    len: i32,
-    index: i32,
+    ptr: usize,
+    src_end: usize,
     unit: u32,
 ) -> (i32, usize) {
     let mut code_point = unit;
-    let mut width_bytes: usize = 2;
-    if (0xd800..=0xdbff).contains(&unit) && index + 1 < len {
-        let next = unsafe { load_u16(src + (index + 1) * 2) };
+    let mut next_ptr = ptr + 2;
+    if (0xd800..=0xdbff).contains(&unit) && next_ptr < src_end {
+        let next = unsafe { load_u16(next_ptr as i32) };
         if (0xdc00..=0xdfff).contains(&next) {
             code_point = ((unit - 0xd800) << 10) + (next - 0xdc00) + 0x1_0000;
-            width_bytes = 4;
+            next_ptr += 2;
         }
     }
     let target = transition_csr(tables, state, code_point as i32);
-    (target, width_bytes)
+    (target, next_ptr)
 }
 
 #[cold]
@@ -734,7 +715,8 @@ fn build_self_loop_lut(ascii_ptr: usize, state: i32, gen: u32) {
     let mut lut = [0u8; 16];
     let mut c = 0usize;
     while c < 128 {
-        let target = unsafe { core::ptr::read_unaligned((row_ptr + (c << 1)) as *const i16) as i32 };
+        let target =
+            unsafe { core::ptr::read_unaligned((row_ptr + (c << 1)) as *const i16) as i32 };
         if target == state {
             lut[c & 15] |= 1u8 << (c >> 4);
         }
@@ -777,7 +759,8 @@ fn ensure_ascii_u8_table(ascii_i16_ptr: usize, state_count: i32, plan_gen: u32) 
     let dst = core::ptr::addr_of_mut!(ASCII_U8_TABLE) as *mut u8;
     let mut i = 0usize;
     while i < total {
-        let t = unsafe { core::ptr::read_unaligned((ascii_i16_ptr + (i << 1)) as *const i16) as i32 };
+        let t =
+            unsafe { core::ptr::read_unaligned((ascii_i16_ptr + (i << 1)) as *const i16) as i32 };
         let b = if (t as u32) < (state_count as u32) {
             t as u8
         } else {
@@ -793,159 +776,27 @@ fn ensure_ascii_u8_table(ascii_i16_ptr: usize, state_count: i32, plan_gen: u32) 
     }
 }
 
-#[cold]
-#[inline(never)]
-fn build_self_loop_lut_u8(ascii_u8_ptr: usize, state: i32, gen: u32) {
-    let s = state as usize;
-    let row_ptr = ascii_u8_ptr + (s << 7);
-    let target_byte = state as u8;
-    let mut lut = [0u8; 16];
-    let mut c = 0usize;
-    while c < 128 {
-        let b = unsafe { *((row_ptr + c) as *const u8) };
-        if b == target_byte {
-            lut[c & 15] |= 1u8 << (c >> 4);
-        }
-        c += 1;
-    }
-    unsafe {
-        SELF_LOOP_LUTS[s] = lut;
-        SELF_LOOP_LUT_GEN[s] = gen;
-    }
-}
-
-fn lex_all_fast_ascii_u8(
-    tables: &LexerTables,
+// Keep the narrow transition table for small DFAs. Both transition widths
+// and both output layouts follow the same scan and longest-match logic.
+fn lex_fast_ascii<const INCREMENTAL: bool, const NARROW: bool>(
+    cursor: &RawLexerCursor,
     src: i32,
     len: i32,
-    tokens: i32,
-    memo_words: i32,
-) -> i32 {
-    let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
-    if unsafe { ASCII_U8_PLAN_GEN } != plan_gen {
-        ensure_ascii_u8_table(
-            (tables.ascii_i16_ptr as u32) as usize,
-            tables.state_count,
-            plan_gen,
-        );
-    }
-    let src_base = (src as u32) as usize;
-    let src_end = src_base + ((len as u32 as usize) << 1);
-    let ascii_u8_ptr = core::ptr::addr_of!(ASCII_U8_TABLE) as usize;
-    let fast_specs_ptr = (tables.fast_specs as u32) as usize;
-    let start_state = tables.start_state;
-    let state_count = tables.state_count as u32;
-    let len_i64 = len as i64;
-    let mut offset_ptr = src_base;
-    let mut out_ptr = (tokens as u32) as usize;
-    let mut count = 0_i32;
-    let mut wasted = 0_i64;
-
-    while offset_ptr < src_end {
-        let start_ptr = offset_ptr;
-        let mut ptr = start_ptr;
-        let mut state = start_state;
-        let mut best_spec = -1_i32;
-        let mut best_end_ptr = start_ptr;
-        let mut best_state = -1_i32;
-
-        while ptr < src_end {
-            let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
-            let target: i32;
-            let next_ptr: usize;
-            if unit < 128 {
-                let cell = ascii_u8_ptr + ((state as usize) << 7) + (unit as usize);
-                target = unsafe { *(cell as *const u8) as i32 };
-                next_ptr = ptr + 2;
-            } else {
-                let (t, width_bytes) = step_non_ascii(
-                    tables,
-                    state,
-                    src,
-                    len,
-                    ((ptr - src_base) >> 1) as i32,
-                    unit,
-                );
-                target = t;
-                next_ptr = ptr + width_bytes;
-            }
-            if (target as u32) >= state_count {
-                break;
-            }
-            let prev_state = state;
-            ptr = next_ptr;
-            state = target;
-            if state == prev_state && ptr + 16 <= src_end {
-                let s = state as usize;
-                if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
-                    build_self_loop_lut_u8(ascii_u8_ptr, state, plan_gen);
-                }
-                ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
-            }
-            let accept = unsafe {
-                core::ptr::read_unaligned((fast_specs_ptr + ((state as usize) << 2)) as *const i32)
-            };
-            if accept >= 0 {
-                best_spec = accept;
-                best_end_ptr = ptr;
-                best_state = state;
-            }
-        }
-
-        if ptr != best_end_ptr {
-            wasted += ((ptr - best_end_ptr) >> 1) as i64;
-            if memo_words > 0 && wasted > len_i64 {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-        }
-
-        let start_idx = ((start_ptr - src_base) >> 1) as i32;
-        let spec: i32;
-        let end_idx: i32;
-        if best_spec >= 0 {
-            spec = best_spec;
-            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
-            offset_ptr = best_end_ptr;
-        } else {
-            let decoded = decode_code_point(src, start_idx, len);
-            spec = -1;
-            end_idx = start_idx + decoded.width;
-            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
-        }
-
-        unsafe {
-            let lo = (spec as u32 as u64) | ((start_idx as u32 as u64) << 32);
-            let hi = (end_idx as u32 as u64) | ((best_state as u32 as u64) << 32);
-            core::ptr::write_unaligned(out_ptr as *mut u64, lo);
-            core::ptr::write_unaligned((out_ptr + 8) as *mut u64, hi);
-        }
-        out_ptr += 16;
-        count += 1;
-    }
-    count
-}
-
-fn lex_incremental_fast_ascii_u8(
-    tables: &LexerTables,
-    src: i32,
-    len: i32,
-    start: i32,
     minimum_end: i32,
     tokens: i32,
-    memo_words: i32,
 ) -> i32 {
+    let tables = &cursor.tables;
+    let start = cursor.offset;
+    let memo_words = cursor.memo_words;
     let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
-    if unsafe { ASCII_U8_PLAN_GEN } != plan_gen {
-        ensure_ascii_u8_table(
-            (tables.ascii_i16_ptr as u32) as usize,
-            tables.state_count,
-            plan_gen,
-        );
-    }
     let src_base = (src as u32) as usize;
     let src_end = src_base + ((len as u32 as usize) << 1);
     let min_end_ptr = src_base + ((minimum_end as u32 as usize) << 1);
-    let ascii_u8_ptr = core::ptr::addr_of!(ASCII_U8_TABLE) as usize;
+    let ascii_ptr = (tables.ascii_i16_ptr as u32) as usize;
+    if NARROW && unsafe { ASCII_U8_PLAN_GEN } != plan_gen {
+        ensure_ascii_u8_table(ascii_ptr, tables.state_count, plan_gen);
+    }
+    let narrow_ptr = core::ptr::addr_of!(ASCII_U8_TABLE) as usize;
     let fast_specs_ptr = (tables.fast_specs as u32) as usize;
     let start_state = tables.start_state;
     let state_count = tables.state_count as u32;
@@ -962,33 +813,30 @@ fn lex_incremental_fast_ascii_u8(
         let mut best_spec = -1_i32;
         let mut best_end_ptr = start_ptr;
         let mut best_state = -1_i32;
-        let mut dependency_end_ptr = start_ptr;
-
-        while ptr < src_end {
+        // This path has no lookahead guards. The final transition, including
+        // a failed one, determines how much source the token depends on.
+        let dependency_end_ptr = loop {
+            if ptr >= src_end {
+                break ptr;
+            }
             let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
             let target: i32;
             let next_ptr: usize;
             if unit < 128 {
-                let cell = ascii_u8_ptr + ((state as usize) << 7) + (unit as usize);
-                target = unsafe { *(cell as *const u8) as i32 };
+                let cell = ((state as usize) << 7) + (unit as usize);
+                target = if NARROW {
+                    unsafe { *((narrow_ptr + cell) as *const u8) as i32 }
+                } else {
+                    unsafe {
+                        core::ptr::read_unaligned((ascii_ptr + (cell << 1)) as *const i16) as i32
+                    }
+                };
                 next_ptr = ptr + 2;
             } else {
-                let (t, width_bytes) = step_non_ascii(
-                    tables,
-                    state,
-                    src,
-                    len,
-                    ((ptr - src_base) >> 1) as i32,
-                    unit,
-                );
-                target = t;
-                next_ptr = ptr + width_bytes;
-            }
-            if next_ptr > dependency_end_ptr {
-                dependency_end_ptr = next_ptr;
+                (target, next_ptr) = step_non_ascii(tables, state, ptr, src_end, unit);
             }
             if (target as u32) >= state_count {
-                break;
+                break next_ptr;
             }
             let prev_state = state;
             ptr = next_ptr;
@@ -996,118 +844,6 @@ fn lex_incremental_fast_ascii_u8(
             if state == prev_state && ptr + 16 <= src_end {
                 let s = state as usize;
                 if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
-                    build_self_loop_lut_u8(ascii_u8_ptr, state, plan_gen);
-                }
-                ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
-                if ptr > dependency_end_ptr {
-                    dependency_end_ptr = ptr;
-                }
-            }
-            let accept = unsafe {
-                core::ptr::read_unaligned((fast_specs_ptr + ((state as usize) << 2)) as *const i32)
-            };
-            if accept >= 0 {
-                best_spec = accept;
-                best_end_ptr = ptr;
-                best_state = state;
-            }
-        }
-
-        if ptr != best_end_ptr {
-            wasted += ((ptr - best_end_ptr) >> 1) as i64;
-            if memo_words > 0 && wasted > len_i64 {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-        }
-
-        let start_idx = ((start_ptr - src_base) >> 1) as i32;
-        let spec: i32;
-        let end_idx: i32;
-        if best_spec >= 0 {
-            spec = best_spec;
-            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
-            offset_ptr = best_end_ptr;
-        } else {
-            let decoded = decode_code_point(src, start_idx, len);
-            spec = -1;
-            end_idx = start_idx + decoded.width;
-            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
-        }
-        let dep_idx = ((dependency_end_ptr - src_base) >> 1) as i32;
-
-        unsafe {
-            let lo = (spec as u32 as u64) | ((start_idx as u32 as u64) << 32);
-            let hi = (end_idx as u32 as u64) | ((best_state as u32 as u64) << 32);
-            core::ptr::write_unaligned(out_ptr as *mut u64, lo);
-            core::ptr::write_unaligned((out_ptr + 8) as *mut u64, hi);
-            core::ptr::write_unaligned((out_ptr + 16) as *mut i32, dep_idx);
-        }
-        out_ptr += 20;
-        count += 1;
-    }
-    count
-}
-
-fn lex_all_fast_ascii_i16(
-    tables: &LexerTables,
-    src: i32,
-    len: i32,
-    tokens: i32,
-    memo_words: i32,
-) -> i32 {
-    let src_base = (src as u32) as usize;
-    let src_end = src_base + ((len as u32 as usize) << 1);
-    let ascii_ptr = (tables.ascii_i16_ptr as u32) as usize;
-    let fast_specs_ptr = (tables.fast_specs as u32) as usize;
-    let start_state = tables.start_state;
-    let state_count = tables.state_count as u32;
-    let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
-    let len_i64 = len as i64;
-    let mut offset_ptr = src_base;
-    let mut out_ptr = (tokens as u32) as usize;
-    let mut count = 0_i32;
-    let mut wasted = 0_i64;
-
-    while offset_ptr < src_end {
-        let start_ptr = offset_ptr;
-        let mut ptr = start_ptr;
-        let mut state = start_state;
-        let mut best_spec = -1_i32;
-        let mut best_end_ptr = start_ptr;
-        let mut best_state = -1_i32;
-
-        while ptr < src_end {
-            let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
-            let target: i32;
-            let next_ptr: usize;
-            if unit < 128 {
-                let cell = ascii_ptr + ((state as usize) << 8) + ((unit as usize) << 1);
-                target = unsafe { core::ptr::read_unaligned(cell as *const i16) as i32 };
-                next_ptr = ptr + 2;
-            } else {
-                let (t, width_bytes) = step_non_ascii(
-                    tables,
-                    state,
-                    src,
-                    len,
-                    ((ptr - src_base) >> 1) as i32,
-                    unit,
-                );
-                target = t;
-                next_ptr = ptr + width_bytes;
-            }
-            if (target as u32) >= state_count {
-                break;
-            }
-            let prev_state = state;
-            ptr = next_ptr;
-            state = target;
-            if state == prev_state
-                && ptr + 16 <= src_end
-                && (state as usize) < MAX_SELF_LOOP_LUT_STATES
-            {
-                let s = state as usize;
-                if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
                     build_self_loop_lut(ascii_ptr, state, plan_gen);
                 }
                 ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
@@ -1120,7 +856,7 @@ fn lex_all_fast_ascii_i16(
                 best_end_ptr = ptr;
                 best_state = state;
             }
-        }
+        };
 
         if ptr != best_end_ptr {
             wasted += ((ptr - best_end_ptr) >> 1) as i64;
@@ -1130,151 +866,29 @@ fn lex_all_fast_ascii_i16(
         }
 
         let start_idx = ((start_ptr - src_base) >> 1) as i32;
-        let spec: i32;
-        let end_idx: i32;
-        if best_spec >= 0 {
-            spec = best_spec;
-            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
-            offset_ptr = best_end_ptr;
-        } else {
-            let decoded = decode_code_point(src, start_idx, len);
-            spec = -1;
-            end_idx = start_idx + decoded.width;
-            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
-        }
-
-        unsafe {
-            core::ptr::write_unaligned(out_ptr as *mut i32, spec);
-            core::ptr::write_unaligned((out_ptr + 4) as *mut i32, start_idx);
-            core::ptr::write_unaligned((out_ptr + 8) as *mut i32, end_idx);
-            core::ptr::write_unaligned((out_ptr + 12) as *mut i32, best_state);
-        }
-        out_ptr += 16;
-        count += 1;
-    }
-    count
-}
-
-fn lex_incremental_fast_ascii_i16(
-    tables: &LexerTables,
-    src: i32,
-    len: i32,
-    start: i32,
-    minimum_end: i32,
-    tokens: i32,
-    memo_words: i32,
-) -> i32 {
-    let src_base = (src as u32) as usize;
-    let src_end = src_base + ((len as u32 as usize) << 1);
-    let min_end_ptr = src_base + ((minimum_end as u32 as usize) << 1);
-    let ascii_ptr = (tables.ascii_i16_ptr as u32) as usize;
-    let fast_specs_ptr = (tables.fast_specs as u32) as usize;
-    let start_state = tables.start_state;
-    let state_count = tables.state_count as u32;
-    let len_i64 = len as i64;
-    let mut offset_ptr = src_base + ((start as u32 as usize) << 1);
-    let mut out_ptr = (tokens as u32) as usize;
-    let mut count = 0_i32;
-    let mut wasted = 0_i64;
-
-    while offset_ptr < min_end_ptr {
-        let start_ptr = offset_ptr;
-        let mut ptr = start_ptr;
-        let mut state = start_state;
-        let mut best_spec = -1_i32;
-        let mut best_end_ptr = start_ptr;
-        let mut best_state = -1_i32;
-        let mut dependency_end_ptr = start_ptr;
-
-        while ptr < src_end {
-            let unit = unsafe { core::ptr::read_unaligned(ptr as *const u16) as u32 };
-            let target: i32;
-            let next_ptr: usize;
-            if unit < 128 {
-                let cell = ascii_ptr + ((state as usize) << 8) + ((unit as usize) << 1);
-                target = unsafe { core::ptr::read_unaligned(cell as *const i16) as i32 };
-                next_ptr = ptr + 2;
+        offset_ptr = best_end_ptr;
+        if best_spec < 0 {
+            // An immediate failure has already decoded exactly one code point.
+            if ptr == start_ptr {
+                offset_ptr = dependency_end_ptr;
             } else {
-                let (t, width_bytes) = step_non_ascii(
-                    tables,
-                    state,
-                    src,
-                    len,
-                    ((ptr - src_base) >> 1) as i32,
-                    unit,
-                );
-                target = t;
-                next_ptr = ptr + width_bytes;
-            }
-            if next_ptr > dependency_end_ptr {
-                dependency_end_ptr = next_ptr;
-            }
-            if (target as u32) >= state_count {
-                break;
-            }
-            let prev_state = state;
-            ptr = next_ptr;
-            state = target;
-            if state == prev_state
-                && ptr + 16 <= src_end
-                && (state as usize) < MAX_SELF_LOOP_LUT_STATES
-            {
-                let s = state as usize;
-                let plan_gen = unsafe { SELF_LOOP_PLAN_GEN };
-                if unsafe { SELF_LOOP_LUT_GEN[s] } != plan_gen {
-                    build_self_loop_lut(ascii_ptr, state, plan_gen);
-                }
-                ptr = unsafe { simd_skip_self_loop(ptr, src_end, s) };
-                if ptr > dependency_end_ptr {
-                    dependency_end_ptr = ptr;
-                }
-            }
-            let accept = unsafe {
-                core::ptr::read_unaligned((fast_specs_ptr + ((state as usize) << 2)) as *const i32)
-            };
-            if accept >= 0 {
-                best_spec = accept;
-                best_end_ptr = ptr;
-                best_state = state;
+                let width = decode_code_point(src, start_idx, len).width;
+                offset_ptr = start_ptr + ((width as usize) << 1);
             }
         }
-
-        if ptr != best_end_ptr {
-            wasted += ((ptr - best_end_ptr) >> 1) as i64;
-            if memo_words > 0 && wasted > len_i64 {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-        }
-
-        let start_idx = ((start_ptr - src_base) >> 1) as i32;
-        let spec: i32;
-        let end_idx: i32;
-        if best_spec >= 0 {
-            spec = best_spec;
-            end_idx = ((best_end_ptr - src_base) >> 1) as i32;
-            offset_ptr = best_end_ptr;
-        } else {
-            let decoded = decode_code_point(src, start_idx, len);
-            spec = -1;
-            end_idx = start_idx + decoded.width;
-            offset_ptr = start_ptr + ((decoded.width as usize) << 1);
-        }
-        let dep_idx = ((dependency_end_ptr - src_base) >> 1) as i32;
-
-        unsafe {
-            core::ptr::write_unaligned(out_ptr as *mut i32, spec);
-            core::ptr::write_unaligned((out_ptr + 4) as *mut i32, start_idx);
-            core::ptr::write_unaligned((out_ptr + 8) as *mut i32, end_idx);
-            core::ptr::write_unaligned((out_ptr + 12) as *mut i32, best_state);
-            core::ptr::write_unaligned((out_ptr + 16) as *mut i32, dep_idx);
-        }
-        out_ptr += 20;
+        let token = RawToken {
+            spec: best_spec,
+            start: start_idx,
+            end: ((offset_ptr - src_base) >> 1) as i32,
+            accepting_state: best_state,
+            dependency_end: ((dependency_end_ptr - src_base) >> 1) as i32,
+        };
+        out_ptr = unsafe { token.write::<INCREMENTAL>(out_ptr) };
         count += 1;
     }
     count
 }
 
-#[derive(Clone, Copy)]
 struct RawToken {
     spec: i32,
     start: i32,
@@ -1283,13 +897,23 @@ struct RawToken {
     dependency_end: i32,
 }
 
-const EMPTY_RAW_TOKEN: RawToken = RawToken {
-    spec: -2,
-    start: 0,
-    end: 0,
-    accepting_state: -1,
-    dependency_end: 0,
-};
+impl RawToken {
+    // The exported lexers check capacity for one record per source unit
+    // before entering either scan loop. Record fields are little-endian i32s.
+    #[inline(always)]
+    unsafe fn write<const INCREMENTAL: bool>(self, out: usize) -> usize {
+        let lo = (self.spec as u32 as u64) | ((self.start as u32 as u64) << 32);
+        let hi = (self.end as u32 as u64) | ((self.accepting_state as u32 as u64) << 32);
+        core::ptr::write_unaligned(out as *mut u64, lo);
+        core::ptr::write_unaligned((out + 8) as *mut u64, hi);
+        if INCREMENTAL {
+            core::ptr::write_unaligned((out + 16) as *mut i32, self.dependency_end);
+            out + 20
+        } else {
+            out + 16
+        }
+    }
+}
 
 struct RawLexerCursor {
     tables: LexerTables,
@@ -1302,11 +926,6 @@ struct RawLexerCursor {
 }
 
 impl RawLexerCursor {
-    #[inline]
-    fn new(len: i32, memo: i32, memo_capacity: i32) -> RawLexerCursor {
-        RawLexerCursor::new_at(0, len, memo, memo_capacity)
-    }
-
     #[inline]
     fn new_at(offset: i32, len: i32, memo: i32, memo_capacity: i32) -> RawLexerCursor {
         let memo_required = memo_i32_count(len);
@@ -1333,12 +952,7 @@ fn next_raw_token<const TRACK_DEPENDENCY: bool, const MEMO_ENABLED: bool>(
     cursor: &mut RawLexerCursor,
     src: i32,
     len: i32,
-    token: &mut RawToken,
-) -> i32 {
-    if cursor.offset >= len {
-        return 0;
-    }
-
+) -> Option<RawToken> {
     let start_state = cursor.tables.start_state;
     let start = cursor.offset;
     let mut state = start_state;
@@ -1347,7 +961,6 @@ fn next_raw_token<const TRACK_DEPENDENCY: bool, const MEMO_ENABLED: bool>(
     let mut best_end = start;
     let mut best_state = -1;
     let mut dependency_end = start;
-    let mut memo_floor = start;
 
     while index < len {
         let decoded = decode_code_point(src, index, len);
@@ -1358,17 +971,17 @@ fn next_raw_token<const TRACK_DEPENDENCY: bool, const MEMO_ENABLED: bool>(
         if target < 0 {
             break;
         }
-        index += decoded.width;
-        state = target;
-        if MEMO_ENABLED && index > memo_floor
-            && memo_is_set(cursor.memo, cursor.memo_words, index, state)
-        {
+        let next = index + decoded.width;
+        if MEMO_ENABLED && memo_is_set(cursor.memo, cursor.memo_words, next, target) {
             // The memo bit summarizes a failed scan over an unknown-length
             // suffix. Incremental callers need a conservative dependency
             // bound for this record, so retain the whole remaining source.
+            // Stop the replay before the transition that is already memoized.
             dependency_end = len;
             break;
         }
+        index = next;
+        state = target;
         let accept = selected_global_spec_tracked(
             &cursor.tables,
             src,
@@ -1381,20 +994,16 @@ fn next_raw_token<const TRACK_DEPENDENCY: bool, const MEMO_ENABLED: bool>(
             best_spec = accept;
             best_end = index;
             best_state = state;
-            if MEMO_ENABLED {
-                memo_floor = index;
-            }
         }
     }
 
-    let scan_end = index;
     if MEMO_ENABLED {
         let mut memo_index = best_end;
         let mut memo_state = start_state;
         if best_spec >= 0 {
             memo_state = best_state;
         }
-        while memo_index < scan_end {
+        while memo_index < index {
             let decoded = decode_code_point(src, memo_index, len);
             let target = transition(&cursor.tables, memo_state, decoded.code_point);
             if target < 0 {
@@ -1405,28 +1014,23 @@ fn next_raw_token<const TRACK_DEPENDENCY: bool, const MEMO_ENABLED: bool>(
             memo_set(cursor.memo, cursor.memo_words, memo_index, memo_state);
         }
     } else {
-        cursor.wasted += (scan_end - best_end) as i64;
-        if cursor.memo_required < 0 || cursor.memo_words > 0 && cursor.wasted > len as i64 {
-            return LEX_STATUS_MEMO_REQUIRED;
+        cursor.wasted += (index - best_end) as i64;
+        if cursor.memo_words > 0 && cursor.wasted > len as i64 {
+            return None;
         }
     }
 
-    let mut spec = best_spec;
-    let mut end = best_end;
     if best_spec < 0 {
-        let decoded = decode_code_point(src, start, len);
-        spec = -1;
-        end = start + decoded.width;
+        best_end = start + decode_code_point(src, start, len).width;
     }
-    *token = RawToken {
-        spec,
+    cursor.offset = best_end;
+    Some(RawToken {
+        spec: best_spec,
         start,
-        end,
+        end: best_end,
         accepting_state: best_state,
         dependency_end,
-    };
-    cursor.offset = end;
-    1
+    })
 }
 
 #[no_mangle]
@@ -1450,74 +1054,7 @@ pub extern "C" fn lex_incremental(
         return 0;
     }
     let mut cursor = RawLexerCursor::new_at(start, len, memo, memo_capacity);
-    if !cursor.memo_enabled && cursor.memo_required < 0 {
-        return LEX_STATUS_MEMO_REQUIRED;
-    }
-    if !cursor.memo_enabled && cursor.tables.all_accepts_fast && cursor.tables.ascii_i16_ptr > 0 {
-        if cursor.tables.state_count > 0 && (cursor.tables.state_count as usize) <= MAX_U8_ASCII_STATES {
-            return lex_incremental_fast_ascii_u8(
-                &cursor.tables,
-                src,
-                len,
-                start,
-                minimum_end,
-                tokens,
-                cursor.memo_words,
-            );
-        }
-        return lex_incremental_fast_ascii_i16(
-            &cursor.tables,
-            src,
-            len,
-            start,
-            minimum_end,
-            tokens,
-            cursor.memo_words,
-        );
-    }
-    let mut count = 0;
-    let mut out_ptr = (tokens as u32) as usize;
-    let mut token = EMPTY_RAW_TOKEN;
-    if cursor.memo_enabled {
-        while cursor.offset < minimum_end {
-            let status = next_raw_token::<true, true>(&mut cursor, src, len, &mut token);
-            if status == 0 {
-                return count;
-            }
-            if status == LEX_STATUS_MEMO_REQUIRED {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-            unsafe {
-                core::ptr::write_unaligned(out_ptr as *mut i32, token.spec);
-                core::ptr::write_unaligned((out_ptr + 4) as *mut i32, token.start);
-                core::ptr::write_unaligned((out_ptr + 8) as *mut i32, token.end);
-                core::ptr::write_unaligned((out_ptr + 12) as *mut i32, token.accepting_state);
-                core::ptr::write_unaligned((out_ptr + 16) as *mut i32, token.dependency_end);
-            }
-            out_ptr += 20;
-            count += 1;
-        }
-    } else {
-        while cursor.offset < minimum_end {
-            let status = next_raw_token::<true, false>(&mut cursor, src, len, &mut token);
-            if status == 0 {
-                return count;
-            }
-            if status == LEX_STATUS_MEMO_REQUIRED {
-                return LEX_STATUS_MEMO_REQUIRED;
-            }
-            unsafe {
-                core::ptr::write_unaligned(out_ptr as *mut i32, token.spec);
-                core::ptr::write_unaligned((out_ptr + 4) as *mut i32, token.start);
-                core::ptr::write_unaligned((out_ptr + 8) as *mut i32, token.end);
-                core::ptr::write_unaligned((out_ptr + 12) as *mut i32, token.accepting_state);
-                core::ptr::write_unaligned((out_ptr + 16) as *mut i32, token.dependency_end);
-            }
-            out_ptr += 20;
-            count += 1;
-        }
-    }
-    count
+    lex_records::<true>(&mut cursor, src, len, minimum_end, tokens)
 }
 
 struct DecodedCodePoint {
@@ -1626,18 +1163,15 @@ fn transition(tables: &LexerTables, state: i32, code_point: i32) -> i32 {
     // this header slot and retain complete CSR rows.
     if (code_point as u32) < 128 {
         if tables.ascii_i16_ptr > 0 {
-            let value = unsafe {
-                load_i16(tables.ascii_i16_ptr + ((state << 8) + (code_point << 1)))
-            };
+            let value =
+                unsafe { load_i16(tables.ascii_i16_ptr + ((state << 8) + (code_point << 1))) };
             if value >= 0 {
                 return value;
             }
             return -1;
         }
         if tables.ascii_i32_ptr > 0 {
-            let value = unsafe {
-                load_i32(tables.ascii_i32_ptr + ((state << 7) + code_point) * 4)
-            };
+            let value = unsafe { load_i32(tables.ascii_i32_ptr + ((state << 7) + code_point) * 4) };
             if value >= 0 {
                 return value;
             }
@@ -2163,7 +1697,8 @@ pub extern "C" fn analyze_island_records(
             structural_count += 1;
 
             let packed = unsafe {
-                *((fused_ptr + ((((terminal as usize) << 3) | (state as usize)) << 2)) as *const i32)
+                *((fused_ptr + ((((terminal as usize) << 3) | (state as usize)) << 2))
+                    as *const i32)
             };
             let target = packed & 0xFF;
             if target >= 0xFE {
@@ -2261,9 +1796,7 @@ pub extern "C" fn analyze_island_records(
 
             let transition_index = (terminal * state_count + state) as usize;
             let target = unsafe {
-                core::ptr::read_unaligned(
-                    (transitions_ptr + (transition_index << 2)) as *const i32,
-                )
+                core::ptr::read_unaligned((transitions_ptr + (transition_index << 2)) as *const i32)
             };
             if (target as u32) >= state_count_u32 {
                 let status = if target == state_count {
@@ -2671,7 +2204,8 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
                 region_record_start = if region_count == 0 { 0 } else { record_index };
             } else {
                 region_record_start = cursor_token_count;
-                region_span_start = unsafe { core::ptr::read_unaligned((raw_ptr + 4) as *const i32) };
+                region_span_start =
+                    unsafe { core::ptr::read_unaligned((raw_ptr + 4) as *const i32) };
             }
             region_child_start = tape.child_count;
             region_child_count = 0;
@@ -2710,17 +2244,13 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
         } else {
             let transition_index = (terminal * state_count + state) as usize;
             target = unsafe {
-                core::ptr::read_unaligned(
-                    (transitions_ptr + (transition_index << 2)) as *const i32,
-                )
+                core::ptr::read_unaligned((transitions_ptr + (transition_index << 2)) as *const i32)
             };
             if (target as u32) >= state_count_u32 {
                 return ISLAND_STATUS_INVALID;
             }
             field = unsafe {
-                core::ptr::read_unaligned(
-                    (fields_plan_ptr + (transition_index << 2)) as *const i32,
-                )
+                core::ptr::read_unaligned((fields_plan_ptr + (transition_index << 2)) as *const i32)
             };
         }
         if field >= 0 {

@@ -45,7 +45,6 @@ import {
   WASM_CURSOR_CHILD_RECORD_I32_COUNT,
   WASM_CURSOR_FIELD_RECORD_I32_COUNT,
   WASM_CURSOR_RULE_RECORD_I32_COUNT,
-  WASM_CURSOR_VALUE_ITEM_RECORD_I32_COUNT,
   WASM_CURSOR_VALUE_RECORD_I32_COUNT,
   WASM_HOST_OWNERSHIP_CALLER_MANAGED,
   WASM_I32_BYTES,
@@ -967,45 +966,24 @@ interface ExternalRuntimeMetadata {
   readonly specs: readonly ExternalLexerSpec[];
   /** 1 when the lexer spec at that index produces a trivia-channel token. */
   readonly specIsTrivia: Uint8Array;
-  readonly hasTriviaSpecs: boolean;
-  readonly namedById: ReadonlyMap<number, ExternalNamedToken>;
-  readonly literalById: ReadonlyMap<number, ExternalLiteralToken>;
-  readonly terminalByNamedTokenId: ReadonlyMap<number, number>;
-  readonly terminalByLiteralId: ReadonlyMap<number, number>;
   readonly acceptCandidatesByState: readonly (readonly number[])[];
   readonly terminalDisplays: readonly string[];
   readonly ruleNames: readonly string[];
-  readonly fieldIds: ReadonlyMap<string, number>;
-  readonly fieldNames: readonly string[];
-  readonly fieldSchemas: readonly (ExternalRuleFieldSchema | undefined)[];
+  readonly fieldSchemas:
+    readonly (Readonly<Record<string, ExternalFieldConfig>> | undefined)[];
 }
 
-type ExternalLexerSpec =
-  | {
-    readonly type: "named";
-    readonly tokenId: number;
-    readonly named: ExternalNamedToken;
-  }
-  | {
-    readonly type: "literal";
-    readonly literalId: number;
-    readonly literal: ExternalLiteralToken;
-  };
+type ExternalLexerSpec = ExternalNamedToken | ExternalLiteralToken;
 
 interface ExternalNamedToken {
-  readonly id: number;
+  readonly type: "named";
   readonly name: string;
   readonly channel: "main" | "trivia";
 }
 
 interface ExternalLiteralToken {
-  readonly id: number;
+  readonly type: "literal";
   readonly value: string;
-}
-
-interface ExternalRuleFieldSchema {
-  readonly entries: readonly (readonly [string, ExternalFieldConfig])[];
-  readonly byName: Record<string, ExternalFieldConfig>;
 }
 
 interface ExternalFieldConfig {
@@ -1087,14 +1065,14 @@ function decodeExternalRuntimeMetadata(
     if (trivia) {
       channel = "trivia";
     }
-    namedById.set(id, { id, name, channel });
+    namedById.set(id, { type: "named", name, channel });
   }
   const literalById = new Map<number, ExternalLiteralToken>();
   for (const value of expectArray(compact.i, "literal-token metadata")) {
     const row = expectArray(value, "literal-token metadata row");
     const id = expectNumber(row[0], "literal token id");
     const literal = expectString(row[1], `literal token ${id} value`);
-    literalById.set(id, { id, value: literal });
+    literalById.set(id, { type: "literal", value: literal });
   }
 
   const lexer = expectArray(compact.l, "lexer metadata");
@@ -1108,7 +1086,7 @@ function decodeExternalRuntimeMetadata(
       if (named === undefined) {
         throw new Error(`Lexer specification references named token ${id}.`);
       }
-      specs.push({ type: "named", tokenId: id, named });
+      specs.push(named);
       continue;
     }
     if (kind === 1) {
@@ -1116,13 +1094,12 @@ function decodeExternalRuntimeMetadata(
       if (literal === undefined) {
         throw new Error(`Lexer specification references literal token ${id}.`);
       }
-      specs.push({ type: "literal", literalId: id, literal });
+      specs.push(literal);
       continue;
     }
     throw new Error(`Unsupported lexer specification kind ${kind}.`);
   }
   const specIsTrivia = new Uint8Array(specs.length);
-  let hasTriviaSpecs = false;
   for (let specIndex = 0; specIndex < specs.length; specIndex++) {
     const spec = specs[specIndex];
     if (spec === undefined) {
@@ -1131,10 +1108,8 @@ function decodeExternalRuntimeMetadata(
     if (spec.type !== "named") {
       continue;
     }
-    const named = spec.named;
-    if (named.channel === "trivia") {
+    if (spec.channel === "trivia") {
       specIsTrivia[specIndex] = 1;
-      hasTriviaSpecs = true;
     }
   }
   const acceptCandidatesByState = expectArray(
@@ -1152,15 +1127,13 @@ function decodeExternalRuntimeMetadata(
   });
 
   const terminalDisplays: string[] = [];
-  const terminalByNamedTokenId = new Map<number, number>();
-  const terminalByLiteralId = new Map<number, number>();
   let eofTerminal = -1;
   for (const value of expectArray(compact.d, "terminal metadata")) {
     const row = expectArray(value, "terminal metadata row");
     const terminal = expectNumber(row[0], "terminal id");
     const kind = expectNumber(row[1], `terminal ${terminal} kind`);
     const display = expectString(row[2], `terminal ${terminal} display`);
-    const referencedId = expectNumber(
+    expectNumber(
       row[3],
       `terminal ${terminal} referenced id`,
     );
@@ -1169,14 +1142,7 @@ function decodeExternalRuntimeMetadata(
       eofTerminal = terminal;
       continue;
     }
-    if (kind === 1) {
-      terminalByNamedTokenId.set(referencedId, terminal);
-      continue;
-    }
-    if (kind === 2) {
-      terminalByLiteralId.set(referencedId, terminal);
-      continue;
-    }
+    if (kind === 1 || kind === 2) continue;
     throw new Error(
       `Unsupported terminal kind ${kind} for terminal ${terminal}.`,
     );
@@ -1191,19 +1157,10 @@ function decodeExternalRuntimeMetadata(
   const fieldNames = expectArray(fields[0], "cursor field names").map(
     (value, index) => expectString(value, `cursor field name ${index}`),
   );
-  const fieldIds = new Map<string, number>();
-  for (let fieldId = 0; fieldId < fieldNames.length; fieldId++) {
-    const fieldName = fieldNames[fieldId];
-    if (fieldName === undefined) {
-      throw new Error(`Cursor field name ${fieldId} is missing.`);
-    }
-    fieldIds.set(fieldName, fieldId);
-  }
-  const fieldSchemas: (ExternalRuleFieldSchema | undefined)[] = [];
+  const fieldSchemas: (Record<string, ExternalFieldConfig> | undefined)[] = [];
   for (const value of expectArray(fields[1], "cursor rule fields")) {
     const row = expectArray(value, "cursor rule field row");
     const ruleId = expectNumber(row[0], "cursor field rule id");
-    const entries: (readonly [string, ExternalFieldConfig])[] = [];
     const byName = Object.create(null) as Record<string, ExternalFieldConfig>;
     for (const fieldValue of expectArray(row[1], `rule ${ruleId} fields`)) {
       const field = expectArray(fieldValue, `rule ${ruleId} field`);
@@ -1226,26 +1183,18 @@ function decodeExternalRuntimeMetadata(
           `cursor field '${name}' value-array flag`,
         ),
       };
-      entries.push([name, config]);
       byName[name] = config;
     }
-    fieldSchemas[ruleId] = { entries, byName };
+    fieldSchemas[ruleId] = byName;
   }
 
   return {
     defaultPreserveTrivia,
     specs,
     specIsTrivia,
-    hasTriviaSpecs,
-    namedById,
-    literalById,
-    terminalByNamedTokenId,
-    terminalByLiteralId,
     acceptCandidatesByState,
     terminalDisplays,
     ruleNames,
-    fieldIds,
-    fieldNames,
     fieldSchemas,
   };
 }
@@ -1292,7 +1241,6 @@ interface ExternalTokenRecord {
   readonly specIndex: number;
   readonly start: number;
   readonly end: number;
-  readonly acceptingState: number;
 }
 
 interface ExternalLexDiagnostic {
@@ -1320,23 +1268,8 @@ type ExternalParseDiagnostic = {
   readonly found?: string;
 };
 
-const externalCursorTokenNamed = 1;
-const externalCursorTokenLiteral = 2;
-const externalCursorTokenEof = 3;
-const externalCursorTokenError = 4;
-const externalCursorValueNull = 0;
 const externalCursorValueRef = 1;
-const externalCursorValueArray = 2;
 const hostLittleEndian = detectHostLittleEndian();
-
-interface ExternalCursorTokenData {
-  readonly type: number;
-  readonly id: number;
-  readonly terminal: number;
-  readonly start: number;
-  readonly end: number;
-  readonly tokenIndex: number;
-}
 
 interface SourcePiece {
   readonly source: string;
@@ -1725,7 +1658,7 @@ function externalParseTextEdits(
   return parsed;
 }
 
-const MAX_INCREMENTAL_CHUNK_TOKENS = 1024;
+const MAX_INCREMENTAL_CHUNK_TOKENS = 4096;
 
 class ExternalIncrementalLexChunk {
   readonly tokenEnd: number;
@@ -1734,7 +1667,7 @@ class ExternalIncrementalLexChunk {
     readonly records: Int32Array,
     readonly tokenStart: number,
     readonly offsetDelta: number,
-    private dependencyEnd: number | undefined,
+    public dependencyEnd?: number,
   ) {
     this.tokenEnd = tokenStart +
       records.length / WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
@@ -1758,73 +1691,6 @@ class ExternalIncrementalLexChunk {
   }
 }
 
-function appendExternalIncrementalLexChunks(
-  chunks: ExternalIncrementalLexChunk[],
-  records: Int32Array,
-  offsetDelta: number,
-  maxDependencyEnd?: number,
-): void {
-  const chunkWords = MAX_INCREMENTAL_CHUNK_TOKENS *
-    WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-  for (let start = 0; start < records.length; start += chunkWords) {
-    let part = records;
-    if (start !== 0 || records.length > chunkWords) {
-      part = records.subarray(start, start + chunkWords);
-    }
-    // A short surviving slice must not keep an entire old document's token
-    // allocation alive. Each shared backing buffer holds at most one chunk.
-    if (part.buffer.byteLength > chunkWords * WASM_I32_BYTES) {
-      part = part.slice();
-    }
-    let dependencyEnd = maxDependencyEnd;
-    if (dependencyEnd === undefined) {
-      dependencyEnd = 0;
-      for (
-        let base = 0;
-        base < part.length;
-        base += WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-      ) {
-        dependencyEnd = Math.max(dependencyEnd, part[base + 4]);
-      }
-    }
-    const last = chunks[chunks.length - 1];
-    let tokenStart = 0;
-    if (last !== undefined) {
-      const lastCount = last.records.length /
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      tokenStart = last.tokenStart + lastCount;
-      // Adjacent slices of one immutable allocation can be joined without
-      // copying. No chunk retains a prior document or cursor wrapper.
-      if (
-        last.offsetDelta === offsetDelta &&
-        last.records.buffer === part.buffer &&
-        last.records.byteOffset + last.records.byteLength === part.byteOffset &&
-        last.records.length + part.length <= chunkWords
-      ) {
-        chunks[chunks.length - 1] = new ExternalIncrementalLexChunk(
-          new Int32Array(
-            part.buffer,
-            last.records.byteOffset,
-            last.records.length + part.length,
-          ),
-          last.tokenStart,
-          offsetDelta,
-          Math.max(last.maxDependencyEnd, dependencyEnd),
-        );
-        continue;
-      }
-    }
-    chunks.push(
-      new ExternalIncrementalLexChunk(
-        part,
-        tokenStart,
-        offsetDelta,
-        dependencyEnd,
-      ),
-    );
-  }
-}
-
 class ExternalIncrementalLexState {
   private selectedChunk: ExternalIncrementalLexChunk | undefined;
 
@@ -1839,15 +1705,17 @@ class ExternalIncrementalLexState {
     count: number,
   ): ExternalIncrementalLexState {
     const chunks: ExternalIncrementalLexChunk[] = [];
-    if (count > 0) {
-      // Initial lexing and whole-file replacement keep the ordinary flat copy.
-      // The first small splice detaches bounded chunks for subsequent edits.
+    // Own each chunk from the start. A small edit can now retain any part
+    // of this tape without copying or pinning a full document-sized buffer.
+    const width = WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+    for (let start = 0; start < count; start += MAX_INCREMENTAL_CHUNK_TOKENS) {
+      const length = Math.min(MAX_INCREMENTAL_CHUNK_TOKENS, count - start);
       const records = copyI32Tape(
         view,
-        tokenPtr,
-        count * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT,
+        tokenPtr + start * width * WASM_I32_BYTES,
+        length * width,
       );
-      chunks.push(new ExternalIncrementalLexChunk(records, 0, 0, undefined));
+      chunks.push(new ExternalIncrementalLexChunk(records, start, 0));
     }
     return new ExternalIncrementalLexState(chunks, count);
   }
@@ -1863,6 +1731,15 @@ class ExternalIncrementalLexState {
     ) {
       return selected;
     }
+    const chunk = this.chunks[this.chunkIndex(index)];
+    if (chunk === undefined) {
+      throw new Error(`Incremental token record ${index} has no chunk.`);
+    }
+    this.selectedChunk = chunk;
+    return chunk;
+  }
+
+  chunkIndex(index: number): number {
     let lower = 0;
     let upper = this.chunks.length;
     while (lower + 1 < upper) {
@@ -1877,12 +1754,7 @@ class ExternalIncrementalLexState {
         upper = middle;
       }
     }
-    const chunk = this.chunks[lower];
-    if (chunk === undefined) {
-      throw new Error(`Incremental token record ${index} has no chunk.`);
-    }
-    this.selectedChunk = chunk;
-    return chunk;
+    return lower;
   }
 
   splice(
@@ -1900,125 +1772,85 @@ class ExternalIncrementalLexState {
       }
       return replacement;
     }
-    const chunks: ExternalIncrementalLexChunk[] = [];
-    const sourceChunks = this.chunks;
-    const sourceChunkCount = sourceChunks.length;
-    let suffixChunkIndex = 0;
-    for (let i = 0; i < sourceChunkCount; i++) {
-      const chunk = sourceChunks[i];
-      if (chunk.tokenStart >= prefixCount) {
-        break;
+    const width = WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+    // A rename often produces identical records. Compare the dependency
+    // ends too: a changed guard may affect a later edit even with equal spans.
+    if (
+      offsetDelta === 0 && created.length === 1 &&
+      created[0].count === suffixStart - prefixCount &&
+      created[0].count <= MAX_INCREMENTAL_REUSE_RECORDS
+    ) {
+      const records = created[0].chunks[0].records;
+      let base = 0;
+      for (; base < records.length; base += width) {
+        const index = prefixCount + base / width;
+        const old = this.chunkForToken(index);
+        const previous = old.records;
+        const at = (index - old.tokenStart) * width;
+        if (
+          previous[at] !== records[base] ||
+          previous[at + 1] + old.offsetDelta !== records[base + 1] ||
+          previous[at + 2] + old.offsetDelta !== records[base + 2] ||
+          previous[at + 3] !== records[base + 3] ||
+          previous[at + 4] + old.offsetDelta !== records[base + 4]
+        ) break;
       }
-      suffixChunkIndex = i;
-      const prefixWords = (prefixCount - chunk.tokenStart) *
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      if (prefixWords >= chunk.records.length) {
-        chunks.push(chunk);
-        continue;
-      }
-      const records = chunk.records.subarray(0, prefixWords);
-      appendExternalIncrementalLexChunks(
-        chunks,
-        records,
-        chunk.offsetDelta,
+      if (base === records.length) return this;
+    }
+
+    let index = this.chunkIndex(prefixCount);
+    const chunks = this.chunks.slice(0, index);
+    const first = this.chunks[index];
+    if (first !== undefined && first.tokenStart < prefixCount) {
+      chunks.push(
+        new ExternalIncrementalLexChunk(
+          first.records.subarray(0, (prefixCount - first.tokenStart) * width),
+          first.tokenStart,
+          first.offsetDelta,
+        ),
       );
     }
+    let count = prefixCount;
     for (const part of created) {
       for (const chunk of part.chunks) {
-        const last = chunks[chunks.length - 1];
-        let tokenStart = 0;
-        if (last !== undefined) {
-          tokenStart = last.tokenStart +
-            last.records.length / WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-        }
-        if (
-          tokenStart === chunk.tokenStart &&
-          chunk.records.length <=
-            MAX_INCREMENTAL_CHUNK_TOKENS *
-              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-        ) {
-          chunks.push(chunk);
-        } else {
-          let maxDependencyEnd: number | undefined;
-          if (
-            chunk.records.length <= MAX_INCREMENTAL_CHUNK_TOKENS *
-                WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-          ) {
-            maxDependencyEnd = chunk.maxDependencyEnd;
-          }
-          appendExternalIncrementalLexChunks(
-            chunks,
+        chunks.push(
+          new ExternalIncrementalLexChunk(
             chunk.records,
+            count,
             chunk.offsetDelta,
-            maxDependencyEnd,
-          );
-        }
+            chunk.dependencyEnd,
+          ),
+        );
+        count += chunk.records.length / width;
       }
     }
-    if (suffixStart < this.count && sourceChunkCount > 0) {
-      if (suffixStart < prefixCount) {
-        suffixChunkIndex = 0;
+    for (; index < this.chunks.length; index++) {
+      const chunk = this.chunks[index];
+      if (chunk.tokenEnd <= suffixStart) continue;
+      if (chunk.tokenStart < suffixStart) {
+        chunks.push(
+          new ExternalIncrementalLexChunk(
+            chunk.records.subarray((suffixStart - chunk.tokenStart) * width),
+            count,
+            chunk.offsetDelta + offsetDelta,
+          ),
+        );
+        count += chunk.tokenEnd - suffixStart;
+        continue;
       }
-      let lower = suffixChunkIndex;
-      let upper = sourceChunkCount;
-      while (lower + 1 < upper) {
-        const middle = (lower + upper) >>> 1;
-        if (sourceChunks[middle].tokenStart <= suffixStart) {
-          lower = middle;
-        } else {
-          upper = middle;
-        }
-      }
-      for (let i = lower; i < sourceChunkCount; i++) {
-        const chunk = sourceChunks[i];
-        const count = chunk.records.length /
-          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-        if (chunk.tokenStart + count <= suffixStart) continue;
-        const suffixWords = Math.max(0, suffixStart - chunk.tokenStart) *
-          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-        if (suffixWords === 0 && count === MAX_INCREMENTAL_CHUNK_TOKENS) {
-          const last = chunks[chunks.length - 1];
-          let tokenStart = 0;
-          if (last !== undefined) {
-            tokenStart = last.tokenStart + last.records.length /
-                WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-          }
-          if (tokenStart === chunk.tokenStart && offsetDelta === 0) {
-            chunks.push(chunk);
-          } else {
-            chunks.push(
-              new ExternalIncrementalLexChunk(
-                chunk.records,
-                tokenStart,
-                chunk.offsetDelta + offsetDelta,
-                chunk.maxDependencyEnd,
-              ),
-            );
-          }
-          continue;
-        }
-        const records = chunk.records.subarray(suffixWords);
-        let maxDependencyEnd: number | undefined;
-        if (
-          suffixWords === 0 &&
-          records.length <= MAX_INCREMENTAL_CHUNK_TOKENS *
-              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-        ) {
-          maxDependencyEnd = chunk.maxDependencyEnd;
-        }
-        appendExternalIncrementalLexChunks(
-          chunks,
-          records,
-          chunk.offsetDelta + offsetDelta,
-          maxDependencyEnd,
+      if (chunk.tokenStart === count && offsetDelta === 0) {
+        chunks.push(chunk);
+      } else {
+        chunks.push(
+          new ExternalIncrementalLexChunk(
+            chunk.records,
+            count,
+            chunk.offsetDelta + offsetDelta,
+            chunk.dependencyEnd,
+          ),
         );
       }
-    }
-    let count = 0;
-    const last = chunks[chunks.length - 1];
-    if (last !== undefined) {
-      count = last.tokenStart + last.records.length /
-          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+      count += chunk.records.length / width;
     }
     // Join small adjacent chunks after edits at many sites. Compact only those
     // chunks, rather than copying a whole document at the fragmentation limit.
@@ -2068,47 +1900,19 @@ class ExternalIncrementalLexState {
     return new ExternalIncrementalLexState(chunks, count);
   }
 
-  writeParserRecords(
-    target: Int32Array,
-    keptRecordIndices: Int32Array | null,
-  ): void {
+  writeParserRecords(target: Int32Array): void {
     let targetBase = 0;
-    let keptIndex = 0;
-    for (const chunk of this.chunks) {
-      const records = chunk.records;
-      const offsetDelta = chunk.offsetDelta;
-      let sourceBase = 0;
-      if (keptRecordIndices !== null) {
-        while (targetBase < target.length) {
-          const recordIndex = keptRecordIndices[keptIndex];
-          if (recordIndex === undefined) {
-            throw new Error("Incremental cursor token mapping is incomplete.");
-          }
-          sourceBase = (recordIndex - chunk.tokenStart) *
-            WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-          if (sourceBase >= records.length) break;
-          if (sourceBase < 0) {
-            throw new Error("Incremental token mapping is out of order.");
-          }
-          target[targetBase] = records[sourceBase];
-          target[targetBase + 1] = records[sourceBase + 1] + offsetDelta;
-          target[targetBase + 2] = records[sourceBase + 2] + offsetDelta;
-          target[targetBase + 3] = records[sourceBase + 3];
-          targetBase += WASM_TOKEN_RECORD_I32_COUNT;
-          keptIndex++;
-        }
-      } else {
-        for (
-          ;
-          sourceBase < records.length;
-          sourceBase += WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-        ) {
-          target[targetBase] = records[sourceBase];
-          target[targetBase + 1] = records[sourceBase + 1] + offsetDelta;
-          target[targetBase + 2] = records[sourceBase + 2] + offsetDelta;
-          target[targetBase + 3] = records[sourceBase + 3];
-          targetBase += WASM_TOKEN_RECORD_I32_COUNT;
-        }
+    for (const { records, offsetDelta } of this.chunks) {
+      for (
+        let sourceBase = 0;
+        sourceBase < records.length;
+        sourceBase += WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
+      ) {
+        target[targetBase] = records[sourceBase];
+        target[targetBase + 1] = records[sourceBase + 1] + offsetDelta;
+        target[targetBase + 2] = records[sourceBase + 2] + offsetDelta;
+        target[targetBase + 3] = records[sourceBase + 3];
+        targetBase += WASM_TOKEN_RECORD_I32_COUNT;
       }
     }
     if (targetBase !== target.length) {
@@ -2117,14 +1921,17 @@ class ExternalIncrementalLexState {
   }
 }
 
-class ExternalSnapshotTokenTape implements TokenTape {
+// Ordinary lexing needs only the public token data. Documents retain the
+// wider records for relexing, with an optional map for discarded trivia.
+const TAPE_TOKEN_WORDS = 3;
+
+class ExternalTokenTape implements TokenTape {
   private cache: (Token | undefined)[] | undefined;
-  private chunk: ExternalIncrementalLexChunk | undefined;
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
-    private readonly snapshot: ExternalSourceSnapshot,
-    private readonly state: ExternalIncrementalLexState,
+    private readonly source: string | ExternalSourceSnapshot,
+    private readonly state: Int32Array | ExternalIncrementalLexState,
     private readonly keptRecordIndices: Int32Array | null,
     private readonly keptCount: number,
   ) {}
@@ -2142,7 +1949,8 @@ class ExternalSnapshotTokenTape implements TokenTape {
     }
     let cache = this.cache;
     if (cache === undefined) {
-      cache = new Array(this.keptCount + 1);
+      cache = [];
+      if (this.keptCount < 65536) cache = new Array(this.keptCount + 1);
       this.cache = cache;
     }
     const cached = cache[index];
@@ -2151,29 +1959,28 @@ class ExternalSnapshotTokenTape implements TokenTape {
     }
     let token: Token;
     if (index === this.keptCount) {
-      token = externalEofToken(this.snapshot.length);
+      token = externalEofToken(this.source.length);
+    } else if (this.state instanceof Int32Array) {
+      token = materializeExternalToken(
+        this.metadata,
+        this.source,
+        this.state,
+        index * TAPE_TOKEN_WORDS,
+        0,
+      );
     } else {
       let recordIndex = index;
       if (this.keptRecordIndices !== null) {
-        const selected = this.keptRecordIndices[index];
-        if (selected === undefined) {
-          throw new Error(`Token tape entry ${index} is missing.`);
-        }
-        recordIndex = selected;
+        recordIndex = this.keptRecordIndices[index];
       }
-      let chunk = this.chunk;
-      if (
-        chunk === undefined || recordIndex < chunk.tokenStart ||
-        recordIndex >= chunk.tokenEnd
-      ) {
-        chunk = this.state.chunkForToken(recordIndex);
-        this.chunk = chunk;
-      }
-      token = materializeExternalSnapshotToken(
+      const chunk = this.state.chunkForToken(recordIndex);
+      token = materializeExternalToken(
         this.metadata,
-        this.snapshot,
-        chunk,
-        recordIndex,
+        this.source,
+        chunk.records,
+        (recordIndex - chunk.tokenStart) *
+          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT,
+        chunk.offsetDelta,
       );
     }
     cache[index] = token;
@@ -2181,56 +1988,46 @@ class ExternalSnapshotTokenTape implements TokenTape {
   }
 }
 
-function materializeExternalSnapshotToken(
+function materializeExternalToken(
   metadata: ExternalRuntimeMetadata,
-  snapshot: ExternalSourceSnapshot,
-  chunk: ExternalIncrementalLexChunk,
-  recordIndex: number,
+  source: string | ExternalSourceSnapshot,
+  records: Int32Array,
+  base: number,
+  offsetDelta: number,
 ): Token {
-  const records = chunk.records;
-  const base = (recordIndex - chunk.tokenStart) *
-    WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
   const specIndex = records[base];
   const rawStart = records[base + 1];
   const rawEnd = records[base + 2];
   if (
     specIndex === undefined || rawStart === undefined || rawEnd === undefined
   ) {
-    throw new Error(`Incremental token record ${recordIndex} is incomplete.`);
+    throw new Error("Wasm lexer token record is incomplete.");
   }
-  const start = rawStart + chunk.offsetDelta;
-  const end = rawEnd + chunk.offsetDelta;
-  if (specIndex < 0) {
-    return {
-      type: "error",
-      text: snapshot.sliceUnchecked(start, end),
-      span: { start, end },
-      channel: "error",
-    };
-  }
+  const start = rawStart + offsetDelta;
+  const end = rawEnd + offsetDelta;
+  if (specIndex < 0) return externalErrorToken(source, start, end);
   const spec = metadata.specs[specIndex];
   if (spec === undefined) {
-    throw new Error(
-      `Incremental token record ${recordIndex} references unknown spec ${specIndex}.`,
-    );
+    throw new Error("Wasm lexer emitted an unknown token spec.");
   }
   if (spec.type === "literal") {
-    const literal = spec.literal;
     return {
       type: "literal",
-      literal: literal.value,
-      text: literal.value,
+      literal: spec.value,
+      text: spec.value,
       span: { start, end },
       channel: "main",
     };
   }
-  const named = spec.named;
+  let text: string;
+  if (typeof source === "string") text = source.slice(start, end);
+  else text = source.sliceUnchecked(start, end);
   return {
     type: "named",
-    kind: named.name,
-    text: snapshot.sliceUnchecked(start, end),
+    kind: spec.name,
+    text,
     span: { start, end },
-    channel: named.channel,
+    channel: spec.channel,
   };
 }
 
@@ -2250,6 +2047,7 @@ function externalIncrementalTerminalsMatch(
   relexed: ExternalIncrementalRelexResult,
   preserveCoordinates: boolean,
 ): "none" | "terminals" | "positions" | "coordinates" {
+  if (previous === relexed.state) return "coordinates";
   const terminals: number[] = [];
   let positionsMatch = previous.count === relexed.state.count;
   let coordinatesMatch = positionsMatch && preserveCoordinates;
@@ -2353,35 +2151,17 @@ function externalIncrementalRelex(
   // Records cover the entire input in order. A token before the first edit
   // cannot depend on a later edit without also reaching the first one.
   const chunks = previous.chunks;
-  let startChunkIndex = 0;
-  if (firstTokenToCheck > 0 && chunks.length > 1) {
-    let lower = 0;
-    let upper = chunks.length;
-    while (lower + 1 < upper) {
-      const middle = (lower + upper) >>> 1;
-      if (chunks[middle].tokenStart <= firstTokenToCheck) {
-        lower = middle;
-      } else {
-        upper = middle;
-      }
-    }
-    startChunkIndex = lower;
-  }
+  const startChunkIndex = previous.chunkIndex(firstTokenToCheck);
   for (let c = startChunkIndex; c < chunks.length; c++) {
     const chunk = chunks[c];
-    const chunkCount = chunk.records.length /
-      WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-    if (chunk.tokenStart + chunkCount <= firstTokenToCheck) continue;
+    if (chunk.tokenEnd <= firstTokenToCheck) continue;
     // Lookahead dependency ends need not be monotonic. The maximum proves
     // that every token in a chunk is independent of all later edits.
-    if (
-      chunk.records.length <=
-        MAX_INCREMENTAL_CHUNK_TOKENS *
-          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT &&
-      chunk.maxDependencyEnd + chunk.offsetDelta < minimumDependencyEnd
-    ) continue;
+    if (chunk.maxDependencyEnd + chunk.offsetDelta < minimumDependencyEnd) {
+      continue;
+    }
     let tokenIndex = Math.max(firstTokenToCheck, chunk.tokenStart);
-    for (; tokenIndex < chunk.tokenStart + chunkCount; tokenIndex++) {
+    for (; tokenIndex < chunk.tokenEnd; tokenIndex++) {
       const base = (tokenIndex - chunk.tokenStart) *
         WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
       if (chunk.records[base + 4] + chunk.offsetDelta >= minimumDependencyEnd) {
@@ -2463,6 +2243,7 @@ function externalIncrementalRelex(
       previous,
       oldSourceLength,
       mappedOldOffset,
+      earliestToken + createdCount,
     );
     if (suffixToken !== undefined) {
       oldSuffixTokenStart = suffixToken;
@@ -2508,9 +2289,14 @@ function externalIncrementalTokenAtStart(
   state: ExternalIncrementalLexState,
   sourceLength: number,
   start: number,
+  expected: number,
 ): number | undefined {
-  if (start === sourceLength) {
-    return state.count;
+  if (start === sourceLength) return state.count;
+  if (expected < state.count) {
+    const chunk = state.chunkForToken(expected);
+    const base = (expected - chunk.tokenStart) *
+      WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+    if (chunk.records[base + 1] + chunk.offsetDelta === start) return expected;
   }
   // Incremental lexer records advance monotonically through the source.
   let lower = 0;
@@ -2553,32 +2339,28 @@ interface ExternalIncrementalLexResult {
   readonly hasErrors: boolean;
 }
 
-function externalIncrementalLexResult(
+function reuseIncrementalLexResult(
   metadata: ExternalRuntimeMetadata,
   snapshot: ExternalSourceSnapshot,
-  state: ExternalIncrementalLexState,
+  previousState: ExternalIncrementalLexState,
+  previousResult: ExternalIncrementalLexResult,
+  relexed: ExternalIncrementalRelexResult,
   preserveTrivia: boolean,
-  update?: {
-    readonly previousState: ExternalIncrementalLexState;
-    readonly previousResult: ExternalIncrementalLexResult;
-    readonly relexed: ExternalIncrementalRelexResult;
-  },
-): ExternalIncrementalLexResult {
+): ExternalIncrementalLexResult | undefined {
+  const { state, oldPrefixTokenCount, newSuffixTokenStart } = relexed;
   if (
-    update !== undefined &&
-    !update.previousResult.hasErrors &&
-    update.previousState.count === state.count &&
-    update.relexed.newSuffixTokenStart - update.relexed.oldPrefixTokenCount <=
-      MAX_INCREMENTAL_REUSE_RECORDS
-  ) {
-    let matches = true;
+    previousResult.hasErrors ||
+    previousState.count !== state.count ||
+    newSuffixTokenStart - oldPrefixTokenCount > MAX_INCREMENTAL_REUSE_RECORDS
+  ) return;
+  if (state !== previousState) {
     for (
-      let index = update.relexed.oldPrefixTokenCount;
-      index < update.relexed.newSuffixTokenStart;
+      let index = oldPrefixTokenCount;
+      index < newSuffixTokenStart;
       index++
     ) {
       const chunk = state.chunkForToken(index);
-      const previousChunk = update.previousState.chunkForToken(index);
+      const previousChunk = previousState.chunkForToken(index);
       const spec = chunk
         .records[
           (index - chunk.tokenStart) * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
@@ -2588,13 +2370,7 @@ function externalIncrementalLexResult(
           (index - previousChunk.tokenStart) *
           WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
         ];
-      if (spec === undefined || oldSpec === undefined) {
-        throw new Error(`Incremental token record ${index} has no spec.`);
-      }
-      if (spec < 0) {
-        matches = false;
-        break;
-      }
+      if (spec < 0) return;
       const trivia = metadata.specIsTrivia[spec];
       const oldTrivia = metadata.specIsTrivia[oldSpec];
       if (trivia === undefined || oldTrivia === undefined) {
@@ -2602,34 +2378,35 @@ function externalIncrementalLexResult(
           `Incremental token record ${index} has an unknown spec.`,
         );
       }
-      if (!preserveTrivia && trivia !== oldTrivia) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      // The immutable mapping still selects the same records. Tokens use the
-      // new records and snapshot, so text, spans, and lazy caches stay fresh.
-      const { keptRecordIndices, keptCount } = update.previousResult;
-      return {
-        result: {
-          version: snapshot.version,
-          snapshot,
-          tokenTape: new ExternalSnapshotTokenTape(
-            metadata,
-            snapshot,
-            state,
-            keptRecordIndices,
-            keptCount,
-          ),
-          diagnostics: [],
-        },
-        keptRecordIndices,
-        keptCount,
-        hasErrors: false,
-      };
+      if (!preserveTrivia && trivia !== oldTrivia) return;
     }
   }
+  const { keptRecordIndices, keptCount } = previousResult;
+  return {
+    result: {
+      version: snapshot.version,
+      snapshot,
+      tokenTape: new ExternalTokenTape(
+        metadata,
+        snapshot,
+        state,
+        keptRecordIndices,
+        keptCount,
+      ),
+      diagnostics: [],
+    },
+    keptRecordIndices,
+    keptCount,
+    hasErrors: false,
+  };
+}
+
+function externalIncrementalLexResult(
+  metadata: ExternalRuntimeMetadata,
+  snapshot: ExternalSourceSnapshot,
+  state: ExternalIncrementalLexState,
+  preserveTrivia: boolean,
+): ExternalIncrementalLexResult {
   const diagnostics: LexDiagnostic[] = [];
   let keptRecordIndices: Int32Array | undefined;
   let keptCount = 0;
@@ -2657,13 +2434,7 @@ function externalIncrementalLexResult(
         }
         const start = rawStart + chunk.offsetDelta;
         const end = rawEnd + chunk.offsetDelta;
-        diagnostics.push({
-          code: "LEX_UNEXPECTED_CHARACTER",
-          message: `Unexpected character ${
-            JSON.stringify(snapshot.slice(start, end))
-          }.`,
-          span: { start, end },
-        });
+        diagnostics.push(externalUnexpectedCharacterSpan(snapshot, start, end));
         if (keptRecordIndices !== undefined) {
           keptRecordIndices[keptCount] = tokenIndex;
         }
@@ -2699,7 +2470,7 @@ function externalIncrementalLexResult(
     result: {
       version: snapshot.version,
       snapshot,
-      tokenTape: new ExternalSnapshotTokenTape(
+      tokenTape: new ExternalTokenTape(
         metadata,
         snapshot,
         state,
@@ -2720,7 +2491,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   #lexState: ExternalIncrementalLexState;
   #lexSearchFloorOffset = 0;
   #lexSearchFloorToken = 0;
-  #lexResult: ExternalIncrementalLexResult;
+  #lexResult: ExternalIncrementalLexResult | undefined;
   #validateResult: IncrementalValidateResult | undefined;
   #parseResult: IncrementalParseResult<Root> | undefined;
   #analysisCounts: ExternalIslandAnalysisCounts | undefined;
@@ -2803,12 +2574,6 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       0,
       source.length,
     );
-    this.#lexResult = externalIncrementalLexResult(
-      metadata,
-      this.#snapshot,
-      this.#lexState,
-      this.#preserveTrivia,
-    );
     this.#refreshParserResults(wasm);
   }
 
@@ -2824,7 +2589,19 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
 
   lex(): IncrementalLexResult {
     this.#assertLive();
-    return this.#lexResult.result;
+    return this.#loadLexResult().result;
+  }
+
+  #loadLexResult(): ExternalIncrementalLexResult {
+    if (this.#lexResult === undefined) {
+      this.#lexResult = externalIncrementalLexResult(
+        this.metadata,
+        this.#snapshot,
+        this.#lexState,
+        this.#preserveTrivia,
+      );
+    }
+    return this.#lexResult;
   }
 
   validate(): IncrementalValidateResult {
@@ -2901,17 +2678,18 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     this.#lexState = relexed.state;
     this.#lexSearchFloorOffset = minimumDependencyEnd;
     this.#lexSearchFloorToken = relexed.oldPrefixTokenCount;
-    this.#lexResult = externalIncrementalLexResult(
-      this.metadata,
-      this.#snapshot,
-      this.#lexState,
-      this.#preserveTrivia,
-      {
-        previousState: previousLexState,
-        previousResult: this.#lexResult,
+    // A changed visible mapping or errors need a scan only when a caller
+    // asks for the tape or a cursor needs filtered token positions.
+    if (this.#lexResult !== undefined) {
+      this.#lexResult = reuseIncrementalLexResult(
+        this.metadata,
+        this.#snapshot,
+        previousLexState,
+        this.#lexResult,
         relexed,
-      },
-    );
+        this.#preserveTrivia,
+      );
+    }
 
     let parserWork: IncrementalParserWork | undefined;
     if (this.goal !== "lex") {
@@ -2940,7 +2718,9 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
         );
         if (match !== "none") {
           reusedCounts = this.#analysisCounts;
-          reuseCursorStructure = match === "positions" ||
+          // A discarded trivia token never changes the structural token indices.
+          reuseCursorStructure = !this.#preserveTrivia ||
+            match === "positions" ||
             match === "coordinates";
           reuseCursorCoordinates = match === "coordinates";
         }
@@ -3045,6 +2825,15 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     };
   }
 
+  #cursorTokens(): ExternalIncrementalCursorTokens {
+    const state = this.#lexState;
+    if (this.#preserveTrivia) {
+      return { state, keptRecordIndices: null, keptCount: state.count };
+    }
+    const { keptRecordIndices, keptCount } = this.#loadLexResult();
+    return { state, keptRecordIndices, keptCount };
+  }
+
   #refreshParserResults(
     wasm: ExternalParserWasmExports,
     reusedCounts?: ExternalIslandAnalysisCounts,
@@ -3076,9 +2865,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
         }
         const cursor = tape.rebindIncrementalTokens(
           this.#snapshot,
-          this.#lexState,
-          this.#lexResult.keptRecordIndices,
-          this.#lexResult.keptCount,
+          this.#cursorTokens(),
           reuseCursorCoordinates,
         );
         if (cursor !== undefined) {
@@ -3117,6 +2904,16 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       analysis,
     );
     if (this.goal === "parse") {
+      if (!analysis.ok) {
+        this.#parseResult = {
+          ok: false,
+          version: this.#snapshot.version,
+          snapshot: this.#snapshot,
+          cursor: null,
+          diagnostics: analysis.diagnostics,
+        };
+        return;
+      }
       const parsed = parseExternalIslandAnalysis<Root>(
         this.metadata,
         islandProgram,
@@ -3124,6 +2921,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
         this.#snapshot.text(),
         this.#preserveTrivia,
         analysis,
+        this.#cursorTokens(),
       );
       this.#parseResult = externalIncrementalParseResult(
         this.#snapshot,
@@ -3183,66 +2981,6 @@ function externalIncrementalParseResult<Root extends RuleCursor>(
   };
 }
 
-/**
- * Token tape backed by the raw Wasm lexer records.
- *
- * `records` is a detached copy of the Wasm token record buffer, four i32 per
- * record: spec index, start, end, accepting state. `keptRecordIndices` maps
- * tape positions onto record indices when trivia was dropped; it is `null`
- * when every record is kept and the mapping is the identity. The tape holds
- * `keptCount` real tokens followed by a synthetic EOF token.
- */
-class ExternalTokenTape implements TokenTape {
-  private cache: (Token | undefined)[] | undefined;
-
-  constructor(
-    private readonly metadata: ExternalRuntimeMetadata,
-    private readonly source: string,
-    private readonly records: Int32Array,
-    private readonly keptRecordIndices: Int32Array | null,
-    private readonly keptCount: number,
-  ) {}
-
-  get length(): number {
-    return this.keptCount + 1;
-  }
-
-  token(index: number): Token | undefined {
-    if (
-      typeof index !== "number" || (index | 0) !== index || index < 0 ||
-      index > this.keptCount
-    ) {
-      return undefined;
-    }
-    let cache = this.cache;
-    if (cache === undefined) {
-      cache = new Array(this.keptCount + 1);
-      this.cache = cache;
-    }
-    const cached = cache[index];
-    if (cached !== undefined) {
-      return cached;
-    }
-    let token: Token;
-    if (index === this.keptCount) {
-      token = externalEofToken(this.source.length);
-    } else {
-      let recordIndex = index;
-      if (this.keptRecordIndices !== null) {
-        recordIndex = this.keptRecordIndices[index];
-      }
-      token = materializeExternalTokenRecordValue(
-        this.metadata,
-        this.source,
-        this.records,
-        recordIndex,
-      );
-    }
-    cache[index] = token;
-    return token;
-  }
-}
-
 function lexExternalWasmTape(
   metadata: ExternalRuntimeMetadata,
   wasm: ExternalParserWasmExports,
@@ -3277,71 +3015,34 @@ function lexExternalWasmTape(
     };
   }
   // Own the records before another call reuses or grows Wasm memory.
-  const recordCount = lexed.records.rawTokenCount;
-  const records = copyI32Tape(
-    new DataView(wasm.memory.buffer),
-    lexed.records.tokenPtr,
-    recordCount * WASM_TOKEN_RECORD_I32_COUNT,
+  const { rawTokenCount, tokenPtr } = lexed.records;
+  const view = new DataView(
+    wasm.memory.buffer,
+    tokenPtr,
+    rawTokenCount * WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES,
   );
+  const records = new Int32Array(rawTokenCount * TAPE_TOKEN_WORDS);
   const specIsTrivia = metadata.specIsTrivia;
-  const specCount = metadata.specs.length;
   const diagnostics: ExternalLexDiagnostic[] = [];
-  let dropTrivia = false;
-  if (!preserveTrivia && metadata.hasTriviaSpecs) {
-    dropTrivia = true;
-  }
-  if (!dropTrivia) {
-    // Nothing can be filtered out, so the tape indexes the records directly
-    // and only the error records need a diagnostic scan.
-    const totalWords = recordCount * WASM_TOKEN_RECORD_I32_COUNT;
-    for (let base = 0; base < totalWords; base += WASM_TOKEN_RECORD_I32_COUNT) {
-      const specIndex = records[base];
-      if ((specIndex >>> 0) < specCount) {
-        continue;
-      }
-      if (specIndex >= specCount) {
-        throw new Error("Wasm lexer emitted an unknown token spec.");
-      }
-      const start = records[base + 1];
-      const end = records[base + 2];
-      diagnostics.push(externalUnexpectedCharacterSpan(source, start, end));
-    }
-    return {
-      source,
-      tokenTape: new ExternalTokenTape(
-        metadata,
-        source,
-        records,
-        null,
-        recordCount,
-      ),
-      diagnostics,
-    };
-  }
-  const keptRecordIndices = new Int32Array(recordCount);
-  let keptCount = 0;
+  let output = 0;
   for (
-    let index = 0, base = 0;
-    index < recordCount;
-    index++, base += WASM_TOKEN_RECORD_I32_COUNT
+    let address = 0;
+    address < view.byteLength;
+    address += WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES
   ) {
-    const specIndex = records[base];
-    if ((specIndex >>> 0) >= specCount) {
-      if (specIndex >= specCount) {
-        throw new Error("Wasm lexer emitted an unknown token spec.");
-      }
-      const start = records[base + 1];
-      const end = records[base + 2];
+    const spec = view.getInt32(address, true);
+    if (spec >= specIsTrivia.length) {
+      throw new Error("Wasm lexer emitted an unknown token spec.");
+    }
+    if (!preserveTrivia && specIsTrivia[spec] === 1) continue;
+    const start = view.getInt32(address + WASM_I32_BYTES, true);
+    const end = view.getInt32(address + WASM_I32_BYTES * 2, true);
+    if (spec < 0) {
       diagnostics.push(externalUnexpectedCharacterSpan(source, start, end));
-      keptRecordIndices[keptCount] = index;
-      keptCount++;
-      continue;
     }
-    if (specIsTrivia[specIndex] === 1) {
-      continue;
-    }
-    keptRecordIndices[keptCount] = index;
-    keptCount++;
+    records[output++] = spec;
+    records[output++] = start;
+    records[output++] = end;
   }
   return {
     source,
@@ -3349,8 +3050,8 @@ function lexExternalWasmTape(
       metadata,
       source,
       records,
-      keptRecordIndices,
-      keptCount,
+      null,
+      output / TAPE_TOKEN_WORDS,
     ),
     diagnostics,
   };
@@ -3538,6 +3239,7 @@ function parseExternalIslandAnalysis<Root extends RuleCursor>(
   source: string,
   preserveTrivia: boolean,
   analysis: ExternalRustIslandAnalysis,
+  incremental?: ExternalIncrementalCursorTokens,
 ): CursorParseResult<Root> {
   if (!analysis.ok) {
     return {
@@ -3555,6 +3257,7 @@ function parseExternalIslandAnalysis<Root extends RuleCursor>(
       source,
       analysis,
       preserveTrivia,
+      incremental,
     );
     return { ok: true, source, cursor: cursor as Root, diagnostics: [] };
   } catch (error) {
@@ -3734,7 +3437,7 @@ function prepareExternalWasmRecords(
     } else {
       // Dependency ends remain in the document's immutable lexer state. The
       // parser consumes only the four lexer fields, directly in its arena.
-      externalRecords.writeParserRecords(target, null);
+      externalRecords.writeParserRecords(target);
     }
     return {
       ok: true,
@@ -3889,14 +3592,13 @@ function externalIslandStatusDiagnostic(
     records,
     recordIndex,
   );
-  const token = externalCursorTokenDataFromSpec(
-    metadata,
-    record.specIndex,
-    record.start,
-    record.end,
-    recordIndex,
-  );
-  const found = externalCursorTokenDisplay(metadata, source, token);
+  const spec = metadata.specs[record.specIndex];
+  if (spec === undefined) {
+    throw new Error("Cursor token references an unknown lexer spec.");
+  }
+  let found: string;
+  if (spec.type === "named") found = spec.name;
+  else found = JSON.stringify(spec.value);
   let code: ExternalParseDiagnostic["code"] = "PARSE_UNEXPECTED_TOKEN";
   if (status === WASM_ISLAND_STATUS_TRAILING) {
     code = "PARSE_TRAILING_INPUT";
@@ -3929,7 +3631,6 @@ function externalWasmTokenRecord(
     specIndex: view.getInt32(address, true),
     start: view.getInt32(address + WASM_I32_BYTES, true),
     end: view.getInt32(address + WASM_I32_BYTES * 2, true),
-    acceptingState: view.getInt32(address + WASM_I32_BYTES * 3, true),
   };
 }
 
@@ -3940,6 +3641,7 @@ function materializeExternalIslandCursorInRust(
   source: string,
   analysis: Extract<ExternalRustIslandAnalysis, { readonly ok: true }>,
   preserveTrivia: boolean,
+  incremental?: ExternalIncrementalCursorTokens,
 ): RuleCursor {
   let rootFieldCount = 0;
   if (program.rootField >= 0) {
@@ -4031,43 +3733,73 @@ function materializeExternalIslandCursorInRust(
   ) {
     throw new Error("Rust island materializer returned invalid tape counts.");
   }
-  const ruleWords = ruleCount * WASM_CURSOR_RULE_RECORD_I32_COUNT;
-  const childWords = childCount * WASM_CURSOR_CHILD_RECORD_I32_COUNT;
-  const fieldWords = fieldCount * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
-  const valueWords = valueCount * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
-  let ruleRecords: Int32Array;
-  let childRefs: Int32Array;
-  let fieldRecords: Int32Array;
-  let valueRecords: Int32Array;
-  if (hostLittleEndian) {
-    const arena = new Uint8Array(view.buffer, rulePtr, cursor - rulePtr)
-      .slice().buffer;
-    ruleRecords = new Int32Array(arena, 0, ruleWords);
-    childRefs = new Int32Array(arena, childPtr - rulePtr, childWords);
-    fieldRecords = new Int32Array(arena, fieldPtr - rulePtr, fieldWords);
-    valueRecords = new Int32Array(arena, valuePtr - rulePtr, valueWords);
+  const ruleRecords = copyI32Tape(
+    view,
+    rulePtr,
+    ruleCount * WASM_CURSOR_RULE_RECORD_I32_COUNT,
+  );
+  // Without trivia, a region's child tokens are exactly its token range.
+  // Only preserved trivia requires an explicit mapping to raw token indices.
+  let childRefs: Int32Array | undefined;
+  if (preserveTrivia) {
+    childRefs = new Int32Array(childCount);
+    for (let index = 0; index < childCount; index++) {
+      childRefs[index] = view.getInt32(
+        childPtr + index * WASM_CURSOR_CHILD_RECORD_I32_COUNT * WASM_I32_BYTES,
+        true,
+      );
+    }
+  }
+  // The strict island materializer emits one reference per field. Resolve
+  // that indirection once, while both arrays still live in Wasm memory.
+  const fieldRecords = new Int32Array(
+    fieldCount * WASM_CURSOR_FIELD_RECORD_I32_COUNT,
+  );
+  for (
+    let index = 0;
+    index < fieldRecords.length;
+    index += WASM_CURSOR_FIELD_RECORD_I32_COUNT
+  ) {
+    const field = fieldPtr + index * WASM_I32_BYTES;
+    const valueId = view.getInt32(field + WASM_I32_BYTES, true);
+    const value = valuePtr +
+      valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT * WASM_I32_BYTES;
+    if (
+      valueId < 0 || valueId >= valueCount ||
+      view.getInt32(value, true) !== externalCursorValueRef
+    ) {
+      throw new Error("Rust island field has no cursor reference.");
+    }
+    fieldRecords[index] = view.getInt32(field, true);
+    fieldRecords[index + 1] = view.getInt32(value + WASM_I32_BYTES, true);
+  }
+  // Documents already own their immutable lexer records. The Rust arena
+  // is scratch space, so only ordinary parses need a detached token copy.
+  let tokenRecords: Int32Array | ExternalIncrementalCursorTokens;
+  if (incremental !== undefined) {
+    if (incremental.keptCount !== tokenCount) {
+      throw new Error(
+        "Incremental cursor token count does not match the parser.",
+      );
+    }
+    tokenRecords = incremental;
   } else {
-    ruleRecords = copyI32Tape(view, rulePtr, ruleWords);
-    childRefs = copyI32Tape(view, childPtr, childWords);
-    fieldRecords = copyI32Tape(view, fieldPtr, fieldWords);
-    valueRecords = copyI32Tape(view, valuePtr, valueWords);
+    tokenRecords = copyI32Tape(
+      view,
+      analysis.records.tokenPtr,
+      tokenCount * WASM_TOKEN_RECORD_I32_COUNT,
+    );
   }
   const tape = new ExternalCursorTapeView(
     metadata,
     source,
-    copyI32Tape(
-      view,
-      analysis.records.tokenPtr,
-      tokenCount * WASM_TOKEN_RECORD_I32_COUNT,
-    ),
+    tokenRecords,
     ruleRecords,
     childRefs,
     fieldRecords,
-    valueRecords,
-    new Int32Array(0),
   );
   const root = tape.cursorForRuleRef(rootRef);
-  externalCursorTapeByRoot.set(root, tape);
+  if (incremental !== undefined) externalCursorTapeByRoot.set(root, tape);
   return root;
 }
 
@@ -4094,102 +3826,6 @@ function detectHostLittleEndian(): boolean {
   return words[0] === 1;
 }
 
-function externalCursorTokenDataFromSpec(
-  metadata: ExternalRuntimeMetadata,
-  specIndex: number,
-  start: number,
-  end: number,
-  tokenIndex: number,
-): ExternalCursorTokenData {
-  const spec = metadata.specs[specIndex];
-  if (spec === undefined) {
-    return externalCursorErrorToken(start, end, tokenIndex);
-  }
-  if (spec.type === "literal") {
-    return {
-      type: externalCursorTokenLiteral,
-      id: spec.literalId,
-      terminal: externalTerminalForLiteralId(metadata, spec.literalId),
-      start,
-      end,
-      tokenIndex,
-    };
-  }
-  const named = spec.named;
-  let terminal = -1;
-  if (named.channel === "main") {
-    terminal = externalTerminalForNamedTokenId(metadata, spec.tokenId);
-  }
-  return {
-    type: externalCursorTokenNamed,
-    id: spec.tokenId,
-    terminal,
-    start,
-    end,
-    tokenIndex,
-  };
-}
-
-function externalCursorErrorToken(
-  start: number,
-  end: number,
-  tokenIndex: number,
-): ExternalCursorTokenData {
-  return {
-    type: externalCursorTokenError,
-    id: -1,
-    terminal: -1,
-    start,
-    end,
-    tokenIndex,
-  };
-}
-
-function materializeExternalTokenRecordValue(
-  metadata: ExternalRuntimeMetadata,
-  source: string,
-  records: Int32Array,
-  recordIndex: number,
-): Token {
-  const base = recordIndex * WASM_TOKEN_RECORD_I32_COUNT;
-  const specIndex = records[base];
-  const start = records[base + 1];
-  const end = records[base + 2];
-  if (specIndex === undefined || start === undefined || end === undefined) {
-    throw new Error("Wasm lexer token record is incomplete.");
-  }
-  if (specIndex < 0) {
-    return externalErrorToken(source, start, end);
-  }
-  const spec = metadata.specs[specIndex];
-  if (spec === undefined) {
-    throw new Error("Wasm lexer emitted an unknown token spec.");
-  }
-  if (spec.type === "literal") {
-    const literal = spec.literal;
-    return {
-      type: "literal",
-      literal: literal.value,
-      text: literal.value,
-      span: { start, end },
-      channel: "main",
-    };
-  }
-  const named = spec.named;
-  return {
-    type: "named",
-    kind: named.name,
-    text: source.slice(start, end),
-    span: { start, end },
-    channel: named.channel,
-  };
-}
-
-interface ExternalCursorTapeReuse {
-  readonly tape: ExternalCursorTapeView;
-  readonly unchangedPrefixEnd: number;
-}
-
 const externalCursorTapeByRoot = new WeakMap<
   RuleCursor,
   ExternalCursorTapeView
@@ -4201,7 +3837,20 @@ interface ExternalIncrementalCursorTokens {
   readonly keptCount: number;
 }
 
-const MAX_INCREMENTAL_CURSOR_RECORD_READS = 64;
+function cursorRecordIndex(
+  tokens: ExternalIncrementalCursorTokens,
+  tokenIndex: number,
+): number {
+  if (tokenIndex < 0 || tokenIndex >= tokens.keptCount) {
+    throw new Error("Cursor references an unknown incremental token.");
+  }
+  if (tokens.keptRecordIndices === null) return tokenIndex;
+  const raw = tokens.keptRecordIndices[tokenIndex];
+  if (raw === undefined) {
+    throw new Error("Incremental cursor token mapping is incomplete.");
+  }
+  return raw;
+}
 
 class ExternalRuleCursor implements RuleCursor {
   readonly type = "rule" as const;
@@ -4299,26 +3948,16 @@ class ExternalRuleCursor implements RuleCursor {
 class ExternalCursorTapeView {
   private readonly ruleCache: (RuleCursor | undefined)[] = [];
   private readonly tokenCache: (TokenCursor | undefined)[] = [];
-  private reuse: ExternalCursorTapeReuse | undefined;
-  private incrementalRecordReads = 0;
 
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
-    private source: string | ExternalSourceSnapshot,
-    private tokenRecords: Int32Array,
-    private ruleRecords: Int32Array,
-    private readonly childRefs: Int32Array,
+    private readonly source: string | ExternalSourceSnapshot,
+    private readonly tokenRecords: Int32Array | ExternalIncrementalCursorTokens,
+    private readonly ruleRecords: Int32Array,
+    private readonly childRefs: Int32Array | undefined,
     private readonly fieldRecords: Int32Array,
-    private readonly valueRecords: Int32Array,
-    private readonly valueItems: Int32Array,
-    reuse?: ExternalCursorTapeReuse,
-    private pendingTokens?: ExternalIncrementalCursorTokens,
-  ) {
-    this.reuse = reuse;
-    if (reuse !== undefined) {
-      reuse.tape.reuse = undefined;
-    }
-  }
+    private readonly shifted = false,
+  ) {}
 
   cursorForRuleRef(ref: number): RuleCursor {
     if ((ref & 1) === 1) {
@@ -4329,125 +3968,41 @@ class ExternalCursorTapeView {
 
   rebindIncrementalTokens(
     source: ExternalSourceSnapshot,
-    state: ExternalIncrementalLexState,
-    keptRecordIndices: Int32Array | null,
-    keptCount: number,
+    tokens: ExternalIncrementalCursorTokens,
     reuseCoordinates: boolean,
   ): RuleCursor | undefined {
-    let tokenCount = this.tokenRecords.length / WASM_TOKEN_RECORD_I32_COUNT;
-    if (this.pendingTokens !== undefined) {
-      tokenCount = this.pendingTokens.keptCount;
-    }
-    if (tokenCount !== keptCount) {
-      return undefined;
-    }
-    let tokenRecords = this.tokenRecords;
-    let pendingTokens = this.pendingTokens;
-    if (!reuseCoordinates) {
-      tokenRecords = new Int32Array(0);
-      pendingTokens = { state, keptRecordIndices, keptCount };
-    }
-    // Matching terminals at each raw position keep topology unchanged. Exact
-    // token coordinates also preserve dense token records and rule spans.
-    // Share owned arrays (or an earlier pending refresh with those same
-    // coordinates) while each snapshot gets fresh wrappers and source text.
+    const previous = this.tokenRecords;
+    if (
+      previous instanceof Int32Array || previous.keptCount !== tokens.keptCount
+    ) return;
     const tape = new ExternalCursorTapeView(
       this.metadata,
       source,
-      tokenRecords,
+      tokens,
       this.ruleRecords,
       this.childRefs,
       this.fieldRecords,
-      this.valueRecords,
-      this.valueItems,
-      undefined,
-      pendingTokens,
+      this.shifted || !reuseCoordinates,
     );
     const root = tape.cursorForRuleRef(0);
-    // This fresh span belongs to the new tape and has not escaped to a caller.
-    const span = root.span as { start: number; end: number };
-    span.start = 0;
-    span.end = source.length;
     externalCursorTapeByRoot.set(root, tape);
     return root;
   }
 
-  private prepareIncrementalCursorRecords(): void {
-    const pending = this.pendingTokens;
-    if (pending === undefined) {
-      throw new Error("Cursor snapshot has no pending incremental records.");
-    }
-    // Cursor traversal already packs the full token tape. Flatten once here
-    // so each later token-text read stays a direct string slice.
-    if (typeof this.source !== "string") {
-      this.source = this.source.text();
-    }
-    const { state, keptRecordIndices, keptCount } = pending;
-    const tokenRecords = new Int32Array(
-      keptCount * WASM_TOKEN_RECORD_I32_COUNT,
-    );
-    state.writeParserRecords(tokenRecords, keptRecordIndices);
-    const ruleRecords = this.ruleRecords.slice();
-    ruleRecords[1] = 0;
-    ruleRecords[2] = this.source.length;
-    for (
-      let base = WASM_CURSOR_RULE_RECORD_I32_COUNT;
-      base < ruleRecords.length;
-      base += WASM_CURSOR_RULE_RECORD_I32_COUNT
-    ) {
-      const first = ruleRecords[base + 3] * WASM_TOKEN_RECORD_I32_COUNT;
-      const last = (ruleRecords[base + 4] - 1) * WASM_TOKEN_RECORD_I32_COUNT;
-      const start = tokenRecords[first + 1];
-      const end = tokenRecords[last + 2];
-      if (start === undefined || end === undefined) {
-        throw new Error(
-          "Incremental cursor rule has an incomplete token range.",
-        );
-      }
-      ruleRecords[base + 1] = start;
-      ruleRecords[base + 2] = end;
-    }
-    this.tokenRecords = tokenRecords;
-    this.ruleRecords = ruleRecords;
-    this.pendingTokens = undefined;
-  }
-
-  private readIncrementalCursorToken(tokenIndex: number): ExternalTokenRecord {
-    const pending = this.pendingTokens;
-    if (pending === undefined) {
-      throw new Error("Cursor snapshot has no pending incremental records.");
-    }
-    if (tokenIndex < 0 || tokenIndex >= pending.keptCount) {
-      throw new Error("Cursor references an unknown incremental token.");
-    }
-    let recordIndex = tokenIndex;
-    if (pending.keptRecordIndices !== null) {
-      const mapped = pending.keptRecordIndices[tokenIndex];
-      if (mapped === undefined) {
-        throw new Error("Incremental cursor token mapping is incomplete.");
-      }
-      recordIndex = mapped;
-    }
+  private incrementalCoordinate(
+    pending: ExternalIncrementalCursorTokens,
+    tokenIndex: number,
+    slot: 1 | 2,
+  ): number {
+    const recordIndex = cursorRecordIndex(pending, tokenIndex);
     const chunk = pending.state.chunkForToken(recordIndex);
     const base = (recordIndex - chunk.tokenStart) *
       WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-    const specIndex = chunk.records[base];
-    const start = chunk.records[base + 1];
-    const end = chunk.records[base + 2];
-    const acceptingState = chunk.records[base + 3];
-    if (
-      specIndex === undefined || start === undefined || end === undefined ||
-      acceptingState === undefined
-    ) {
+    const value = chunk.records[base + slot];
+    if (value === undefined) {
       throw new Error("Incremental cursor token record is incomplete.");
     }
-    this.incrementalRecordReads++;
-    return {
-      specIndex,
-      start: start + chunk.offsetDelta,
-      end: end + chunk.offsetDelta,
-      acceptingState,
-    };
+    return value + chunk.offsetDelta;
   }
 
   private ruleCursor(ruleIndex: number): RuleCursor {
@@ -4470,67 +4025,30 @@ class ExternalCursorTapeView {
     let spanEnd = ruleRecords[base + 2];
     const tokenStart = ruleRecords[base + 3];
     const tokenEnd = ruleRecords[base + 4];
-    const childStart = ruleRecords[base + 5];
+    let childStart = tokenStart;
+    if (this.childRefs !== undefined) childStart = ruleRecords[base + 5];
     const childCount = ruleRecords[base + 6];
     const fieldStart = ruleRecords[base + 7];
     const fieldCount = ruleRecords[base + 8];
-    if (this.pendingTokens !== undefined) {
+    if (this.shifted && !(this.tokenRecords instanceof Int32Array)) {
       if (ruleIndex === 0) {
         spanStart = 0;
         spanEnd = this.source.length;
       } else {
-        const first = this.readIncrementalCursorToken(tokenStart);
-        const last = this.readIncrementalCursorToken(tokenEnd - 1);
-        spanStart = first.start;
-        spanEnd = last.end;
+        spanStart = this.incrementalCoordinate(
+          this.tokenRecords,
+          tokenStart,
+          1,
+        );
+        spanEnd = this.incrementalCoordinate(
+          this.tokenRecords,
+          tokenEnd - 1,
+          2,
+        );
       }
     }
     const span = { start: spanStart, end: spanEnd };
     const tokenRange = { start: tokenStart, end: tokenEnd };
-    if (
-      this.reuse !== undefined &&
-      span.end <= this.reuse.unchangedPrefixEnd
-    ) {
-      let recordMatches = true;
-      for (
-        let field = 0;
-        field < WASM_CURSOR_RULE_RECORD_I32_COUNT;
-        field++
-      ) {
-        if (
-          this.ruleRecords[base + field] !==
-            this.reuse.tape.ruleRecords[base + field]
-        ) {
-          recordMatches = false;
-          break;
-        }
-      }
-      for (
-        let tokenIndex = tokenRange.start;
-        recordMatches && tokenIndex < tokenRange.end;
-        tokenIndex++
-      ) {
-        const tokenBase = tokenIndex * WASM_TOKEN_RECORD_I32_COUNT;
-        for (
-          let field = 0;
-          field < WASM_TOKEN_RECORD_I32_COUNT;
-          field++
-        ) {
-          if (
-            this.tokenRecords[tokenBase + field] !==
-              this.reuse.tape.tokenRecords[tokenBase + field]
-          ) {
-            recordMatches = false;
-            break;
-          }
-        }
-      }
-      if (recordMatches) {
-        const previous = this.reuse.tape.ruleCursor(ruleIndex);
-        this.ruleCache[ruleIndex] = previous;
-        return previous;
-      }
-    }
     if (
       ruleIndex === 0 &&
       childCount !==
@@ -4559,18 +4077,13 @@ class ExternalCursorTapeView {
     childStart: number,
     index: number,
   ): SyntaxCursor {
-    if (
-      this.pendingTokens !== undefined &&
-      this.incrementalRecordReads >= MAX_INCREMENTAL_CURSOR_RECORD_READS
-    ) {
-      this.prepareIncrementalCursorRecords();
-    }
     if (ruleIndex === 0) {
       return this.ruleCursor(index + 1);
     }
-    const ref = this.childRefs[
-      (childStart + index) * WASM_CURSOR_CHILD_RECORD_I32_COUNT
-    ];
+    if (this.childRefs === undefined) {
+      return this.tokenCursor(childStart + index);
+    }
+    const ref = this.childRefs[childStart + index];
     if (ref === undefined || ref < 0 || (ref & 1) !== 1) {
       throw new Error("Cursor child edge is missing.");
     }
@@ -4585,73 +4098,27 @@ class ExternalCursorTapeView {
   ): CursorFieldValue | undefined {
     const schema = this.metadata.fieldSchemas[ruleId];
     if (schema === undefined) return undefined;
-    const config = schema.byName[name];
+    const config = schema[name];
     if (config === undefined) return undefined;
-    const expectedFieldId = config.id;
-    const fieldRecords = this.fieldRecords;
-    if (config.array || config.valueArray) {
-      const values: CursorFieldValue[] = [];
-      for (
-        let index = 0,
-          fieldRecord = fieldStart *
-            WASM_CURSOR_FIELD_RECORD_I32_COUNT;
-        index < fieldCount;
-        index++, fieldRecord += WASM_CURSOR_FIELD_RECORD_I32_COUNT
-      ) {
-        const fieldId = fieldRecords[fieldRecord];
-        if (fieldId === undefined) {
-          throw new Error("Cursor field edge is missing a name.");
-        }
-        if (fieldId !== expectedFieldId) continue;
-        const valueId = fieldRecords[fieldRecord + 1];
-        if (valueId === undefined) {
-          throw new Error("Cursor field edge is missing a value.");
-        }
-        if (
-          config.valueArray &&
-          this.valueKind(valueId) === externalCursorValueArray
-        ) {
-          const start = this.valueRecords[
-            valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 2
-          ];
-          const count = this.valueRecords[
-            valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT + 3
-          ];
-          if (start === undefined || count === undefined) {
-            throw new Error("Cursor field array value is incomplete.");
-          }
-          for (const itemId of this.arrayItemIds(start, count)) {
-            values.push(this.valueForId(itemId));
-          }
-        } else {
-          values.push(this.valueForId(valueId));
-        }
-      }
-      return values;
-    }
-    const valueRecords = this.valueRecords;
-    const endFieldRecord = (fieldStart + fieldCount) *
-      WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+    let values: CursorFieldValue[] | undefined;
+    if (config.array || config.valueArray) values = [];
+    const records = this.fieldRecords;
+    const end = (fieldStart + fieldCount) * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
     for (
-      let fieldRecord = fieldStart * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
-      fieldRecord < endFieldRecord;
-      fieldRecord += WASM_CURSOR_FIELD_RECORD_I32_COUNT
+      let index = fieldStart * WASM_CURSOR_FIELD_RECORD_I32_COUNT;
+      index < end;
+      index += WASM_CURSOR_FIELD_RECORD_I32_COUNT
     ) {
-      if (fieldRecords[fieldRecord] !== expectedFieldId) continue;
-      const valueId = fieldRecords[fieldRecord + 1];
-      const valueBase = valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
-      if (
-        this.pendingTokens === undefined &&
-        valueRecords[valueBase] === externalCursorValueRef
-      ) {
-        const ref = valueRecords[valueBase + 1];
-        if ((ref & 1) === 1) {
-          return this.tokenCursor(ref >>> 1);
-        }
-        return this.ruleCursor(ref >>> 1);
+      if (records[index] !== config.id) continue;
+      const ref = records[index + 1];
+      if (ref === undefined || ref < 0) {
+        throw new Error("Cursor field value is missing a reference.");
       }
-      return this.valueForId(valueId);
+      const value = this.elementForRef(ref);
+      if (values === undefined) return value;
+      values.push(value);
     }
+    if (values !== undefined) return values;
     if (config.nullable) return null;
     return undefined;
   }
@@ -4659,52 +4126,44 @@ class ExternalCursorTapeView {
   private tokenCursor(tokenIndex: number): TokenCursor {
     const cached = this.tokenCache[tokenIndex];
     if (cached !== undefined) return cached;
-    if (this.pendingTokens !== undefined) {
-      const record = this.readIncrementalCursorToken(tokenIndex);
-      return this.materializeTokenCursor(
-        tokenIndex,
-        record.specIndex,
-        record.start,
-        record.end,
-      );
-    }
-    const base = tokenIndex * WASM_TOKEN_RECORD_I32_COUNT;
     const records = this.tokenRecords;
-    if (base < 0 || base + WASM_TOKEN_RECORD_I32_COUNT > records.length) {
-      throw new Error("Cursor references an unknown token.");
+    let data: Int32Array;
+    let base: number;
+    let delta = 0;
+    if (records instanceof Int32Array) {
+      data = records;
+      base = tokenIndex * WASM_TOKEN_RECORD_I32_COUNT;
+    } else {
+      const raw = cursorRecordIndex(records, tokenIndex);
+      const chunk = records.state.chunkForToken(raw);
+      data = chunk.records;
+      delta = chunk.offsetDelta;
+      base = (raw - chunk.tokenStart) * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
     }
-    return this.materializeTokenCursor(
-      tokenIndex,
-      records[base],
-      records[base + 1],
-      records[base + 2],
-    );
-  }
-
-  private materializeTokenCursor(
-    tokenIndex: number,
-    specIndex: number,
-    start: number,
-    end: number,
-  ): TokenCursor {
+    const specIndex = data[base];
+    const rawStart = data[base + 1];
+    const rawEnd = data[base + 2];
+    if (
+      specIndex === undefined || rawStart === undefined || rawEnd === undefined
+    ) throw new Error("Cursor references an unknown token.");
+    const start = rawStart + delta;
+    const end = rawEnd + delta;
     const spec = this.metadata.specs[specIndex];
     if (spec === undefined) {
       throw new Error("Cursor token references an unknown lexer spec.");
     }
     let cursor: TokenCursor;
     if (spec.type === "literal") {
-      const literal = spec.literal;
       cursor = {
         type: "token",
         tokenType: "literal",
-        kind: literal.value,
-        text: literal.value,
+        kind: spec.value,
+        text: spec.value,
         span: { start, end },
         tokenIndex,
       };
     } else {
-      const named = spec.named;
-      if (named.channel !== "main") {
+      if (spec.channel !== "main") {
         throw new Error("Cursor references an unknown named token.");
       }
       let text: string;
@@ -4716,7 +4175,7 @@ class ExternalCursorTapeView {
       cursor = {
         type: "token",
         tokenType: "named",
-        kind: named.name,
+        kind: spec.name,
         text,
         span: { start, end },
         tokenIndex,
@@ -4727,71 +4186,10 @@ class ExternalCursorTapeView {
   }
 
   private elementForRef(ref: number): SyntaxCursor {
-    if (
-      this.pendingTokens !== undefined &&
-      this.incrementalRecordReads >= MAX_INCREMENTAL_CURSOR_RECORD_READS
-    ) {
-      this.prepareIncrementalCursorRecords();
-    }
     if ((ref & 1) === 1) {
       return this.tokenCursor(ref >>> 1);
     }
     return this.ruleCursor(ref >>> 1);
-  }
-
-  private arrayItemIds(head: number, count: number): number[] {
-    const items: number[] = [];
-    let node = head;
-    for (let index = 0; index < count; index++) {
-      if (node < 0) {
-        throw new Error("Cursor field array item is missing.");
-      }
-      const itemId =
-        this.valueItems[node * WASM_CURSOR_VALUE_ITEM_RECORD_I32_COUNT];
-      const next =
-        this.valueItems[node * WASM_CURSOR_VALUE_ITEM_RECORD_I32_COUNT + 1];
-      if (itemId === undefined || next === undefined) {
-        throw new Error("Cursor field array item is missing.");
-      }
-      items.push(itemId);
-      node = next;
-    }
-    return items;
-  }
-
-  private valueKind(valueId: number): number {
-    const kind =
-      this.valueRecords[valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT];
-    if (kind === undefined) {
-      throw new Error("Cursor field value is missing.");
-    }
-    return kind;
-  }
-
-  private valueForId(valueId: number): CursorFieldValue {
-    const base = valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
-    const kind = this.valueRecords[base];
-    if (kind === externalCursorValueNull) return null;
-    if (kind === externalCursorValueRef) {
-      const ref = this.valueRecords[base + 1];
-      if (ref === undefined || ref < 0) {
-        throw new Error("Cursor field value is missing a reference.");
-      }
-      return this.elementForRef(ref);
-    }
-    if (kind === externalCursorValueArray) {
-      const start = this.valueRecords[base + 2];
-      const count = this.valueRecords[base + 3];
-      if (start === undefined || count === undefined) {
-        throw new Error("Cursor field array value is incomplete.");
-      }
-      const values: CursorFieldValue[] = [];
-      for (const itemId of this.arrayItemIds(start, count)) {
-        values.push(this.valueForId(itemId));
-      }
-      return values;
-    }
-    throw new Error("Cursor field value has an unknown kind.");
   }
 }
 
@@ -4924,48 +4322,11 @@ function externalUnexpectedCharacterSpan(
   };
 }
 
-function externalTerminalForNamedTokenId(
-  metadata: ExternalRuntimeMetadata,
-  tokenId: number,
-): number {
-  const terminal = metadata.terminalByNamedTokenId.get(tokenId);
-  if (terminal === undefined) return -1;
-  return terminal;
-}
-
-function externalTerminalForLiteralId(
-  metadata: ExternalRuntimeMetadata,
-  literalId: number,
-): number {
-  const terminal = metadata.terminalByLiteralId.get(literalId);
-  if (terminal === undefined) return -1;
-  return terminal;
-}
-
-function externalCursorTokenDisplay(
-  metadata: ExternalRuntimeMetadata,
+function externalErrorToken(
   source: string | ExternalSourceSnapshot,
-  token: ExternalCursorTokenData,
-): string {
-  if (token.type === externalCursorTokenEof) return "EOF";
-  if (token.type === externalCursorTokenNamed) {
-    const named = metadata.namedById.get(token.id);
-    if (named === undefined) {
-      throw new Error("Cursor token references an unknown named token.");
-    }
-    return named.name;
-  }
-  if (token.type === externalCursorTokenLiteral) {
-    const literal = metadata.literalById.get(token.id);
-    if (literal === undefined) {
-      throw new Error("Cursor token references an unknown literal token.");
-    }
-    return JSON.stringify(literal.value);
-  }
-  return JSON.stringify(source.slice(token.start, token.end));
-}
-
-function externalErrorToken(source: string, start: number, end: number): Token {
+  start: number,
+  end: number,
+): Token {
   return {
     type: "error",
     text: source.slice(start, end),

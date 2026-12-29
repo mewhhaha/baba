@@ -23,7 +23,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/compact_plan_binary.ts",
       role: "compact-runtime-metadata-codec",
-      hash: "fnv1a64:418928127741bd3c",
+      hash: "fnv1a64:f27969d75f43d895",
     },
     {
       path: "src/targets/runtime/parser_plan_contract.ts",
@@ -33,12 +33,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/runtime/wasm_plan.ts",
       role: "combined-wasm-parser-plan-format",
-      hash: "fnv1a64:a8b9f1f3f901a912",
+      hash: "fnv1a64:019942010eb8043a",
     },
     {
       path: "src/runtime/generated_wasm.ts",
       role: "generated-wasm-parser-loader",
-      hash: "fnv1a64:fb6b0d53fa12b5f3",
+      hash: "fnv1a64:95469b0d47fa76e0",
     },
     {
       path: "src/runtime/island_parser.ts",
@@ -73,7 +73,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/wasm_core_runtime.ts",
       role: "wasm-core-runtime",
-      hash: "fnv1a64:cecf4594dd7f26c4",
+      hash: "fnv1a64:9e847853f62d6fd1",
     },
     {
       path: "scripts/build_wasm_engine.ts",
@@ -103,12 +103,12 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     {
       path: "src/targets/runtime/wasm_engine_rs/src/lib.rs",
       role: "wasm-core-runtime-rust-source",
-      hash: "fnv1a64:d8504f6bbe3cfd79",
+      hash: "fnv1a64:d36bc8dba38b9e9a",
     },
     {
       path: "src/targets/runtime/wasm_core_runtime_bytes.ts",
       role: "wasm-core-runtime-embedded-bytes",
-      hash: "fnv1a64:c4b93acee009637c",
+      hash: "fnv1a64:3df43fa9e05a0f19",
     },
     {
       path: "src/targets/runtime/island_parser_rs/Cargo.toml",
@@ -137,7 +137,7 @@ export const RUNTIME_IMPLEMENTATION_SOURCES:
     },
   ] as const;
 
-export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:d6d8dfce70341fa4" as const;
+export const RUNTIME_IMPLEMENTATION_HASH = "fnv1a64:3a5a75e3cf65c302" as const;
 
 export const RUNTIME_IMPLEMENTATION_METADATA: RuntimeImplementationMetadata = {
   format: RUNTIME_IMPLEMENTATION_FORMAT,

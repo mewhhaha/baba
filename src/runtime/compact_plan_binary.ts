@@ -5,7 +5,8 @@ import {
 
 const MAGIC = new Uint8Array([66, 65, 66, 65, 95, 80, 76, 65, 78, 0]);
 const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
+// These are length-prefixed values. A leading U+FEFF is part of the string.
+const TEXT_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 type CompactValue =
   | null
@@ -107,23 +108,21 @@ class ByteWriter {
 
   utf8String(value: string): void {
     const length = value.length;
-    let ascii = true;
-    for (let index = 0; index < length; index += 1) {
-      if (value.charCodeAt(index) >= 0x80) {
-        ascii = false;
-        break;
-      }
-    }
-    if (ascii) {
-      this.varUint(length);
-      this.ensure(length);
-      const buffer = this.buffer;
+    if (length < 0x80) {
+      this.ensure(length + 1);
       const base = this.length;
-      for (let index = 0; index < length; index += 1) {
-        buffer[base + index] = value.charCodeAt(index);
+      const buffer = this.buffer;
+      let index = 0;
+      for (; index < length; index++) {
+        const unit = value.charCodeAt(index);
+        if (unit >= 0x80) break;
+        buffer[base + index + 1] = unit;
       }
-      this.length = base + length;
-      return;
+      if (index === length) {
+        buffer[base] = length;
+        this.length += length + 1;
+        return;
+      }
     }
     const encoded = TEXT_ENCODER.encode(value);
     this.varUint(encoded.length);
@@ -131,24 +130,27 @@ class ByteWriter {
   }
 }
 
-export function encodeCompactPlanBinary(value: unknown): Uint8Array {
-  const compact = value as CompactValue;
-  const strings: string[] = [];
-  const stringIds = new Map<string, number>();
-  collectStrings(compact, stringIds, strings);
+/** Reserve an optional prefix so the combined plan needs only one final allocation. */
+export function encodeCompactPlanBinary(
+  value: unknown,
+  prefixBytes = 0,
+): Uint8Array {
+  // Intern keys and values in wire order while emitting the payload.
+  const strings = new Map<string, number>();
   const payload = new ByteWriter(1024);
-  writeValue(payload, compact, stringIds);
-  const header = new ByteWriter(Math.max(256, strings.length * 16 + 32));
+  writeValue(payload, value as CompactValue, strings);
+  const header = new ByteWriter(Math.max(256, strings.size * 16 + 32));
   header.bytes(MAGIC);
   header.u16(COMPACT_PLAN_VERSION);
-  header.varUint(strings.length);
-  for (let index = 0; index < strings.length; index += 1) {
-    header.utf8String(strings[index]);
-  }
+  header.varUint(strings.size);
+  for (const text of strings.keys()) header.utf8String(text);
   header.varUint(payload.length);
-  const output = new Uint8Array(header.length + payload.length);
-  output.set(header.buffer.subarray(0, header.length), 0);
-  output.set(payload.buffer.subarray(0, payload.length), header.length);
+  const output = new Uint8Array(prefixBytes + header.length + payload.length);
+  output.set(header.buffer.subarray(0, header.length), prefixBytes);
+  output.set(
+    payload.buffer.subarray(0, payload.length),
+    prefixBytes + header.length,
+  );
   return output;
 }
 
@@ -186,19 +188,13 @@ function decodeCompactPlanBinaryFiltered(
     throw new Error(`Unsupported compact plan version ${version}.`);
   }
   const stringCount = reader.varUint();
-  const strings = new Array<string>(stringCount);
-  for (let index = 0; index < stringCount; index += 1) {
-    const length = reader.varUint();
-    strings[index] = reader.utf8String(length);
+  if (stringCount > bytes.length - reader.offset) {
+    throw new Error("Unexpected end of compact plan.");
   }
+  reader.readStrings(stringCount);
   const payloadLength = reader.varUint();
   const payloadEnd = reader.offset + payloadLength;
-  let value: CompactValue;
-  if (excludedKey === undefined && selectedKey === undefined) {
-    value = readValue(reader, strings);
-  } else {
-    value = readRootFilteredValue(reader, strings, excludedKey, selectedKey);
-  }
+  const value = readValue(reader, excludedKey, selectedKey);
   if (reader.offset !== payloadEnd) {
     throw new Error("Compact plan payload has trailing bytes.");
   }
@@ -256,30 +252,6 @@ function compactMetadata(value: unknown): CompactPlanBinaryInfo["metadata"] {
   }
 }
 
-function collectStrings(
-  value: CompactValue,
-  stringIds: Map<string, number>,
-  strings: string[],
-): void {
-  if (typeof value === "string") {
-    internString(value, stringIds, strings);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      collectStrings(value[index], stringIds, strings);
-    }
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  const record = value as Record<string, CompactValue>;
-  for (const key in record) {
-    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
-    internString(key, stringIds, strings);
-    collectStrings(record[key], stringIds, strings);
-  }
-}
-
 function collectStringSet(value: unknown, strings: Set<string>): void {
   if (typeof value === "string") {
     strings.add(value);
@@ -303,20 +275,18 @@ function collectStringSet(value: unknown, strings: Set<string>): void {
 function internString(
   value: string,
   stringIds: Map<string, number>,
-  strings: string[],
 ): number {
   const existing = stringIds.get(value);
   if (existing !== undefined) return existing;
-  const id = strings.length;
+  const id = stringIds.size;
   stringIds.set(value, id);
-  strings.push(value);
   return id;
 }
 
 function writeValue(
   writer: ByteWriter,
   value: CompactValue,
-  stringIds: ReadonlyMap<string, number>,
+  stringIds: Map<string, number>,
 ): void {
   if (value === null || value === undefined) {
     writer.u8(0);
@@ -329,11 +299,32 @@ function writeValue(
     writer.zigZag(value);
   } else if (typeof value === "string") {
     writer.u8(4);
-    writer.varUint(requiredStringId(stringIds, value));
+    writer.varUint(internString(value, stringIds));
   } else if (Array.isArray(value)) {
     writer.u8(5);
     writer.varUint(value.length);
-    for (let index = 0; index < value.length; index += 1) {
+    let index = 0;
+    // Large transition arrays are predominantly one- and two-byte zigzags.
+    // Encode the integer prefix directly, then resume generic value encoding.
+    if (value.length >= 16 && typeof value[0] === "number") {
+      writer.ensure(value.length * 3);
+      const buffer = writer.buffer;
+      let offset = writer.length;
+      for (; index < value.length; index++) {
+        const item = value[index];
+        if (!Number.isInteger(item) || item < -8192 || item >= 8192) break;
+        const raw = (item << 1) ^ (item >> 31);
+        buffer[offset++] = 3;
+        if (raw >= 128) {
+          buffer[offset++] = raw | 128;
+          buffer[offset++] = raw >>> 7;
+        } else {
+          buffer[offset++] = raw;
+        }
+      }
+      writer.length = offset;
+    }
+    for (; index < value.length; index++) {
       writeValue(writer, value[index], stringIds);
     }
   } else {
@@ -343,55 +334,28 @@ function writeValue(
     writer.varUint(keys.length);
     for (let index = 0; index < keys.length; index += 1) {
       const key = keys[index];
-      writer.varUint(requiredStringId(stringIds, key));
+      writer.varUint(internString(key, stringIds));
       writeValue(writer, record[key], stringIds);
     }
   }
 }
 
-function readRootFilteredValue(
+function readValue(
   reader: Reader,
-  strings: readonly string[],
-  excludedKey: string | undefined,
-  selectedKey: string | undefined,
+  excludedKey?: string,
+  selectedKey?: string,
 ): CompactValue {
   const tag = reader.u8();
-  if (tag !== 6) {
-    return readValueWithTag(tag, reader, strings);
-  }
-  const length = reader.varUint();
-  const value: Record<string, CompactValue> = {};
-  const stringCount = strings.length;
-  for (let index = 0; index < length; index += 1) {
-    const key = requiredString(strings, reader.varUint());
-    if (
-      (excludedKey !== undefined && key === excludedKey) ||
-      (selectedKey !== undefined && key !== selectedKey)
-    ) {
-      skipValue(reader, stringCount);
-      continue;
-    }
-    value[key] = readValue(reader, strings);
-  }
-  return value;
-}
-
-function readValue(reader: Reader, strings: readonly string[]): CompactValue {
-  return readValueWithTag(reader.u8(), reader, strings);
-}
-
-function readValueWithTag(
-  tag: number,
-  reader: Reader,
-  strings: readonly string[],
-): CompactValue {
   if (tag === 0) return null;
   if (tag === 1) return false;
   if (tag === 2) return true;
   if (tag === 3) return readZigZag(reader);
-  if (tag === 4) return requiredString(strings, reader.varUint());
+  if (tag === 4) return reader.string();
   if (tag === 5) {
     const length = reader.varUint();
+    if (length > reader.source.length - reader.offset) {
+      throw new Error("Unexpected end of compact plan.");
+    }
     const values = new Array<CompactValue>(length);
     const source = reader.source;
     const sourceLength = source.length;
@@ -415,7 +379,7 @@ function readValueWithTag(
         }
       }
       reader.offset = offset;
-      values[index] = readValue(reader, strings);
+      values[index] = readValue(reader);
       offset = reader.offset;
     }
     reader.offset = offset;
@@ -425,339 +389,99 @@ function readValueWithTag(
     const length = reader.varUint();
     const value: Record<string, CompactValue> = {};
     for (let index = 0; index < length; index += 1) {
-      const key = requiredString(strings, reader.varUint());
-      value[key] = readValue(reader, strings);
+      const key = reader.string();
+      if (
+        key === excludedKey ||
+        (selectedKey !== undefined && key !== selectedKey)
+      ) {
+        skipValue(reader);
+      } else if (key === "__proto__") {
+        Object.defineProperty(value, key, {
+          value: readValue(reader),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        value[key] = readValue(reader);
+      }
     }
     return value;
   }
   throw new Error(`Unknown compact plan value tag ${tag}.`);
 }
 
-// Reusable tiny stack for iterative skipValue (no allocation per skipped plan).
-let skipStackCounts = new Int32Array(64);
-let skipStackModes = new Uint8Array(64);
-
-function skipValue(reader: Reader, stringCount: number): void {
-  const source = reader.source;
-  const sourceLength = source.length;
-  let offset = reader.offset;
-  // Fully iterative stack over both arrays (mode 0) and objects (mode 1):
-  // zero JS recursion, zero reader.offset ping-pong, while still validating
-  // every wire tag, varint, and string table index.
+// Positive counts are pending array elements, negative counts are object
+// fields. Nesting of the same kind needs no stack entry. Validate every tag,
+// varint and reference even when omitting an entire subtree.
+function skipValue(reader: Reader): void {
+  const stack: number[] = [];
   let remaining = 1;
-  let mode = 0;
-  let depth = 0;
-
+  const source = reader.source;
+  const length = source.length;
+  const count = reader.strings.length;
+  let offset = reader.offset;
+  const view = reader.view;
   while (true) {
     if (remaining === 0) {
-      if (depth === 0) {
-        break;
-      }
-      depth -= 1;
-      remaining = skipStackCounts[depth];
-      mode = skipStackModes[depth];
-      continue;
+      const parent = stack.pop();
+      if (parent === undefined) break;
+      remaining = parent;
     }
-
-    if (mode === 0) {
-      // Dense transition arrays are long runs of 1-byte and 2-byte zigzag ints.
-      while (
-        remaining >= 4 &&
-        offset + 8 <= sourceLength &&
-        source[offset] === 3 &&
-        source[offset + 1] < 0x80 &&
-        source[offset + 2] === 3 &&
-        source[offset + 3] < 0x80 &&
-        source[offset + 4] === 3 &&
-        source[offset + 5] < 0x80 &&
-        source[offset + 6] === 3 &&
-        source[offset + 7] < 0x80
-      ) {
-        offset += 8;
-        remaining -= 4;
-      }
-      while (
-        remaining > 0 &&
-        offset + 2 <= sourceLength &&
-        source[offset] === 3
-      ) {
-        const b1 = source[offset + 1];
-        if (b1 < 0x80) {
-          offset += 2;
-          remaining -= 1;
-        } else if (offset + 3 <= sourceLength && source[offset + 2] < 0x80) {
-          offset += 3;
-          remaining -= 1;
-        } else {
-          break;
-        }
-      }
-      if (remaining === 0) {
-        continue;
-      }
-      remaining -= 1;
-    } else {
-      // Fast-skip consecutive primitive object fields (1- or 2-byte key + primitive value).
-      while (remaining > 0 && offset + 3 <= sourceLength) {
-        let nextOff = offset;
-        const key0 = source[nextOff];
-        nextOff += 1;
-        let keyId: number;
-        if (key0 < 0x80) {
-          keyId = key0;
-        } else {
-          const key1 = source[nextOff];
-          if (key1 >= 0x80) {
-            break;
-          }
-          nextOff += 1;
-          keyId = (key0 & 0x7f) | (key1 << 7);
-        }
-        if (keyId >= stringCount || nextOff >= sourceLength) {
-          break;
-        }
-        const valTag = source[nextOff];
-        nextOff += 1;
-        if (valTag === 3) {
-          if (nextOff >= sourceLength) {
-            break;
-          }
-          const v0 = source[nextOff];
-          if (v0 < 0x80) {
-            offset = nextOff + 1;
-            remaining -= 1;
-            continue;
-          }
-          if (nextOff + 1 < sourceLength && source[nextOff + 1] < 0x80) {
-            offset = nextOff + 2;
-            remaining -= 1;
-            continue;
-          }
-          break;
-        }
-        if (valTag === 4) {
-          if (nextOff >= sourceLength) {
-            break;
-          }
-          const s0 = source[nextOff];
-          if (s0 < 0x80) {
-            if (s0 < stringCount) {
-              offset = nextOff + 1;
-              remaining -= 1;
-              continue;
-            }
-            break;
-          }
-          if (nextOff + 1 < sourceLength) {
-            const s1 = source[nextOff + 1];
-            if (s1 < 0x80 && ((s0 & 0x7f) | (s1 << 7)) < stringCount) {
-              offset = nextOff + 2;
-              remaining -= 1;
-              continue;
-            }
-          }
-          break;
-        }
-        if (valTag <= 2) {
-          offset = nextOff;
-          remaining -= 1;
-          continue;
-        }
-        break;
-      }
-      if (remaining === 0) {
-        continue;
-      }
-      // mode === 1: object entry -> read string key id, then fall through to its value.
-      remaining -= 1;
-      if (offset >= sourceLength) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const keyFirst = source[offset];
-      offset += 1;
-      let keyId: number;
-      if (keyFirst < 0x80) {
-        keyId = keyFirst;
-      } else if (offset < sourceLength && source[offset] < 0x80) {
-        keyId = (keyFirst & 0x7f) | (source[offset] << 7);
-        offset += 1;
-      } else {
-        reader.offset = offset - 1;
-        keyId = reader.varUint();
-        offset = reader.offset;
-      }
-      if (keyId >= stringCount) {
-        throw new Error(`Invalid string id ${keyId}.`);
-      }
-    }
-
-    if (offset >= sourceLength) {
-      throw new Error("Unexpected end of compact plan.");
-    }
-    const tag = source[offset];
-    offset += 1;
-    if (tag === 3) {
-      if (offset >= sourceLength) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const first = source[offset];
-      offset += 1;
-      if (first >= 0x80) {
-        if (offset < sourceLength && source[offset] < 0x80) {
-          offset += 1;
-        } else {
-          offset = skipVarUintContinuation(source, offset, sourceLength);
-        }
-      }
-      continue;
-    }
-    if (tag <= 2) {
-      continue;
-    }
-    if (tag === 4) {
-      if (offset >= sourceLength) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const first = source[offset];
-      if (first < 0x80) {
-        offset += 1;
-        if (first >= stringCount) {
-          throw new Error(`Invalid string id ${first}.`);
-        }
-        continue;
-      }
-      if (offset + 1 < sourceLength && source[offset + 1] < 0x80) {
-        const stringId = (first & 0x7f) | (source[offset + 1] << 7);
+    if (remaining < 0) {
+      let key = source[offset];
+      if (key < 128) offset++;
+      else if (source[offset + 1] < 128) {
+        key = (key & 127) | (source[offset + 1] << 7);
         offset += 2;
-        if (stringId >= stringCount) {
-          throw new Error(`Invalid string id ${stringId}.`);
-        }
-        continue;
+      } else {
+        reader.offset = offset;
+        key = reader.varUint();
+        offset = reader.offset;
       }
+      if (key >= count) throw new Error(`Invalid string id ${key}.`);
+      remaining++;
+    } else {
+      // Two tagged one-byte integers per word. Require both tags to be 3
+      // and both continuation bits to be clear. Resume after wider integers.
+      while (
+        remaining >= 4 && offset + 8 <= length &&
+        (view.getUint32(offset, true) & 0x80ff80ff) === 0x00030003 &&
+        (view.getUint32(offset + 4, true) & 0x80ff80ff) === 0x00030003
+      ) {
+        remaining -= 4;
+        offset += 8;
+      }
+      if (!remaining) continue;
+      remaining--;
+    }
+    if (offset >= length) throw new Error("Unexpected end of compact plan.");
+    const tag = source[offset++];
+    if (tag <= 2) continue;
+    if (tag > 6) throw new Error(`Unknown compact plan value tag ${tag}.`);
+    let arg = source[offset];
+    if (arg < 128) offset++;
+    else if (source[offset + 1] < 128) {
+      arg = (arg & 127) | (source[offset + 1] << 7);
+      offset += 2;
+    } else {
       reader.offset = offset;
-      const stringId = reader.varUint();
-      if (stringId >= stringCount) {
-        throw new Error(`Invalid string id ${stringId}.`);
-      }
+      arg = reader.varUint();
       offset = reader.offset;
+    }
+    if (tag === 3) continue;
+    if (tag === 4) {
+      if (arg >= count) throw new Error(`Invalid string id ${arg}.`);
       continue;
     }
-    if (tag === 5) {
-      if (offset >= sourceLength) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const first = source[offset];
-      let length: number;
-      if (first < 0x80) {
-        offset += 1;
-        length = first;
-      } else {
-        reader.offset = offset;
-        length = reader.varUint();
-        offset = reader.offset;
-      }
-      if (length === 0) {
-        continue;
-      }
-      if (mode === 0) {
-        remaining += length;
-      } else {
-        if (remaining > 0) {
-          if (depth >= skipStackCounts.length) {
-            const nextCounts = new Int32Array(skipStackCounts.length * 2);
-            nextCounts.set(skipStackCounts, 0);
-            skipStackCounts = nextCounts;
-            const nextModes = new Uint8Array(skipStackModes.length * 2);
-            nextModes.set(skipStackModes, 0);
-            skipStackModes = nextModes;
-          }
-          skipStackCounts[depth] = remaining;
-          skipStackModes[depth] = 1;
-          depth += 1;
-        }
-        remaining = length;
-        mode = 0;
-      }
-      continue;
+    if (tag === 6) arg = -arg;
+    if (remaining * arg < 0) {
+      stack.push(remaining);
+      remaining = 0;
     }
-    if (tag === 6) {
-      if (offset >= sourceLength) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const first = source[offset];
-      let length: number;
-      if (first < 0x80) {
-        offset += 1;
-        length = first;
-      } else {
-        reader.offset = offset;
-        length = reader.varUint();
-        offset = reader.offset;
-      }
-      if (length === 0) {
-        continue;
-      }
-      if (mode === 1) {
-        remaining += length;
-      } else {
-        if (remaining > 0) {
-          if (depth >= skipStackCounts.length) {
-            const nextCounts = new Int32Array(skipStackCounts.length * 2);
-            nextCounts.set(skipStackCounts, 0);
-            skipStackCounts = nextCounts;
-            const nextModes = new Uint8Array(skipStackModes.length * 2);
-            nextModes.set(skipStackModes, 0);
-            skipStackModes = nextModes;
-          }
-          skipStackCounts[depth] = remaining;
-          skipStackModes[depth] = 0;
-          depth += 1;
-        }
-        remaining = length;
-        mode = 1;
-      }
-      continue;
-    }
-    throw new Error(`Unknown compact plan value tag ${tag}.`);
+    remaining += arg;
   }
   reader.offset = offset;
-}
-
-function skipVarUintContinuation(
-  source: Uint8Array,
-  offset: number,
-  sourceLength: number,
-): number {
-  let factor = 0x80;
-  while (true) {
-    if (offset >= sourceLength) {
-      throw new Error("Unexpected end of compact plan.");
-    }
-    const byte = source[offset];
-    offset += 1;
-    if ((byte & 0x80) === 0) {
-      return offset;
-    }
-    factor *= 0x80;
-    if (factor > Number.MAX_SAFE_INTEGER) {
-      throw new RangeError("Compact plan integer is too large.");
-    }
-  }
-}
-
-function requiredStringId(
-  stringIds: ReadonlyMap<string, number>,
-  value: string,
-): number {
-  const id = stringIds.get(value);
-  if (id === undefined) throw new Error(`Missing string table entry ${value}.`);
-  return id;
-}
-
-function requiredString(strings: readonly string[], id: number): string {
-  const value = strings[id];
-  if (value === undefined) throw new Error(`Invalid string id ${id}.`);
-  return value;
 }
 
 function readZigZag(reader: Reader): number {
@@ -774,7 +498,56 @@ function readZigZag(reader: Reader): number {
 class Reader {
   offset = 0;
 
-  constructor(readonly source: Uint8Array) {}
+  readonly view: DataView;
+  strings: string[] = [];
+
+  constructor(readonly source: Uint8Array) {
+    this.view = new DataView(source.buffer, source.byteOffset, source.length);
+  }
+
+  readStrings(count: number): void {
+    const source = this.source;
+    const strings = new Array<string>(count);
+    this.strings = strings;
+    const start = this.offset;
+    // Most tables contain short ASCII identifiers. Decode the whole table in
+    // one call and use its single-byte length prefixes as string boundaries.
+    let end = start;
+    let index = 0;
+    for (; index < count; index++) {
+      if (end >= source.length || source[end] >= 128) break;
+      end += source[end] + 1;
+    }
+    if (index === count && end <= source.length) {
+      const table = TEXT_DECODER.decode(source.subarray(start, end));
+      if (table.length === end - start) {
+        let cursor = 0;
+        for (let id = 0; id < count; id++) {
+          const length = source[start + cursor++];
+          strings[id] = table.slice(cursor, cursor + length);
+          cursor += length;
+        }
+        this.offset = end;
+        return;
+      }
+    }
+    for (let id = 0; id < count; id++) {
+      const length = this.varUint();
+      const start = this.offset;
+      this.offset += length;
+      if (this.offset > source.length) {
+        throw new Error("Unexpected end of compact plan.");
+      }
+      strings[id] = TEXT_DECODER.decode(source.subarray(start, this.offset));
+    }
+  }
+
+  string(): string {
+    const id = this.varUint();
+    const text = this.strings[id];
+    if (text === undefined) throw new Error(`Invalid string id ${id}.`);
+    return text;
+  }
 
   u8(): number {
     if (this.offset >= this.source.length) {
@@ -795,66 +568,31 @@ class Reader {
     return low | (high << 8);
   }
 
-  utf8String(length: number): string {
-    const start = this.offset;
-    const end = start + length;
-    if (end > this.source.length) {
-      throw new Error("Unexpected end of compact plan.");
-    }
-    this.offset = end;
-    if (length === 0) {
-      return "";
-    }
-    const source = this.source;
-    if (length <= 64) {
-      let ascii = true;
-      for (let index = start; index < end; index += 1) {
-        if (source[index] >= 0x80) {
-          ascii = false;
-          break;
-        }
-      }
-      if (ascii) {
-        let result = "";
-        for (let index = start; index < end; index += 1) {
-          result += String.fromCharCode(source[index]);
-        }
-        return result;
-      }
-    }
-    return TEXT_DECODER.decode(source.subarray(start, end));
-  }
-
   varUint(): number {
-    const source = this.source;
-    let offset = this.offset;
-    const length = source.length;
-    if (offset >= length) {
-      throw new Error("Unexpected end of compact plan.");
-    }
-    const first = source[offset];
-    offset += 1;
-    if (first < 0x80) {
-      this.offset = offset;
+    const offset = this.offset;
+    const first = this.source[offset];
+    if (first < 128) {
+      this.offset = offset + 1;
       return first;
     }
-    let value = first & 0x7f;
-    let factor = 0x80;
-    while (true) {
-      if (offset >= length) {
-        throw new Error("Unexpected end of compact plan.");
-      }
-      const byte = source[offset];
-      offset += 1;
-      value += (byte & 0x7f) * factor;
-      if ((byte & 0x80) === 0) {
-        this.offset = offset;
-        return value;
-      }
-      factor *= 0x80;
-      if (factor > Number.MAX_SAFE_INTEGER) {
-        throw new RangeError("Compact plan integer is too large.");
+    const second = this.source[offset + 1];
+    if (second < 128) {
+      this.offset = offset + 2;
+      return (first & 127) | (second << 7);
+    }
+    return this.longVarUint();
+  }
+
+  longVarUint(): number {
+    let value = 0;
+    for (let factor = 1; factor <= Number.MAX_SAFE_INTEGER; factor *= 128) {
+      const byte = this.u8();
+      value += (byte & 127) * factor;
+      if (byte < 128) {
+        if (Number.isSafeInteger(value)) return value;
+        break;
       }
     }
+    throw new RangeError("Compact plan integer is too large.");
   }
 }

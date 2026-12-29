@@ -17,28 +17,6 @@ export interface WasmModuleImage {
   inputBase: number;
 }
 
-interface PlanDataLayout {
-  fastSpecs: number;
-  asciiTransitions: number | null;
-  transitionRows: number;
-  transitions: number;
-  acceptCandidateRows: number;
-  acceptCandidates: number;
-  specFlags: number;
-  specFollowStarts: number;
-  specNotFollowStarts: number;
-  guardAccepts: number;
-  guardTransitionRows: number;
-  guardTransitions: number;
-  specWordRows: number;
-  wordRows: number;
-  wordCodePoints: number;
-  alphabetAsciiClasses: number;
-  alphabetRanges: number;
-  inputBase: number;
-  bytes: Uint8Array;
-}
-
 export interface WasmCoreRuntimeMetadata {
   readonly acceptCandidates: readonly (readonly number[])[];
   readonly specs: readonly WasmCoreLexerSpecMetadata[];
@@ -80,111 +58,75 @@ export function emitWasmModule(
     island: undefined,
   },
 ): WasmModuleImage {
-  const layout = buildPlanDataLayout(dfa, metadata);
-  const bytes = emitGenericWasmModule();
-  const inputBase = align(layout.bytes.length, 8);
+  const planBytes = buildCorePlan(dfa, metadata);
+  const inputBase = Math.ceil(planBytes.length / 8) * 8;
   const initialPages = Math.max(1, Math.ceil(inputBase / PAGE_SIZE));
   if (initialPages > MAX_WASM_PAGES) {
     throw new Error(
       `Wasm external plan needs ${initialPages} pages, exceeding the maximum ${MAX_WASM_PAGES}.`,
     );
   }
-  return {
-    bytes,
-    planBytes: layout.bytes,
-    inputBase,
-  };
+  return { bytes: wasmCoreRuntimeBytes(), planBytes, inputBase };
 }
 
-function emitGenericWasmModule(): Uint8Array {
-  return wasmCoreRuntimeBytes();
-}
-
-function buildPlanDataLayout(
+function buildCorePlan(
   dfa: Dfa,
   metadata: WasmCoreRuntimeMetadata,
-): PlanDataLayout {
+): Uint8Array {
+  // At most 1024 states fit the dense table budget, so every target fits i16.
+  const dense = dfa.states.length * ASCII_CLASS_LIMIT <= 131_072;
   const fastSpecs: number[] = [];
-  for (const state of dfa.states) {
-    const configuredCandidates = metadata.acceptCandidates[state.id];
-    let candidate = -1;
-    if (
-      configuredCandidates !== undefined &&
-      configuredCandidates.length === 1
-    ) {
-      const configuredCandidate = configuredCandidates[0];
-      if (configuredCandidate === undefined) {
-        throw new Error(
-          `Wasm core metadata accept candidate for DFA state ${state.id} is missing.`,
-        );
-      }
-      candidate = configuredCandidate;
-    } else if (
-      (
-        configuredCandidates === undefined ||
-        configuredCandidates.length === 0
-      ) &&
-      state.selectedAccept !== undefined &&
-      state.selectedAccept !== null
-    ) {
-      candidate = state.selectedAccept;
-    }
-    if (candidate < 0) {
-      fastSpecs.push(-1);
-      continue;
-    }
-    const spec = metadata.specs[candidate];
-    if (spec === undefined) {
-      throw new Error(
-        `Wasm core metadata accept candidate ${candidate} for DFA state ${state.id} is missing its lexer spec.`,
-      );
-    }
-    if (
-      spec.followedBy !== undefined ||
-      spec.followedByEof ||
-      spec.notFollowedBy !== undefined ||
-      spec.excludedWords.length !== 0
-    ) {
-      fastSpecs.push(-1);
-      continue;
-    }
-    fastSpecs.push(candidate);
-  }
-  const asciiTransitions = buildAsciiTransitions(dfa);
+  const acceptCandidateRows: number[] = [];
+  const acceptCandidates: number[] = [];
   const transitionRows: number[] = [];
   const transitions: number[] = [];
   for (const state of dfa.states) {
     transitionRows.push(transitions.length / 3);
     for (const transition of state.transitions) {
       let start = transition.start;
-      if (asciiTransitions !== null) {
-        if (transition.end < ASCII_CLASS_LIMIT) {
-          continue;
-        }
-        if (start < ASCII_CLASS_LIMIT) {
-          start = ASCII_CLASS_LIMIT;
-        }
+      if (dense) {
+        if (transition.end < ASCII_CLASS_LIMIT) continue;
+        start = Math.max(start, ASCII_CLASS_LIMIT);
       }
       transitions.push(start, transition.end, transition.target);
     }
-  }
-  transitionRows.push(transitions.length / 3);
 
-  const acceptCandidateRows: number[] = [];
-  const acceptCandidates: number[] = [];
-  for (const state of dfa.states) {
-    acceptCandidateRows.push(acceptCandidates.length);
+    const start = acceptCandidates.length;
+    acceptCandidateRows.push(start);
     const candidates = metadata.acceptCandidates[state.id];
     if (candidates !== undefined && candidates.length > 0) {
-      for (const candidate of candidates) {
-        acceptCandidates.push(candidate);
-      }
-      continue;
-    }
-    if (state.selectedAccept !== undefined && state.selectedAccept !== null) {
+      for (const candidate of candidates) acceptCandidates.push(candidate);
+    } else if (
+      state.selectedAccept !== undefined && state.selectedAccept !== null
+    ) {
       acceptCandidates.push(state.selectedAccept);
     }
+    let fast = -1;
+    if (acceptCandidates.length === start + 1) {
+      const candidate = acceptCandidates[start];
+      if (candidate === undefined) {
+        throw new Error(
+          `Wasm core metadata accept candidate for DFA state ${state.id} is missing.`,
+        );
+      }
+      if (candidate >= 0) {
+        const spec = metadata.specs[candidate];
+        if (spec === undefined) {
+          throw new Error(
+            `Wasm core metadata accept candidate ${candidate} for DFA state ${state.id} is missing its lexer spec.`,
+          );
+        }
+        if (
+          spec.followedBy === undefined && !spec.followedByEof &&
+          spec.notFollowedBy === undefined && spec.excludedWords.length === 0
+        ) {
+          fast = candidate;
+        }
+      }
+    }
+    fastSpecs.push(fast);
   }
+  transitionRows.push(transitions.length / 3);
   acceptCandidateRows.push(acceptCandidates.length);
   const specFlags: number[] = [];
   const specFollowStarts: number[] = [];
@@ -329,195 +271,98 @@ function buildPlanDataLayout(
     );
   }
 
-  let cursor = PLAN_HEADER_BYTES;
-  const fastSpecsOffset = cursor;
-  cursor += fastSpecs.length * 4;
-  let asciiTransitionsOffset: number | null = null;
-  let encodedAsciiTransitionsOffset = -1;
-  if (asciiTransitions !== null) {
-    asciiTransitionsOffset = cursor;
-    if (asciiTransitions.cellBytes === 2) {
-      encodedAsciiTransitionsOffset = encodeI16Offset(asciiTransitionsOffset);
-      cursor += align(asciiTransitions.values.length * 2, 4);
-    } else {
-      encodedAsciiTransitionsOffset = asciiTransitionsOffset;
-      cursor += asciiTransitions.values.length * 4;
-    }
+  const asciiOffset = PLAN_HEADER_BYTES + fastSpecs.length * 4;
+  let encodedAsciiOffset = -1;
+  let cursor = asciiOffset;
+  if (dense) {
+    encodedAsciiOffset = -(asciiOffset + COMPACT_I16_OFFSET_TAG);
+    cursor += dfa.states.length * ASCII_CLASS_LIMIT * 2;
   }
-  const transitionRowsOffset = cursor;
-  cursor += transitionRows.length * 4;
-  const transitionsOffset = cursor;
-  cursor += transitions.length * 4;
-  const acceptCandidateRowsOffset = cursor;
-  cursor += acceptCandidateRows.length * 4;
-  const acceptCandidatesOffset = cursor;
-  cursor += acceptCandidates.length * 4;
-  const specFlagsOffset = cursor;
-  cursor += specFlags.length * 4;
-  const specFollowStartsOffset = cursor;
-  cursor += specFollowStarts.length * 4;
-  const specNotFollowStartsOffset = cursor;
-  cursor += specNotFollowStarts.length * 4;
-  const guardAcceptsOffset = cursor;
-  cursor += guardAccepts.length * 4;
-  const guardTransitionRowsOffset = cursor;
-  cursor += guardTransitionRows.length * 4;
-  const guardTransitionsOffset = cursor;
-  cursor += guardTransitions.length * 4;
-  const specWordRowsOffset = cursor;
-  cursor += specWordRows.length * 4;
-  const wordRowsOffset = cursor;
-  cursor += wordRows.length * 4;
-  const wordCodePointsOffset = cursor;
-  cursor += wordCodePoints.length * 4;
-  const alphabetAsciiClassesOffset = cursor;
-  cursor += alphabet.asciiClasses.length * 4;
-  const alphabetRangesOffset = cursor;
-  cursor += alphabetRangeValues.length * 4;
-  let islandPlanOffset = 0;
-  if (islandValues !== null) {
-    islandPlanOffset = cursor;
-    cursor += islandValues.length * 4;
-  }
+  const sparseOffset = cursor;
 
-  const bytes = new Uint8Array(cursor);
-  const view = new DataView(bytes.buffer);
-  const writeI32s = (offset: number, values: readonly number[]): void => {
-    for (let index = 0; index < values.length; index++) {
-      view.setInt32(offset + index * 4, values[index], true);
-    }
-  };
-  writeI32s(fastSpecsOffset, fastSpecs);
-  if (asciiTransitions !== null && asciiTransitionsOffset !== null) {
-    const values = asciiTransitions.values;
-    if (asciiTransitions.cellBytes === 2) {
-      for (let index = 0; index < values.length; index++) {
-        const value = values[index];
-        if (value < -32_768 || value > 32_767) {
-          throw new Error(
-            `Wasm lexer table i16 value ${value} is out of range.`,
-          );
-        }
-        view.setInt16(asciiTransitionsOffset + index * 2, value, true);
-      }
-    } else {
-      for (let index = 0; index < values.length; index++) {
-        view.setInt32(asciiTransitionsOffset + index * 4, values[index], true);
-      }
-    }
+  // Section order in the header matches wire order, except the trailing island.
+  const sections: (readonly number[])[] = [];
+  function reserve(words: readonly number[]): number {
+    const offset = cursor;
+    cursor += words.length * 4;
+    sections.push(words);
+    return offset;
   }
-  writeI32s(transitionRowsOffset, transitionRows);
-  writeI32s(transitionsOffset, transitions);
-  writeI32s(acceptCandidateRowsOffset, acceptCandidateRows);
-  writeI32s(acceptCandidatesOffset, acceptCandidates);
-  writeI32s(specFlagsOffset, specFlags);
-  writeI32s(specFollowStartsOffset, specFollowStarts);
-  writeI32s(specNotFollowStartsOffset, specNotFollowStarts);
-  writeI32s(guardAcceptsOffset, guardAccepts);
-  writeI32s(guardTransitionRowsOffset, guardTransitionRows);
-  writeI32s(guardTransitionsOffset, guardTransitions);
-  writeI32s(specWordRowsOffset, specWordRows);
-  writeI32s(wordRowsOffset, wordRows);
-  writeI32s(wordCodePointsOffset, wordCodePoints);
-  writeI32s(alphabetAsciiClassesOffset, alphabet.asciiClasses);
-  writeI32s(alphabetRangesOffset, alphabetRangeValues);
-  if (islandValues !== null) {
-    writeI32s(islandPlanOffset, islandValues);
-  }
-
   const header = [
     WASM_CORE_PLAN_MAGIC,
     WASM_CORE_PLAN_FORMAT_VERSION,
     PARSER_PLAN_VERSION,
     dfa.states.length,
     islandStateCount,
-    fastSpecsOffset,
-    encodedAsciiTransitionsOffset,
-    transitionRowsOffset,
-    transitionsOffset,
-    islandPlanOffset,
+    PLAN_HEADER_BYTES,
+    encodedAsciiOffset,
+    reserve(transitionRows),
+    reserve(transitions),
+    0, // Island offset
     0,
     0,
     0,
-    bytes.length,
+    0, // Core byte length
     metadata.specs.length,
     -1,
     0,
-    acceptCandidateRowsOffset,
-    acceptCandidatesOffset,
+    reserve(acceptCandidateRows),
+    reserve(acceptCandidates),
     0,
     0,
-    specFlagsOffset,
-    specFollowStartsOffset,
-    specNotFollowStartsOffset,
+    reserve(specFlags),
+    reserve(specFollowStarts),
+    reserve(specNotFollowStarts),
     guardAccepts.length,
-    guardAcceptsOffset,
-    guardTransitionRowsOffset,
-    guardTransitionsOffset,
-    specWordRowsOffset,
-    wordRowsOffset,
-    wordCodePointsOffset,
+    reserve(guardAccepts),
+    reserve(guardTransitionRows),
+    reserve(guardTransitions),
+    reserve(specWordRows),
+    reserve(wordRows),
+    reserve(wordCodePoints),
     dfa.start,
     alphabet.classCount,
-    alphabetAsciiClassesOffset,
+    reserve(alphabet.asciiClasses),
     alphabet.aboveAsciiRanges.length,
-    alphabetRangesOffset,
+    reserve(alphabetRangeValues),
   ];
-  writeI32s(0, header);
+  if (islandValues !== null) header[9] = reserve(islandValues);
+  header[13] = cursor;
 
-  return {
-    fastSpecs: fastSpecsOffset,
-    asciiTransitions: asciiTransitionsOffset,
-    transitionRows: transitionRowsOffset,
-    transitions: transitionsOffset,
-    acceptCandidateRows: acceptCandidateRowsOffset,
-    acceptCandidates: acceptCandidatesOffset,
-    specFlags: specFlagsOffset,
-    specFollowStarts: specFollowStartsOffset,
-    specNotFollowStarts: specNotFollowStartsOffset,
-    guardAccepts: guardAcceptsOffset,
-    guardTransitionRows: guardTransitionRowsOffset,
-    guardTransitions: guardTransitionsOffset,
-    specWordRows: specWordRowsOffset,
-    wordRows: wordRowsOffset,
-    wordCodePoints: wordCodePointsOffset,
-    alphabetAsciiClasses: alphabetAsciiClassesOffset,
-    alphabetRanges: alphabetRangesOffset,
-    inputBase: align(bytes.length, 8),
-    bytes,
-  };
-}
-
-function encodeI16Offset(offset: number): number {
-  if (offset < PLAN_HEADER_BYTES) {
-    throw new Error("Wasm parser compact section offset is invalid.");
-  }
-  return -(offset + COMPACT_I16_OFFSET_TAG);
-}
-
-function buildAsciiTransitions(
-  dfa: Dfa,
-): { readonly values: Int32Array; readonly cellBytes: 2 | 4 } | null {
-  const cellCount = dfa.states.length * 128;
-  if (cellCount > 131_072) return null;
-  const table = new Int32Array(cellCount);
-  table.fill(-1);
-  for (const state of dfa.states) {
-    const base = state.id * 128;
-    for (const transition of state.transitions) {
-      const start = Math.max(0, transition.start);
-      const end = Math.min(127, transition.end);
-      for (let codePoint = start; codePoint <= end; codePoint++) {
-        table[base + codePoint] = transition.target;
-      }
+  const bytes = new Uint8Array(cursor);
+  const view = new DataView(bytes.buffer);
+  cursor = 0;
+  function write(words: readonly number[]): void {
+    for (let index = 0; index < words.length; index++) {
+      view.setInt32(cursor, words[index], true);
+      cursor += 4;
     }
   }
-  if (dfa.states.length <= 32_767) {
-    return { values: table, cellBytes: 2 };
+  write(header);
+  write(fastSpecs);
+  if (dense) {
+    // Materialize the final i16 table in place. No per-cell conversion pass.
+    bytes.fill(0xff, asciiOffset, sparseOffset);
+    for (const state of dfa.states) {
+      const base = asciiOffset + state.id * ASCII_CLASS_LIMIT * 2;
+      if (state.id < 0 || state.id >= dfa.states.length) {
+        throw new Error(`Invalid DFA state ${state.id} in Wasm lexer table.`);
+      }
+      for (const { start, end, target } of state.transitions) {
+        if (start >= ASCII_CLASS_LIMIT) continue;
+        if (target < -32_768 || target > 32_767) {
+          throw new Error(
+            `Wasm lexer table i16 value ${target} is out of range.`,
+          );
+        }
+        const last = Math.min(ASCII_CLASS_LIMIT - 1, end);
+        for (let cp = Math.max(0, start); cp <= last; cp++) {
+          view.setInt16(base + cp * 2, target, true);
+        }
+      }
+    }
+    cursor = sparseOffset;
   }
-  return { values: table, cellBytes: 4 };
-}
-
-function align(value: number, alignment: number): number {
-  return Math.ceil(value / alignment) * alignment;
+  for (const section of sections) write(section);
+  return bytes;
 }

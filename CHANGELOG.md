@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Compile shared input prefixes once per island and account for dense table
+  bytes while emitting them. Keep one Rust scan loop for ordinary and
+  incremental ASCII lexing with both table widths.
+- Share immutable lexer chunks between document versions, compact token and
+  field records, and avoid copying plan sections during generation. Preserve
+  leading U+FEFF in literals and reject invalid sparse DFA entries.
 - Add `createCompiler()` to reuse a clean Wasm lexer across rule edits and
   validation. Parse contextual token patterns once.
 - Build lexer states from active transition ranges. Refine only predecessors
