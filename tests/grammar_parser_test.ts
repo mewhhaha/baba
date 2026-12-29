@@ -922,3 +922,34 @@ Deno.test("grammar grouping and postfix limits fail with syntax diagnostics", ()
   }
   assertEquals(parseGrammar('m = "x";').diagnostics.length, 0);
 });
+
+Deno.test("grammar values survive Wasm memory growth and reuse", () => {
+  const source =
+    'import "\uFEFF🧡\\"z\\\\\0";\r\nmode A { token X = /x/; skip Y in B = /y/; }';
+  const parsed = parseGrammar(source);
+  assertEquals(parsed.diagnostics.length, 0);
+  assert(parsed.grammar);
+  const [imported, mode] = parsed.grammar.declarations;
+  assert(imported.kind === "import" && mode.kind === "mode");
+  assertEquals(imported.source, '\uFEFF🧡"z\\\0');
+  assertEquals(mode.declarations[0].mode, "A");
+  assertEquals(mode.declarations[1].mode, "B");
+  assertEquals(mode.span.line, 2);
+  assertEquals(mode.span.end, source.length);
+
+  const snapshot = JSON.stringify(parsed);
+  const large = parseGrammar('main = "' + "λ".repeat(65_536) + '";');
+  assertEquals(large.diagnostics.length, 0);
+  assert(parseGrammar("broken = ;").diagnostics.length > 0);
+  assertEquals(JSON.stringify(parsed), snapshot);
+  assertEquals(JSON.stringify(parseGrammar(source)), snapshot);
+});
+
+Deno.test("malformed siblings preserve the enclosing postfix depth", () => {
+  const source = 'm = ("x"' + "?".repeat(1024) + " ())?;";
+  const { diagnostics } = parseGrammar(source);
+  assertEquals(diagnostics.length, 2);
+  assertEquals(diagnostics[0].message, "Expected expression.");
+  assertIncludes(diagnostics[1].message, "postfix nesting");
+  assertEquals(diagnostics[1].span?.start, source.length - 2);
+});

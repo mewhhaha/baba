@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Decode grammar syntax from compact Wasm records and release idle parser
+  memory. Share inherited mode names and preserve nesting checks when a previous
+  expression in a group failed to parse.
 - Compile shared input prefixes once per island and account for dense table
   bytes while emitting them. Keep one Rust scan loop for ordinary and
   incremental ASCII lexing with both table widths.

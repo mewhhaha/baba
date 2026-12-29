@@ -1,7 +1,84 @@
-use std::boxed::Box;
-use std::string::{String, ToString};
-use std::vec;
-use std::vec::Vec;
+#![cfg_attr(target_arch = "wasm32", no_std)]
+extern crate alloc;
+use alloc::borrow::ToOwned;
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    use core::{
+        alloc::{GlobalAlloc, Layout},
+        arch::wasm32::{memory_grow, memory_size, unreachable},
+        ptr::null_mut,
+    };
+
+    #[panic_handler]
+    fn panic(_: &core::panic::PanicInfo) -> ! {
+        unreachable()
+    }
+
+    // One synchronous, import-free call owns all allocations. The next input
+    // invalidates both the source and result of the previous call.
+    struct Arena;
+    #[global_allocator]
+    static ARENA: Arena = Arena;
+    static mut NEXT: usize = 0;
+    extern "C" {
+        static __heap_base: u8;
+    }
+
+    unsafe fn reserve(size: usize, align: usize) -> *mut u8 {
+        let Some(aligned) = NEXT.checked_add(align - 1) else {
+            return null_mut();
+        };
+        let start = aligned & !(align - 1);
+        let Some(end) = start.checked_add(size) else {
+            return null_mut();
+        };
+        let pages = end.div_ceil(65536);
+        let current = memory_size::<0>();
+        if pages > current && memory_grow::<0>(pages - current) == usize::MAX {
+            return null_mut();
+        }
+        NEXT = end;
+        start as *mut u8
+    }
+
+    // SAFETY: this module has no imports, threads, or live Rust values across
+    // calls. reserve aligns and bounds-checks disjoint slices of linear memory.
+    // The host reads the two output buffers before resetting the arena.
+    unsafe impl GlobalAlloc for Arena {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            reserve(layout.size(), layout.align())
+        }
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if ptr as usize + layout.size() == NEXT && size >= layout.size() {
+                if reserve(size - layout.size(), 1).is_null() {
+                    return null_mut();
+                }
+                return ptr;
+            }
+            let dest = reserve(size, layout.align());
+            if !dest.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, dest, size.min(layout.size()));
+            }
+            dest
+        }
+    }
+
+    /// # Safety
+    /// The caller must be finished reading any previous source and result.
+    #[no_mangle]
+    pub unsafe extern "C" fn grammar_parser_alloc(len: usize) -> *mut u8 {
+        NEXT = (&raw const __heap_base) as usize;
+        reserve(len, 1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SourceSpan {
@@ -211,10 +288,10 @@ enum TokenKind {
     Eof,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Token {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Token<'a> {
     kind: TokenKind,
-    text: String,
+    text: &'a str,
     span: SourceSpan,
 }
 
@@ -224,7 +301,23 @@ impl SourceSpan {
     }
 }
 
-impl Token {
+impl Token<'_> {
+    fn literal(self) -> String {
+        if !self.text.as_bytes().contains(&b'\\') {
+            return self.text.into();
+        }
+        let mut value = String::with_capacity(self.text.len());
+        let mut chars = self.text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                value.push(chars.next().unwrap_or(c));
+            } else {
+                value.push(c);
+            }
+        }
+        value
+    }
+
     fn is(&self, text: &str) -> bool {
         matches!(self.kind, TokenKind::Identifier | TokenKind::Symbol) && self.text == text
     }
@@ -237,8 +330,8 @@ struct Lexer<'a> {
     line_start: usize,
 }
 
-struct Parser {
-    tokens: Vec<Token>,
+struct Parser<'a> {
+    tokens: Vec<Token<'a>>,
     diagnostics: Vec<Diagnostic>,
     current: usize,
     group_depth: usize,
@@ -247,6 +340,22 @@ struct Parser {
 }
 
 pub fn parse_grammar(source: &str) -> ParseResult {
+    let mut result = parse_source(source);
+    // Native callers own each string. The Wasm reader assigns the same
+    // inherited name in JS, so the wire format only needs explicit overrides.
+    if let Some(grammar) = &mut result.grammar {
+        for declaration in &mut grammar.declarations {
+            if let Declaration::Mode(mode) = declaration {
+                for token in &mut mode.declarations {
+                    token.mode.get_or_insert_with(|| mode.name.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+fn parse_source(source: &str) -> ParseResult {
     Lexer {
         remaining: source,
         offset: 0,
@@ -257,7 +366,7 @@ pub fn parse_grammar(source: &str) -> ParseResult {
     .parse()
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
     // All public offsets index JS strings. Track UTF-16 while consuming UTF-8 once.
     fn advance(&mut self) -> Option<char> {
         let c = self.remaining.chars().next()?;
@@ -270,7 +379,7 @@ impl Lexer<'_> {
         Some(c)
     }
 
-    fn lex(mut self) -> Parser {
+    fn lex(mut self) -> Parser<'a> {
         let mut tokens = Vec::new();
         let mut diagnostics = Vec::new();
         loop {
@@ -284,7 +393,7 @@ impl Lexer<'_> {
             let Some(c) = self.advance() else {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
-                    text: "<eof>".into(),
+                    text: "<eof>",
                     span: start,
                 });
                 break;
@@ -302,23 +411,24 @@ impl Lexer<'_> {
             let (kind, text) = match c {
                 '-' if self.remaining.starts_with('>') => {
                     self.advance();
-                    (TokenKind::Arrow, "->".into())
+                    (TokenKind::Arrow, "->")
                 }
                 '"' => {
-                    let mut value = String::new();
-                    loop {
+                    let content = self.remaining;
+                    let value = loop {
+                        let end = content.len() - self.remaining.len();
                         match self.advance() {
-                            Some('"') => break,
-                            Some('\\') if !self.remaining.is_empty() => {
-                                value.push(self.advance().unwrap())
+                            Some('"') => break &content[..end],
+                            Some('\\') => {
+                                self.advance();
                             }
-                            Some(ch) => value.push(ch),
+                            Some(_) => (),
                             None => {
                                 error = Some("Unterminated string literal.");
-                                break;
+                                break content;
                             }
                         }
-                    }
+                    };
                     (TokenKind::Literal, value)
                 }
                 '/' => {
@@ -341,7 +451,7 @@ impl Lexer<'_> {
                             }
                         }
                     }
-                    let value = pattern[..pattern.len() - self.remaining.len()].to_owned();
+                    let value = &pattern[..pattern.len() - self.remaining.len()];
                     if self.remaining.starts_with('/') {
                         self.advance();
                     } else {
@@ -365,14 +475,15 @@ impl Lexer<'_> {
                     } else {
                         TokenKind::Identifier
                     };
-                    (kind, rest[..rest.len() - self.remaining.len()].to_owned())
+                    (kind, &rest[..rest.len() - self.remaining.len()])
                 }
                 '=' | ';' | '|' | '{' | '}' | '[' | ']' | '(' | ')' | '?' | '*' | '+' | '%'
-                | ':' | ',' | '.' => (TokenKind::Symbol, c.to_string()),
+                | ':' | ',' | '.' => (TokenKind::Symbol, &rest[..1]),
                 _ => {
                     diagnostics.push(Diagnostic {
                         code: "GRAMMAR_PARSE_ERROR",
-                        message: format!("Unexpected character '{}'.", c),
+                        message: ["Unexpected character '", c.encode_utf8(&mut [0; 4]), "'."]
+                            .concat(),
                         span: start.through(self.offset),
                     });
                     continue;
@@ -399,51 +510,29 @@ impl Lexer<'_> {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn grammar_parser_alloc(len: usize) -> *mut u8 {
-    let mut bytes = Vec::<u8>::with_capacity(len);
-    let ptr = bytes.as_mut_ptr();
-    std::mem::forget(bytes);
-    ptr
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn grammar_parser_dealloc(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    drop(Vec::from_raw_parts(ptr, 0, len));
-}
-
+#[cfg(target_arch = "wasm32")]
+/// # Safety
+/// `ptr` must hold `len` initialized bytes from the last grammar_parser_alloc.
 #[no_mangle]
 pub unsafe extern "C" fn grammar_parser_parse(ptr: *const u8, len: usize) -> u64 {
     if ptr.is_null() {
-        return leaked_result_json(invalid_utf8_result());
+        return encode_result(invalid_utf8_result());
     }
-    let bytes = std::slice::from_raw_parts(ptr, len);
-    let source = match std::str::from_utf8(bytes) {
+    let bytes = core::slice::from_raw_parts(ptr, len);
+    let source = match core::str::from_utf8(bytes) {
         Ok(value) => value,
-        Err(_) => return leaked_result_json(invalid_utf8_result()),
+        Err(_) => return encode_result(invalid_utf8_result()),
     };
-    leaked_result_json(parse_grammar(source).to_json())
+    encode_result(parse_source(source))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn grammar_parser_free_result(ptr: *mut u8, len: usize) {
-    if ptr.is_null() {
-        return;
-    }
-    let slice = std::ptr::slice_from_raw_parts_mut(ptr, len);
-    drop(Box::from_raw(slice));
-}
-
-impl Parser {
+impl<'a> Parser<'a> {
     fn parse(mut self) -> ParseResult {
         let start = self.peek().span;
         let mut name = None;
         if self.match_text("grammar") {
             if let Some(token) = self.expect_kind(TokenKind::Identifier, "Expected grammar name.") {
-                name = Some(token.text);
+                name = Some(token.text.into());
             }
         }
 
@@ -452,6 +541,8 @@ impl Parser {
             let before = self.current;
             if let Some(declaration) = self.parse_declaration() {
                 declarations.push(declaration);
+            } else {
+                self.synchronize_top_level();
             }
             if self.current == before {
                 self.advance();
@@ -471,7 +562,7 @@ impl Parser {
 
     fn parse_declaration(&mut self) -> Option<Declaration> {
         if self.check_text("token") || self.check_text("skip") || self.check_text("contextual") {
-            return self.parse_token_declaration(None).map(Declaration::Token);
+            return self.parse_token_declaration().map(Declaration::Token);
         }
         if self.check_text("mode") && self.next_starts_mode_declaration() {
             return self.parse_mode_declaration().map(Declaration::Mode);
@@ -480,13 +571,17 @@ impl Parser {
             return self.parse_layout_declaration().map(Declaration::Layout);
         }
         if self.check_text("export") {
-            return self.parse_export_declaration().map(Declaration::Export);
+            return self
+                .parse_named_declaration("Expected exported name.")
+                .map(Declaration::Export);
         }
         if self.check_text("import") {
             return self.parse_import_declaration().map(Declaration::Import);
         }
         if self.check_text("module") && self.next_starts_named_declaration() {
-            return self.parse_module_declaration().map(Declaration::Module);
+            return self
+                .parse_named_declaration("Expected module name.")
+                .map(Declaration::Module);
         }
         if self.check_text("extend") && self.next_starts_named_declaration() {
             return self.parse_extension_declaration().map(Declaration::Extend);
@@ -496,16 +591,15 @@ impl Parser {
         }
 
         self.report_here("Expected grammar declaration.");
-        self.synchronize_top_level();
         None
     }
 
-    fn parse_token_declaration(&mut self, mode_name: Option<String>) -> Option<TokenDeclaration> {
+    fn parse_token_declaration(&mut self) -> Option<TokenDeclaration> {
         let kind_token = self.advance();
         let name_token = self.expect_kind(TokenKind::Identifier, "Expected token name.");
         let mut priority = None;
         let mut channel = None;
-        let mut local_mode_name = mode_name;
+        let mut mode = None;
         let mut transition = None;
 
         if self.match_text("priority") {
@@ -523,7 +617,7 @@ impl Parser {
             if let Some(channel_token) =
                 self.expect_kind(TokenKind::Identifier, "Expected channel name.")
             {
-                channel = Some(channel_token.text);
+                channel = Some(channel_token.text.into());
             }
         }
 
@@ -531,7 +625,7 @@ impl Parser {
             if let Some(mode_token) =
                 self.expect_kind(TokenKind::Identifier, "Expected lexer mode name.")
             {
-                local_mode_name = Some(mode_token.text);
+                mode = Some(mode_token.text.into());
             }
         }
 
@@ -539,16 +633,9 @@ impl Parser {
             transition = self.parse_mode_transition();
         }
 
-        if self.expect_text("=").is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+        self.expect_text("=")?;
         let pattern = self.parse_terminal_pattern("Expected token pattern.");
         let semicolon = self.expect_text(";");
-        if name_token.is_none() || pattern.is_none() || semicolon.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
 
         let kind = if kind_token.text == "token" {
             TokenDeclarationKind::Token
@@ -558,16 +645,16 @@ impl Parser {
             TokenDeclarationKind::Contextual
         };
 
-        let name = name_token.unwrap().text;
-        let pattern = pattern.unwrap();
-        let semicolon = semicolon.unwrap();
+        let name = name_token?.text.into();
+        let pattern = pattern?;
+        let semicolon = semicolon?;
         Some(TokenDeclaration {
             kind,
             name,
             pattern,
             priority,
             channel,
-            mode: local_mode_name,
+            mode,
             transition,
             span: kind_token.span.through(semicolon.span.end),
         })
@@ -575,76 +662,58 @@ impl Parser {
 
     fn parse_mode_declaration(&mut self) -> Option<ModeDeclaration> {
         let mode_token = self.advance();
-        let name_token = self.expect_kind(TokenKind::Identifier, "Expected lexer mode name.");
-        if name_token.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        if !self.expect_text("{").is_some() {
-            self.synchronize_top_level();
-            return None;
-        }
-        let name = name_token.unwrap().text;
+        let name = self
+            .expect_kind(TokenKind::Identifier, "Expected lexer mode name.")?
+            .text
+            .to_owned();
+
+        self.expect_text("{")?;
         let mut declarations = Vec::new();
         while !self.check_text("}") && !self.check_kind(TokenKind::Eof) {
             if self.check_text("token") || self.check_text("skip") || self.check_text("contextual")
             {
-                if let Some(declaration) = self.parse_token_declaration(Some(name.clone())) {
+                if let Some(declaration) = self.parse_token_declaration() {
                     declarations.push(declaration);
+                } else {
+                    self.synchronize_top_level();
                 }
             } else {
                 self.report_here("Expected terminal declaration in lexer mode.");
                 self.synchronize_mode_declaration();
             }
         }
-        let close = self.expect_text("}");
-        if close.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+        let close = self.expect_text("}")?;
+
         Some(ModeDeclaration {
             name,
             declarations,
-            span: mode_token.span.through(close.unwrap().span.end),
+            span: mode_token.span.through(close.span.end),
         })
     }
 
     fn parse_layout_declaration(&mut self) -> Option<LayoutDeclaration> {
         let layout_token = self.advance();
-        let name_token = self.expect_kind(TokenKind::Identifier, "Expected layout name.");
-        if name_token.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        if self.expect_text("=").is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+        let name = self
+            .expect_kind(TokenKind::Identifier, "Expected layout name.")?
+            .text
+            .to_owned();
+
+        self.expect_text("=")?;
         let expression = self.parse_choice();
         let semicolon = self.expect_text(";");
-        if expression.is_none() || semicolon.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+
         Some(LayoutDeclaration {
-            name: name_token.unwrap().text,
-            expression: expression.unwrap(),
-            span: layout_token.span.through(semicolon.unwrap().span.end),
+            name,
+            expression: expression?,
+            span: layout_token.span.through(semicolon?.span.end),
         })
     }
 
-    fn parse_export_declaration(&mut self) -> Option<NamedDeclaration> {
-        let export_token = self.advance();
-        let name = self.parse_qualified_name("Expected exported name.");
-        if name.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        let name = name.unwrap();
-        Some(NamedDeclaration {
-            name: name.text,
-            span: export_token.span.through(name.span.end),
-        })
+    fn parse_named_declaration(&mut self, message: &str) -> Option<NamedDeclaration> {
+        let start = self.advance().span;
+        let mut declaration = self.parse_qualified_name(message)?;
+        declaration.span = start.through(declaration.span.end);
+        Some(declaration)
     }
 
     fn parse_import_declaration(&mut self) -> Option<ImportDeclaration> {
@@ -652,61 +721,34 @@ impl Parser {
         let mut source = None;
         if self.check_kind(TokenKind::Literal) {
             let token = self.advance();
-            source = Some(token.text);
+            source = Some(token.literal());
         } else if self.check_kind(TokenKind::Identifier) {
-            if let Some(name) = self.parse_qualified_name("Expected imported module name.") {
-                source = Some(name.text);
-            }
+            source = self
+                .parse_qualified_name("Expected imported module name.")
+                .map(|import| import.name);
         } else {
             self.report_here("Expected imported module name.");
         }
         let semicolon = self.expect_text(";");
-        if source.is_none() || semicolon.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        Some(ImportDeclaration {
-            source: source.unwrap(),
-            span: import_token.span.through(semicolon.unwrap().span.end),
-        })
-    }
 
-    fn parse_module_declaration(&mut self) -> Option<NamedDeclaration> {
-        let module_token = self.advance();
-        let name = self.parse_qualified_name("Expected module name.");
-        if name.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        let name = name.unwrap();
-        Some(NamedDeclaration {
-            name: name.text,
-            span: module_token.span.through(name.span.end),
+        Some(ImportDeclaration {
+            source: source?,
+            span: import_token.span.through(semicolon?.span.end),
         })
     }
 
     fn parse_extension_declaration(&mut self) -> Option<ExtensionDeclaration> {
         let extend_token = self.advance();
-        let target = self.parse_qualified_name("Expected extension target.");
-        if target.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        if self.expect_text("=").is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+        let target = self.parse_qualified_name("Expected extension target.")?;
+
+        self.expect_text("=")?;
         let expression = self.parse_choice();
         let semicolon = self.expect_text(";");
-        if expression.is_none() || semicolon.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        let target = target.unwrap();
+
         Some(ExtensionDeclaration {
-            target: target.text,
-            expression: expression.unwrap(),
-            span: extend_token.span.through(semicolon.unwrap().span.end),
+            target: target.name,
+            expression: expression?,
+            span: extend_token.span.through(semicolon?.span.end),
         })
     }
 
@@ -723,12 +765,12 @@ impl Parser {
             let span = transition_token.span.through(mode_token.span.end);
             if transition_token.text == "push" {
                 return Some(ModeTransition::Push {
-                    mode: mode_token.text,
+                    mode: mode_token.text.into(),
                     span,
                 });
             }
             return Some(ModeTransition::Mode {
-                mode: mode_token.text,
+                mode: mode_token.text.into(),
                 span,
             });
         }
@@ -736,18 +778,18 @@ impl Parser {
         None
     }
 
-    fn parse_qualified_name(&mut self, message: &str) -> Option<QualifiedName> {
+    fn parse_qualified_name(&mut self, message: &str) -> Option<NamedDeclaration> {
         let first = self.expect_kind(TokenKind::Identifier, message)?;
-        let mut text = first.text;
+        let mut text = first.text.to_owned();
         let mut end = first.span.end;
         while self.match_text(".") {
             let part = self.expect_kind(TokenKind::Identifier, "Expected name after '.'.")?;
             text.push('.');
-            text.push_str(&part.text);
+            text.push_str(part.text);
             end = part.span.end;
         }
-        Some(QualifiedName {
-            text,
+        Some(NamedDeclaration {
+            name: text,
             span: first.span.through(end),
         })
     }
@@ -757,23 +799,11 @@ impl Parser {
         let mut annotations = Vec::new();
         if self.check_text("sync") {
             let sync_token = self.advance();
-            if self.expect_text("=").is_none() {
-                self.synchronize_top_level();
-                return None;
-            }
-            let expression = self.parse_choice();
-            if expression.is_none() {
-                self.synchronize_top_level();
-                return None;
-            }
-            let semicolon = self.expect_text(";");
-            if semicolon.is_none() {
-                self.synchronize_top_level();
-                return None;
-            }
-            let semicolon = semicolon.unwrap();
+            self.expect_text("=")?;
+            let expression = self.parse_choice()?;
+            let semicolon = self.expect_text(";")?;
             annotations.push(RuleAnnotation::Sync {
-                expression: expression.unwrap(),
+                expression,
                 span: sync_token.span.through(semicolon.span.end),
             });
             let empty_span = SourceSpan {
@@ -782,7 +812,7 @@ impl Parser {
                 ..name_token.span
             };
             return Some(RuleDeclaration {
-                name: name_token.text,
+                name: name_token.text.into(),
                 annotations,
                 expression: Expression::Sequence {
                     items: Vec::new(),
@@ -792,10 +822,7 @@ impl Parser {
             });
         }
 
-        if self.expect_text("=").is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
+        self.expect_text("=")?;
         let expression = self.parse_rule_expression();
         let mut semicolon = None;
         if matches!(&expression, Some(Expression::ExpressionIsland { .. })) {
@@ -805,17 +832,13 @@ impl Parser {
         } else {
             semicolon = self.expect_text(";");
         }
-        if expression.is_none() {
-            self.synchronize_top_level();
-            return None;
-        }
-        let expression = expression.unwrap();
+        let expression = expression?;
         let mut end = expression_span(&expression).end;
         if let Some(token) = semicolon {
             end = token.span.end;
         }
         Some(RuleDeclaration {
-            name: name_token.text,
+            name: name_token.text.into(),
             annotations,
             expression,
             span: name_token.span.through(end),
@@ -916,24 +939,27 @@ impl Parser {
     }
 
     fn parse_sequence(&mut self) -> Option<Expression> {
-        let mut items = Vec::new();
-        while self.is_expression_start() {
-            if let Some(expression) = self.parse_field() {
-                items.push(expression);
+        let mut next = || {
+            if self.is_expression_start() {
+                self.parse_field()
             } else {
-                break;
+                None
             }
-        }
-        if items.is_empty() {
+        };
+        let Some(mut expression) = next() else {
             self.report_here("Expected expression.");
             return None;
-        }
-        let expression = if items.len() == 1 {
-            items.remove(0)
-        } else {
-            let span = expression_span_between(&items[0], &items[items.len() - 1]);
-            Expression::Sequence { items, span }
         };
+        let mut items = Vec::new();
+        while let Some(field) = next() {
+            items.push(expression);
+            expression = field;
+        }
+        if let Some(first) = items.first() {
+            let span = expression_span_between(first, &expression);
+            items.push(expression);
+            expression = Expression::Sequence { items, span };
+        }
         if self.check_kind(TokenKind::Arrow) {
             let arrow = self.advance();
             if let Some((name, arguments, span)) = self.parse_constructor(arrow.span) {
@@ -955,7 +981,7 @@ impl Parser {
             let expression = self.parse_separator()?;
             let span = name.span.through(expression_span(&expression).end);
             return Some(Expression::Field {
-                name: name.text,
+                name: name.text.into(),
                 expression: Box::new(expression),
                 span,
             });
@@ -980,8 +1006,11 @@ impl Parser {
     fn parse_postfix(&mut self) -> Option<Expression> {
         // Siblings are independent. Postfix operators outside a group wrap its
         // deepest branch and must count against the same nesting limit.
-        let sibling_depth = std::mem::take(&mut self.postfix_depth);
-        let mut inner = self.parse_primary()?;
+        let sibling_depth = core::mem::take(&mut self.postfix_depth);
+        let Some(mut inner) = self.parse_primary() else {
+            self.postfix_depth = sibling_depth;
+            return None;
+        };
         while self.check_text("?") || self.check_text("*") || self.check_text("+") {
             self.postfix_depth += 1;
             if self.postfix_depth > 1024 {
@@ -991,7 +1020,7 @@ impl Parser {
             let op = self.advance();
             let span = expression_span(&inner).through(op.span.end);
             let expression = Box::new(inner);
-            inner = match op.text.as_str() {
+            inner = match op.text {
                 "?" => Expression::Optional { expression, span },
                 "*" => Expression::Repeat { expression, span },
                 "+" => Expression::Repeat1 { expression, span },
@@ -1006,14 +1035,14 @@ impl Parser {
         if self.check_kind(TokenKind::Identifier) {
             let token = self.advance();
             return Some(Expression::Ref {
-                name: token.text,
+                name: token.text.into(),
                 span: token.span,
             });
         }
         if self.check_kind(TokenKind::Literal) {
             let token = self.advance();
             return Some(Expression::Literal {
-                value: token.text,
+                value: token.literal(),
                 span: token.span,
             });
         }
@@ -1061,28 +1090,28 @@ impl Parser {
             while !self.check_kind(TokenKind::Eof) {
                 let arg =
                     self.expect_kind(TokenKind::Identifier, "Expected constructor argument.")?;
-                arguments.push(arg.text);
+                arguments.push(arg.text.into());
                 if !self.match_text(",") {
                     break;
                 }
             }
         }
         let close = self.expect_text(")")?;
-        Some((name.text, arguments, arrow.through(close.span.end)))
+        Some((name.text.into(), arguments, arrow.through(close.span.end)))
     }
 
     fn parse_terminal_pattern(&mut self, message: &str) -> Option<TerminalPattern> {
         if self.check_kind(TokenKind::Regex) {
             let token = self.advance();
             return Some(TerminalPattern::Regex {
-                pattern: token.text,
+                pattern: token.text.into(),
                 span: token.span,
             });
         }
         if self.check_kind(TokenKind::Literal) {
             let token = self.advance();
             return Some(TerminalPattern::Literal {
-                value: token.text,
+                value: token.literal(),
                 span: token.span,
             });
         }
@@ -1099,19 +1128,14 @@ impl Parser {
     }
 
     fn next_starts_named_declaration(&self) -> bool {
-        if let Some(next) = self.tokens.get(self.current + 1) {
-            return next.kind == TokenKind::Identifier;
-        }
-        false
+        self.tokens
+            .get(self.current + 1)
+            .is_some_and(|t| t.kind == TokenKind::Identifier)
     }
 
     fn next_starts_mode_declaration(&self) -> bool {
-        let name = self.tokens.get(self.current + 1);
-        let open = self.tokens.get(self.current + 2);
-        if name.is_none() || open.is_none() {
-            return false;
-        }
-        name.unwrap().kind == TokenKind::Identifier && open.unwrap().is("{")
+        self.next_starts_named_declaration()
+            && self.tokens.get(self.current + 2).is_some_and(|t| t.is("{"))
     }
 
     fn rule_starts_expression_island(&self) -> bool {
@@ -1120,11 +1144,9 @@ impl Parser {
         }
         let mut offset = 1;
         loop {
-            let token = self.tokens.get(self.current + offset);
-            if token.is_none() {
+            let Some(token) = self.tokens.get(self.current + offset) else {
                 return false;
-            }
-            let token = token.unwrap();
+            };
             if token.is("?") || token.is("*") || token.is("+") {
                 offset += 1;
                 continue;
@@ -1132,11 +1154,9 @@ impl Parser {
             if !token.is("{") {
                 return false;
             }
-            let operator = self.tokens.get(self.current + offset + 1);
-            if operator.is_none() {
+            let Some(operator) = self.tokens.get(self.current + offset + 1) else {
                 return false;
-            }
-            let operator = operator.unwrap();
+            };
             return operator.is("infix") || operator.is("prefix") || operator.is("postfix");
         }
     }
@@ -1189,7 +1209,7 @@ impl Parser {
         }
     }
 
-    fn expect_kind(&mut self, kind: TokenKind, message: &str) -> Option<Token> {
+    fn expect_kind(&mut self, kind: TokenKind, message: &str) -> Option<Token<'a>> {
         if self.check_kind(kind) {
             return Some(self.advance());
         }
@@ -1197,15 +1217,15 @@ impl Parser {
         None
     }
 
-    fn expect_text(&mut self, text: &str) -> Option<Token> {
+    fn expect_text(&mut self, text: &str) -> Option<Token<'a>> {
         if self.check_text(text) {
             return Some(self.advance());
         }
-        self.report_here(&format!("Expected '{}'.", text));
+        self.report_here(&["Expected '", text, "'."].concat());
         None
     }
 
-    fn expect_one_of_text(&mut self, texts: &[&str], message: &str) -> Option<Token> {
+    fn expect_one_of_text(&mut self, texts: &[&str], message: &str) -> Option<Token<'a>> {
         for text in texts {
             if self.check_text(text) {
                 return Some(self.advance());
@@ -1238,19 +1258,15 @@ impl Parser {
         false
     }
 
-    fn advance(&mut self) -> Token {
-        let token = &mut self.tokens[self.current];
+    fn advance(&mut self) -> Token<'a> {
+        let token = self.tokens[self.current];
         if token.kind != TokenKind::Eof {
             self.current += 1;
         }
-        Token {
-            kind: token.kind,
-            text: std::mem::take(&mut token.text),
-            span: token.span,
-        }
+        token
     }
 
-    fn peek(&self) -> &Token {
+    fn peek(&self) -> &Token<'a> {
         &self.tokens[self.current]
     }
 
@@ -1274,12 +1290,6 @@ impl Parser {
             span,
         });
     }
-}
-
-#[derive(Clone)]
-struct QualifiedName {
-    text: String,
-    span: SourceSpan,
 }
 
 fn with_expression_span(mut expression: Expression, outer: SourceSpan) -> Expression {
@@ -1326,482 +1336,288 @@ fn terminal_pattern_span(pattern: &TerminalPattern) -> SourceSpan {
     }
 }
 
-trait JsonSerializable {
-    fn push_json(&self, output: &mut String);
+#[cfg(target_arch = "wasm32")]
+mod wire {
+    use super::*;
 
-    fn to_json(&self) -> String {
-        let mut output = String::new();
-        self.push_json(&mut output);
-        output
+    // Private bridge to src/grammar.ts. The first two words locate the UTF-8
+    // pool. Each text field stores its end offset in JS UTF-16 units.
+    #[derive(Default)]
+    struct Encoder {
+        words: Vec<u32>,
+        text: String,
+        units: u32,
     }
-}
 
-impl JsonSerializable for ParseResult {
-    fn push_json(&self, output: &mut String) {
-        output.push('{');
-        output.push_str("\"grammar\":");
-        if let Some(grammar) = &self.grammar {
-            grammar.push_json(output);
-        } else {
-            output.push_str("null");
+    impl Encoder {
+        fn string(&mut self, text: &str) {
+            self.text.push_str(text);
+            self.units += text.encode_utf16().count() as u32;
+            self.words.push(self.units);
         }
-        output.push_str(",\"diagnostics\":");
-        push_json_array(output, &self.diagnostics);
-        output.push('}');
-    }
-}
 
-impl JsonSerializable for GrammarDocument {
-    fn push_json(&self, output: &mut String) {
-        output.push('{');
-        if let Some(name) = &self.name {
-            output.push_str("\"name\":");
-            push_json_string(output, name);
-            output.push(',');
+        fn span(&mut self, span: SourceSpan) {
+            self.words.push(span.start as u32);
+            self.words.push(span.end as u32);
+            self.words.push(span.line as u32);
+            self.words.push(span.column as u32);
         }
-        output.push_str("\"declarations\":");
-        push_json_array(output, &self.declarations);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
 
-impl JsonSerializable for Declaration {
-    fn push_json(&self, output: &mut String) {
-        match self {
-            Declaration::Token(value) => value.push_json(output),
-            Declaration::Mode(value) => value.push_json(output),
-            Declaration::Layout(value) => value.push_json(output),
-            Declaration::Export(value) => {
-                output.push_str("{\"kind\":\"export\",\"name\":");
-                push_json_string(output, &value.name);
-                output.push_str(",\"span\":");
-                value.span.push_json(output);
-                output.push('}');
-            }
-            Declaration::Import(value) => value.push_json(output),
-            Declaration::Module(value) => {
-                output.push_str("{\"kind\":\"module\",\"name\":");
-                push_json_string(output, &value.name);
-                output.push_str(",\"span\":");
-                value.span.push_json(output);
-                output.push('}');
-            }
-            Declaration::Extend(value) => value.push_json(output),
-            Declaration::Rule(value) => value.push_json(output),
-        }
-    }
-}
-
-impl JsonSerializable for TokenDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":");
-        push_json_string(output, self.kind.as_str());
-        output.push_str(",\"name\":");
-        push_json_string(output, &self.name);
-        output.push_str(",\"pattern\":");
-        self.pattern.push_json(output);
-        if let Some(priority) = self.priority {
-            output.push_str(",\"priority\":");
-            push_json_u32(output, priority);
-        }
-        if let Some(channel) = &self.channel {
-            output.push_str(",\"channel\":");
-            push_json_string(output, channel);
-        }
-        if let Some(mode) = &self.mode {
-            output.push_str(",\"mode\":");
-            push_json_string(output, mode);
-        }
-        if let Some(transition) = &self.transition {
-            output.push_str(",\"transition\":");
-            transition.push_json(output);
-        }
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
-
-impl TokenDeclarationKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            TokenDeclarationKind::Token => "token",
-            TokenDeclarationKind::Skip => "skip",
-            TokenDeclarationKind::Contextual => "contextual",
-        }
-    }
-}
-
-impl JsonSerializable for ModeTransition {
-    fn push_json(&self, output: &mut String) {
-        match self {
-            ModeTransition::Push { mode, span } => {
-                output.push_str("{\"kind\":\"push\",\"mode\":");
-                push_json_string(output, mode);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            ModeTransition::Mode { mode, span } => {
-                output.push_str("{\"kind\":\"mode\",\"mode\":");
-                push_json_string(output, mode);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            ModeTransition::Pop { span } => {
-                output.push_str("{\"kind\":\"pop\",\"span\":");
-                span.push_json(output);
-                output.push('}');
+        fn pattern(&mut self, pattern: &TerminalPattern) {
+            match pattern {
+                TerminalPattern::Regex { pattern, span } => {
+                    self.words.push(0);
+                    self.string(pattern);
+                    self.span(*span);
+                }
+                TerminalPattern::Literal { value, span } => {
+                    self.words.push(1);
+                    self.string(value);
+                    self.span(*span);
+                }
             }
         }
-    }
-}
 
-impl JsonSerializable for ModeDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":\"mode\",\"name\":");
-        push_json_string(output, &self.name);
-        output.push_str(",\"declarations\":");
-        push_json_array(output, &self.declarations);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
+        fn token(&mut self, token: &TokenDeclaration) {
+            self.words.push(match token.kind {
+                TokenDeclarationKind::Token => 0,
+                TokenDeclarationKind::Skip => 1,
+                TokenDeclarationKind::Contextual => 2,
+            });
+            self.string(&token.name);
+            self.pattern(&token.pattern);
+            self.words.push(
+                u32::from(token.priority.is_some())
+                    | (u32::from(token.channel.is_some()) << 1)
+                    | (u32::from(token.mode.is_some()) << 2)
+                    | (u32::from(token.transition.is_some()) << 3),
+            );
+            if let Some(priority) = token.priority {
+                self.words.push(priority);
+            }
+            if let Some(channel) = &token.channel {
+                self.string(channel);
+            }
+            if let Some(mode) = &token.mode {
+                self.string(mode);
+            }
+            if let Some(transition) = &token.transition {
+                match transition {
+                    ModeTransition::Push { mode, span } => {
+                        self.words.push(0);
+                        self.string(mode);
+                        self.span(*span);
+                    }
+                    ModeTransition::Mode { mode, span } => {
+                        self.words.push(1);
+                        self.string(mode);
+                        self.span(*span);
+                    }
+                    ModeTransition::Pop { span } => {
+                        self.words.push(2);
+                        self.span(*span);
+                    }
+                }
+            }
+            self.span(token.span);
+        }
 
-impl JsonSerializable for LayoutDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":\"layout\",\"name\":");
-        push_json_string(output, &self.name);
-        output.push_str(",\"expression\":");
-        self.expression.push_json(output);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
+        fn declaration(&mut self, declaration: &Declaration) {
+            match declaration {
+                Declaration::Token(token) => self.token(token),
+                Declaration::Mode(mode) => {
+                    self.words.push(3);
+                    self.string(&mode.name);
+                    self.words.push(mode.declarations.len() as u32);
+                    for token in &mode.declarations {
+                        self.token(token);
+                    }
+                    self.span(mode.span);
+                }
+                Declaration::Layout(layout) => {
+                    self.words.push(4);
+                    self.string(&layout.name);
+                    self.expression(&layout.expression);
+                    self.span(layout.span);
+                }
+                Declaration::Export(export) => {
+                    self.words.push(5);
+                    self.string(&export.name);
+                    self.span(export.span);
+                }
+                Declaration::Import(import) => {
+                    self.words.push(6);
+                    self.string(&import.source);
+                    self.span(import.span);
+                }
+                Declaration::Module(module) => {
+                    self.words.push(7);
+                    self.string(&module.name);
+                    self.span(module.span);
+                }
+                Declaration::Extend(extend) => {
+                    self.words.push(8);
+                    self.string(&extend.target);
+                    self.expression(&extend.expression);
+                    self.span(extend.span);
+                }
+                Declaration::Rule(rule) => {
+                    self.words.push(9);
+                    self.string(&rule.name);
+                    self.words.push(rule.annotations.len() as u32);
+                    for RuleAnnotation::Sync { expression, span } in &rule.annotations {
+                        self.expression(expression);
+                        self.span(*span);
+                    }
+                    self.expression(&rule.expression);
+                    self.span(rule.span);
+                }
+            }
+        }
 
-impl JsonSerializable for ImportDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":\"import\",\"source\":");
-        push_json_string(output, &self.source);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
+        fn expression(&mut self, expression: &Expression) {
+            use Expression::*;
+            match expression {
+                Field {
+                    name, expression, ..
+                } => {
+                    self.words.push(0);
+                    self.string(name);
+                    self.expression(expression);
+                }
+                Ref { name, .. } => {
+                    self.words.push(1);
+                    self.string(name);
+                }
+                Literal { value, .. } => {
+                    self.words.push(2);
+                    self.string(value);
+                }
+                Sequence { items, .. } => {
+                    self.words.push(3);
+                    self.expressions(items);
+                }
+                Choice { options, .. } => {
+                    self.words.push(4);
+                    self.expressions(options);
+                }
+                Optional { expression, .. } => {
+                    self.words.push(5);
+                    self.expression(expression);
+                }
+                Repeat { expression, .. } => {
+                    self.words.push(6);
+                    self.expression(expression);
+                }
+                Repeat1 { expression, .. } => {
+                    self.words.push(7);
+                    self.expression(expression);
+                }
+                Separated {
+                    item, separator, ..
+                } => {
+                    self.words.push(8);
+                    self.expression(item);
+                    self.expression(separator);
+                }
+                Constructor {
+                    expression,
+                    name,
+                    arguments,
+                    ..
+                } => {
+                    self.words.push(9);
+                    self.expression(expression);
+                    self.string(name);
+                    self.words.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.string(arg);
+                    }
+                }
+                ExpressionIsland {
+                    atom, operators, ..
+                } => {
+                    self.words.push(10);
+                    self.expression(atom);
+                    self.words.push(operators.len() as u32);
+                    for op in operators {
+                        self.words.push(match op.kind {
+                            ExpressionOperatorKind::Infix => 0,
+                            ExpressionOperatorKind::Prefix => 1,
+                            ExpressionOperatorKind::Postfix => 2,
+                        });
+                        self.words.push(op.precedence);
+                        self.pattern(&op.token);
+                        self.words.push(match op.associativity {
+                            None => 0,
+                            Some(Associativity::Left) => 1,
+                            Some(Associativity::Right) => 2,
+                            Some(Associativity::None) => 3,
+                        });
+                        self.span(op.span);
+                    }
+                }
+            }
+            self.span(expression_span(expression));
+        }
 
-impl JsonSerializable for ExtensionDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":\"extend\",\"target\":");
-        push_json_string(output, &self.target);
-        output.push_str(",\"expression\":");
-        self.expression.push_json(output);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
-
-impl JsonSerializable for RuleDeclaration {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":\"rule\",\"name\":");
-        push_json_string(output, &self.name);
-        output.push_str(",\"annotations\":");
-        push_json_array(output, &self.annotations);
-        output.push_str(",\"expression\":");
-        self.expression.push_json(output);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
-
-impl JsonSerializable for RuleAnnotation {
-    fn push_json(&self, output: &mut String) {
-        match self {
-            RuleAnnotation::Sync { expression, span } => {
-                output.push_str("{\"kind\":\"sync\",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
+        fn expressions(&mut self, expressions: &[Expression]) {
+            self.words.push(expressions.len() as u32);
+            for item in expressions {
+                self.expression(item);
             }
         }
     }
-}
 
-impl JsonSerializable for TerminalPattern {
-    fn push_json(&self, output: &mut String) {
-        match self {
-            TerminalPattern::Regex { pattern, span } => {
-                output.push_str("{\"kind\":\"regex\",\"pattern\":");
-                push_json_string(output, pattern);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
+    pub(super) fn encode_result(result: ParseResult) -> u64 {
+        let mut out = Encoder::default();
+        out.words.push(0);
+        out.words.push(0);
+        out.words.push(u32::from(result.grammar.is_some()));
+        if let Some(grammar) = result.grammar {
+            out.words.push(u32::from(grammar.name.is_some()));
+            if let Some(name) = grammar.name {
+                out.string(&name);
             }
-            TerminalPattern::Literal { value, span } => {
-                output.push_str("{\"kind\":\"literal\",\"value\":");
-                push_json_string(output, value);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
+            out.words.push(grammar.declarations.len() as u32);
+            for declaration in &grammar.declarations {
+                out.declaration(declaration);
             }
+            out.span(grammar.span);
         }
+        out.words.push(result.diagnostics.len() as u32);
+        for diagnostic in result.diagnostics {
+            out.string(diagnostic.code);
+            out.string(&diagnostic.message);
+            out.span(diagnostic.span);
+        }
+        out.words[0] = out.text.as_ptr() as u32;
+        out.words[1] = out.text.len() as u32;
+        let len = (out.words.len() * 4) as u64;
+        let ptr = out.words.as_ptr() as u64;
+        core::mem::forget(out);
+        (ptr << 32) | len
     }
-}
 
-impl JsonSerializable for Expression {
-    fn push_json(&self, output: &mut String) {
-        match self {
-            Expression::Field {
-                name,
-                expression,
-                span,
-            } => {
-                output.push_str("{\"kind\":\"field\",\"name\":");
-                push_json_string(output, name);
-                output.push_str(",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Ref { name, span } => {
-                output.push_str("{\"kind\":\"ref\",\"name\":");
-                push_json_string(output, name);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Literal { value, span } => {
-                output.push_str("{\"kind\":\"literal\",\"value\":");
-                push_json_string(output, value);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Sequence { items, span } => {
-                output.push_str("{\"kind\":\"sequence\",\"items\":");
-                push_json_array(output, items);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Choice { options, span } => {
-                output.push_str("{\"kind\":\"choice\",\"options\":");
-                push_json_array(output, options);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Optional { expression, span } => {
-                output.push_str("{\"kind\":\"optional\",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Repeat { expression, span } => {
-                output.push_str("{\"kind\":\"repeat\",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Repeat1 { expression, span } => {
-                output.push_str("{\"kind\":\"repeat1\",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Separated {
-                item,
-                separator,
-                span,
-            } => {
-                output.push_str("{\"kind\":\"separated\",\"item\":");
-                item.push_json(output);
-                output.push_str(",\"separator\":");
-                separator.push_json(output);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::Constructor {
-                expression,
-                name,
-                arguments,
-                span,
-            } => {
-                output.push_str("{\"kind\":\"constructor\",\"expression\":");
-                expression.push_json(output);
-                output.push_str(",\"name\":");
-                push_json_string(output, name);
-                output.push_str(",\"arguments\":");
-                push_json_string_array(output, arguments);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
-            Expression::ExpressionIsland {
-                atom,
-                operators,
-                span,
-            } => {
-                output.push_str("{\"kind\":\"expressionIsland\",\"atom\":");
-                atom.push_json(output);
-                output.push_str(",\"operators\":");
-                push_json_array(output, operators);
-                output.push_str(",\"span\":");
-                span.push_json(output);
-                output.push('}');
-            }
+    pub(super) fn invalid_utf8_result() -> ParseResult {
+        ParseResult {
+            grammar: None,
+            diagnostics: vec![Diagnostic {
+                code: "GRAMMAR_PARSE_ERROR",
+                message: "Grammar source is not valid UTF-8.".to_string(),
+                span: SourceSpan {
+                    start: 0,
+                    end: 0,
+                    line: 1,
+                    column: 1,
+                },
+            }],
         }
     }
 }
 
-impl JsonSerializable for ExpressionOperator {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"kind\":");
-        push_json_string(output, self.kind.as_str());
-        output.push_str(",\"precedence\":");
-        push_json_u32(output, self.precedence);
-        output.push_str(",\"token\":");
-        self.token.push_json(output);
-        if let Some(associativity) = self.associativity {
-            output.push_str(",\"associativity\":");
-            push_json_string(output, associativity.as_str());
-        }
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
-
-impl ExpressionOperatorKind {
-    fn as_str(&self) -> &'static str {
-        match self {
-            ExpressionOperatorKind::Infix => "infix",
-            ExpressionOperatorKind::Prefix => "prefix",
-            ExpressionOperatorKind::Postfix => "postfix",
-        }
-    }
-}
-
-impl Associativity {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Associativity::Left => "left",
-            Associativity::Right => "right",
-            Associativity::None => "none",
-        }
-    }
-}
-
-impl JsonSerializable for Diagnostic {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"code\":");
-        push_json_string(output, self.code);
-        output.push_str(",\"severity\":\"error\",\"message\":");
-        push_json_string(output, &self.message);
-        output.push_str(",\"span\":");
-        self.span.push_json(output);
-        output.push('}');
-    }
-}
-
-impl JsonSerializable for SourceSpan {
-    fn push_json(&self, output: &mut String) {
-        output.push_str("{\"start\":");
-        push_json_usize(output, self.start);
-        output.push_str(",\"end\":");
-        push_json_usize(output, self.end);
-        output.push_str(",\"line\":");
-        push_json_usize(output, self.line);
-        output.push_str(",\"column\":");
-        push_json_usize(output, self.column);
-        output.push('}');
-    }
-}
-
-fn invalid_utf8_result() -> String {
-    "{\"diagnostics\":[{\"code\":\"GRAMMAR_PARSE_ERROR\",\"severity\":\"error\",\"message\":\"Grammar source is not valid UTF-8.\",\"span\":{\"start\":0,\"end\":0,\"line\":1,\"column\":1}}]}".to_string()
-}
-
-fn leaked_result_json(json: String) -> u64 {
-    let bytes = json.into_bytes().into_boxed_slice();
-    let len = bytes.len() as u64;
-    let ptr = Box::into_raw(bytes) as *mut u8 as u64;
-    (ptr << 32) | len
-}
-
-fn push_json_array<T: JsonSerializable>(output: &mut String, values: &[T]) {
-    output.push('[');
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        value.push_json(output);
-    }
-    output.push(']');
-}
-
-fn push_json_string_array(output: &mut String, values: &[String]) {
-    output.push('[');
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            output.push(',');
-        }
-        push_json_string(output, value);
-    }
-    output.push(']');
-}
-
-fn push_json_string(output: &mut String, value: &str) {
-    output.push('"');
-    for char in value.chars() {
-        match char {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            char if char < '\u{20}' => {
-                output.push_str("\\u");
-                let code = char as u32;
-                output.push(hex_digit((code >> 12) & 0xf));
-                output.push(hex_digit((code >> 8) & 0xf));
-                output.push(hex_digit((code >> 4) & 0xf));
-                output.push(hex_digit(code & 0xf));
-            }
-            char => output.push(char),
-        }
-    }
-    output.push('"');
-}
-
-fn push_json_usize(output: &mut String, value: usize) {
-    output.push_str(&value.to_string());
-}
-
-fn push_json_u32(output: &mut String, value: u32) {
-    output.push_str(&value.to_string());
-}
-
-fn hex_digit(value: u32) -> char {
-    match value {
-        0..=9 => (b'0' + value as u8) as char,
-        _ => (b'a' + (value as u8 - 10)) as char,
-    }
-}
+#[cfg(target_arch = "wasm32")]
+use wire::{encode_result, invalid_utf8_result};
 
 #[cfg(test)]
 mod tests {
@@ -1867,6 +1683,18 @@ mod tests {
             }
             _ => panic!("expected expression island"),
         }
+    }
+
+    #[test]
+    fn tokens_inherit_modes_unless_overridden() {
+        let result = parse_grammar("mode A { token X = /x/; skip Y in B = /y/; }");
+        assert!(result.diagnostics.is_empty());
+        let grammar = result.grammar.unwrap();
+        let Declaration::Mode(mode) = &grammar.declarations[0] else {
+            panic!("expected mode")
+        };
+        assert_eq!(mode.declarations[0].mode.as_deref(), Some("A"));
+        assert_eq!(mode.declarations[1].mode.as_deref(), Some("B"));
     }
 
     #[test]

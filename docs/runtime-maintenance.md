@@ -33,3 +33,13 @@ After changing the island parser, run `deno task build:island-parser` and
 After changing the Rust grammar frontend, run `deno task check:grammar-rs` and
 `deno task build:grammar-parser` to refresh the embedded parser bytes. Run
 `deno task build:grammar-parser:check` before publishing.
+
+The private grammar parser has a separate lifetime from generated parsers. Each
+call to `grammar_parser_alloc` resets its Wasm arena. The synchronous
+`grammar_parser_parse` returns the pointer and byte length of a little-endian
+word array. Its first two words locate a UTF-8 pool. The remaining records
+describe the grammar in preorder, then diagnostics. String ends and source spans
+count UTF-16 code units. The reader copies all results into JS before the next
+allocation. Keep the module import-free and update the writer in
+`src/compiler/grammar_rs/src/lib.rs` and the reader in `src/grammar.ts`
+together.
