@@ -59,6 +59,45 @@ const METADATA = parseMetadata(JSON.stringify({
   },
 }));
 
+Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit", () => {
+  const metadata = parseMetadata(JSON.stringify({
+    version: 2,
+    gpuFrontend: {
+      version: 3,
+      root: "module",
+      islands: [{ rule: "module", boundary: { kind: "root" } }],
+      semantics: { rules: {}, namespaces: ["π", "🧡"] },
+    },
+  }));
+  const source = 'module = ("a" "b" | "a" "c")* ;';
+  const file = compile(source, { metadata }).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(file?.encoding === "binary");
+  const plan = decodeGpuFrontendPlan(file.content);
+  const states = plan.islands[0].states;
+  assertEquals(states.length, 4);
+  assertEquals(states[0].transitions.length, 1);
+  assertEquals(states[1].transitions.map((t) => t.target).join(","), "2,3");
+  assertEquals(states[2].transitions[0].target, 1);
+  assertEquals(states[3].transitions[0].target, 1);
+  const maxPlanBytes = new TextEncoder().encode(JSON.stringify(plan)).length;
+  assertEquals(plan.statistics.packedBytes, maxPlanBytes);
+  assert(metadata.gpuFrontend);
+  metadata.gpuFrontend.limits = { maxPlanBytes };
+  assert(compile(source, { metadata }).bundle);
+  metadata.gpuFrontend.limits.maxPlanBytes = maxPlanBytes - 1;
+  assertEquals(
+    compile(source, { metadata }).diagnostics[0]?.code,
+    "GPU_FRONTEND_PLAN_BYTE_LIMIT",
+  );
+  const ambiguous = 'module = (first:"a" "b" | second:"a" "c")* ;';
+  assertEquals(
+    compile(ambiguous, { metadata }).diagnostics[0]?.code,
+    "GPU_FRONTEND_NONDETERMINISTIC_ISLAND",
+  );
+});
+
 Deno.test("GPU frontend v3 is persisted and interpreted by the CPU oracle", () => {
   const built = compile(GRAMMAR, {
     name: "gpu_frontend_test",

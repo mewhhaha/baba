@@ -240,10 +240,8 @@ interface NfaFragment {
 
 interface IslandCompilationContext {
   readonly analyzed: AnalyzedGrammar;
-  readonly compilerPlan: GpuFrontendCompilerPlan;
   readonly islandByRule: ReadonlyMap<RuleId, number>;
   readonly fieldIds: ReadonlyMap<string, number>;
-  readonly nullableRules: ReadonlySet<RuleId>;
   readonly terminalByLiteralId: ReadonlyMap<number, TerminalPlan>;
   readonly terminalByTokenId: ReadonlyMap<number, TerminalPlan>;
   readonly diagnostics: Diagnostic[];
@@ -436,7 +434,6 @@ export function compileGpuFrontendPlan(
   const fieldIds = new Map(
     compilerPlan.symbols.fields.map((field) => [field.name, field.id]),
   );
-  const { nullableRules } = analyzed;
   const terminalByLiteralId = new Map<number, TerminalPlan>();
   const terminalByTokenId = new Map<number, TerminalPlan>();
   for (const terminal of compilerPlan.symbols.terminals) {
@@ -460,10 +457,8 @@ export function compileGpuFrontendPlan(
       index,
       rule,
       analyzed,
-      compilerPlan,
       islandByRule,
       fieldIds,
-      nullableRules,
       terminalByLiteralId,
       terminalByTokenId,
       diagnostics,
@@ -566,7 +561,7 @@ export function compileGpuFrontendPlan(
   if (metadata.throughput === "strict") {
     throughput = "strict";
   }
-  const execution = compileExecutionPlan(
+  const compiled = compileExecutionPlan(
     islands,
     boundaries,
     compilerPlan.symbols.terminals,
@@ -574,9 +569,10 @@ export function compileGpuFrontendPlan(
     throughput,
     diagnostics,
   );
-  if (execution === undefined) {
+  if (compiled === undefined) {
     return { diagnostics };
   }
+  const { execution, densePayloadBytes } = compiled;
   let namespaces: readonly string[] = [];
   if (metadata.semantics.namespaces !== undefined) {
     namespaces = metadata.semantics.namespaces;
@@ -602,7 +598,7 @@ export function compileGpuFrontendPlan(
     typeEntries: ruleIds(metadata.semantics.typeEntries, ruleByName),
     capacity,
   };
-  const statisticsWithoutPackedBytes = {
+  const statistics = {
     lexerStates: compilerPlan.lexer.states.length,
     islandStates,
     islandTransitions,
@@ -622,17 +618,29 @@ export function compileGpuFrontendPlan(
     nodeScratchPerToken: execution.bounds.nodesPerToken,
     edgeScratchPerToken: execution.bounds.edgesPerToken,
     diagnosticScratchPerToken: execution.bounds.diagnosticsPerToken,
+    packedBytes: 0,
   };
-  const basePlan: GpuFrontendPlan = {
-    ...planWithoutStatistics,
-    statistics: {
-      ...statisticsWithoutPackedBytes,
-      packedBytes: 0,
+  const plan: GpuFrontendPlan = { ...planWithoutStatistics, statistics };
+  // The dense table bodies were counted when filling them. Keep their
+  // brackets here so the byte count matches the complete serialized plan.
+  const text = JSON.stringify({
+    ...plan,
+    execution: {
+      ...execution,
+      denseTransitions: {
+        ...execution.denseTransitions,
+        targets: [],
+        fields: [],
+        kinds: [],
+      },
     },
-  };
-  // packedBytes measures the object containing itself, so its decimal width
-  // must settle before the final size and limit can be reported.
-  const baseBytes = utf8ByteLength(JSON.stringify(basePlan));
+  });
+  let textBytes = text.length;
+  if (/[\u0080-\uffff]/.test(text)) {
+    textBytes = new TextEncoder().encode(text).length;
+  }
+  const baseBytes = textBytes + densePayloadBytes;
+  // packedBytes contributes its own decimal width.
   let packedBytes = baseBytes;
   while (true) {
     const actualPackedBytes = baseBytes - 1 + String(packedBytes).length;
@@ -641,13 +649,6 @@ export function compileGpuFrontendPlan(
     }
     packedBytes = actualPackedBytes;
   }
-  const completePlan: GpuFrontendPlan = {
-    ...planWithoutStatistics,
-    statistics: {
-      ...statisticsWithoutPackedBytes,
-      packedBytes,
-    },
-  };
   if (packedBytes > maxPlanBytes) {
     return {
       diagnostics: [limitDiagnostic(
@@ -658,7 +659,8 @@ export function compileGpuFrontendPlan(
       )],
     };
   }
-  return completePlan;
+  statistics.packedBytes = packedBytes;
+  return plan;
 }
 
 function compileExecutionPlan(
@@ -668,7 +670,9 @@ function compileExecutionPlan(
   capacity: GpuFrontendCapacityPlan,
   throughput: "general" | "strict",
   diagnostics: Diagnostic[],
-): GpuFrontendExecutionPlan | undefined {
+):
+  | { execution: GpuFrontendExecutionPlan; densePayloadBytes: number }
+  | undefined {
   const closerByOpener = new Map<number, number>();
   const closerTerminals = new Set<number>();
   for (const boundary of boundaries) {
@@ -877,6 +881,9 @@ function compileExecutionPlan(
   const targets = new Array<number>(rows * symbols).fill(-1);
   const fields = new Array<number>(rows * symbols).fill(-1);
   const kinds = new Array<number>(rows * symbols).fill(0);
+  // A default cell contributes "-1,", "-1," and "0," to the three JSON
+  // arrays. Omit their final commas. Kinds always remain one digit.
+  let densePayloadBytes = Math.max(0, targets.length * 8 - 3);
   const contractions: GpuFrontendContractionPlan[] = [];
   let rowOffset = 0;
   for (const island of islands) {
@@ -905,6 +912,8 @@ function compileExecutionPlan(
         targets[index] = transition.target;
         fields[index] = transition.emit.field;
         kinds[index] = kind;
+        densePayloadBytes += String(transition.target).length +
+          String(transition.emit.field).length - 4;
       }
     }
     contractions.push({ island: island.id, placeholderPriority });
@@ -930,7 +939,7 @@ function compileExecutionPlan(
     (maximum, island) => Math.max(maximum, island.states.length),
     1,
   );
-  return {
+  const execution: GpuFrontendExecutionPlan = {
     locators,
     rootAnchors,
     rootLoop,
@@ -953,6 +962,7 @@ function compileExecutionPlan(
       diagnosticsPerToken: 1,
     },
   };
+  return { execution, densePayloadBytes };
 }
 
 function compileBoundary(
@@ -1121,10 +1131,8 @@ function compileIsland(
   id: number,
   rule: AnalyzedRule,
   analyzed: AnalyzedGrammar,
-  compilerPlan: GpuFrontendCompilerPlan,
   islandByRule: ReadonlyMap<RuleId, number>,
   fieldIds: ReadonlyMap<string, number>,
-  nullableRules: ReadonlySet<RuleId>,
   terminalByLiteralId: ReadonlyMap<number, TerminalPlan>,
   terminalByTokenId: ReadonlyMap<number, TerminalPlan>,
   diagnostics: Diagnostic[],
@@ -1132,10 +1140,8 @@ function compileIsland(
 ): GpuIslandTransducerPlan | undefined {
   const context: IslandCompilationContext = {
     analyzed,
-    compilerPlan,
     islandByRule,
     fieldIds,
-    nullableRules,
     terminalByLiteralId,
     terminalByTokenId,
     diagnostics,
@@ -1159,7 +1165,7 @@ function compileIsland(
 function compileExpression(
   expression: AnalyzedExpression,
   context: IslandCompilationContext,
-  activeRules: ReadonlySet<RuleId>,
+  activeRules: Set<RuleId>,
   inheritedField: number,
 ): NfaFragment | undefined {
   if (expression.kind === "field") {
@@ -1216,24 +1222,12 @@ function compileExpression(
       });
       return undefined;
     }
-    const nestedIsland = context.islandByRule.get(expression.reference.ruleId);
-    if (
-      nestedIsland === context.currentIsland &&
-      context.selfPlaceholderAllowed
-    ) {
-      const start = context.nextState++;
-      const end = context.nextState++;
-      context.transitions.push({
-        from: start,
-        to: end,
-        inputKind: "island",
-        input: nestedIsland,
-        emit: { kind: "placeholder", field: inheritedField },
-      });
-      return { start, end };
-    }
-    if (activeRules.has(expression.reference.ruleId)) {
-      const referenced = context.analyzed.rules[expression.reference.ruleId];
+    const ruleId = expression.reference.ruleId;
+    const nestedIsland = context.islandByRule.get(ruleId);
+    const selfPlaceholder = nestedIsland === context.currentIsland &&
+      context.selfPlaceholderAllowed;
+    if (!selfPlaceholder && activeRules.has(ruleId)) {
+      const referenced = context.analyzed.rules[ruleId];
       context.diagnostics.push({
         code: "GPU_FRONTEND_RESIDUAL_RECURSION",
         severity: "error",
@@ -1245,25 +1239,17 @@ function compileExpression(
       return undefined;
     }
     if (nestedIsland !== undefined) {
-      const start = context.nextState++;
-      const end = context.nextState++;
-      context.transitions.push({
-        from: start,
-        to: end,
-        inputKind: "island",
-        input: nestedIsland,
-        emit: { kind: "placeholder", field: inheritedField },
-      });
-      return { start, end };
+      return consumingFragment(context, "island", nestedIsland, inheritedField);
     }
-    const nextActiveRules = new Set(activeRules);
-    nextActiveRules.add(expression.reference.ruleId);
-    return compileExpression(
-      context.analyzed.rules[expression.reference.ruleId].expression,
+    activeRules.add(ruleId);
+    const fragment = compileExpression(
+      context.analyzed.rules[ruleId].expression,
       context,
-      nextActiveRules,
+      activeRules,
       inheritedField,
     );
+    activeRules.delete(ruleId);
+    return fragment;
   }
   if (expression.kind === "sequence") {
     const start = context.nextState++;
@@ -1321,7 +1307,12 @@ function compileExpression(
     return { start, end };
   }
   if (expression.kind === "repeat" || expression.kind === "repeat1") {
-    if (isExpressionNullable(expression.expression, context.nullableRules)) {
+    if (
+      isExpressionNullable(
+        expression.expression,
+        context.analyzed.nullableRules,
+      )
+    ) {
       context.diagnostics.push({
         code: "GPU_FRONTEND_ZERO_WIDTH_OUTPUT_CYCLE",
         severity: "error",
@@ -1391,14 +1382,27 @@ function terminalFragment(
     });
     return undefined;
   }
+  return consumingFragment(context, "terminal", terminal.id, field);
+}
+
+// Each consuming edge owns its destination. Epsilon edges only enter
+// fragment starts or the separate join states of composite expressions.
+function consumingFragment(
+  context: IslandCompilationContext,
+  inputKind: "terminal" | "island",
+  input: number,
+  field: number,
+): NfaFragment {
   const start = context.nextState++;
   const end = context.nextState++;
+  let kind: GpuIslandEmitPlan["kind"] = "token";
+  if (inputKind === "island") kind = "placeholder";
   context.transitions.push({
     from: start,
     to: end,
-    inputKind: "terminal",
-    input: terminal.id,
-    emit: { kind: "token", field },
+    inputKind,
+    input,
+    emit: { kind, field },
   });
   return { start, end };
 }
@@ -1426,317 +1430,66 @@ function determinizeIsland(
   const nfaCount = context.nextState;
   const allTransitions = context.transitions;
 
-  // Build CSR adjacency lists for epsilon and non-epsilon transitions once in O(E).
-  const epsCounts = new Int32Array(nfaCount);
-  const transCounts = new Int32Array(nfaCount);
-  let totalEps = 0;
-  let totalNonEps = 0;
-  for (let i = 0; i < allTransitions.length; i += 1) {
-    const tr = allTransitions[i];
-    if (tr.inputKind === "epsilon") {
-      epsCounts[tr.from] += 1;
-      totalEps += 1;
-    } else {
-      transCounts[tr.from] += 1;
-      totalNonEps += 1;
-    }
+  // Link each state's edges in source order. Reuse the buckets for a label
+  // across all subsets rather than recreating its string and candidate list.
+  interface Bucket {
+    key: string;
+    candidates: NfaTransition[];
   }
-  const epsRowStart = new Int32Array(nfaCount + 1);
-  const transRowStart = new Int32Array(nfaCount + 1);
-  for (let s = 0; s < nfaCount; s += 1) {
-    epsRowStart[s + 1] = epsRowStart[s] + epsCounts[s];
-    transRowStart[s + 1] = transRowStart[s] + transCounts[s];
-  }
-  const epsTargets = new Int32Array(totalEps);
-  const nonEpsTransitions: NfaTransition[] = new Array(totalNonEps);
-  const epsWrite = epsRowStart.slice(0, nfaCount);
-  const transWrite = transRowStart.slice(0, nfaCount);
-  for (let i = 0; i < allTransitions.length; i += 1) {
-    const tr = allTransitions[i];
-    if (tr.inputKind === "epsilon") {
-      const idx = epsWrite[tr.from];
-      epsWrite[tr.from] = idx + 1;
-      epsTargets[idx] = tr.to;
-    } else {
-      const idx = transWrite[tr.from];
-      transWrite[tr.from] = idx + 1;
-      nonEpsTransitions[idx] = tr;
+  const buckets = new Map<string, Bucket>();
+  const byEdge = new Array<Bucket | null>(allTransitions.length);
+  const firstEdge = new Int32Array(nfaCount).fill(-1);
+  const nextEdge = new Int32Array(allTransitions.length);
+  for (let i = allTransitions.length - 1; i >= 0; i--) {
+    const edge = allTransitions[i];
+    nextEdge[i] = firstEdge[edge.from];
+    firstEdge[edge.from] = i;
+    if (edge.inputKind === "epsilon") {
+      byEdge[i] = null;
+      continue;
     }
+    const key = `${edge.inputKind}:${edge.input}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { key, candidates: [] };
+      buckets.set(key, bucket);
+    }
+    byEdge[i] = bucket;
   }
 
-  // Lazy cached CSR epsilon closures per NFA state.
-  const closureStart = new Int32Array(nfaCount);
-  closureStart.fill(-1);
-  const closureEnd = new Int32Array(nfaCount);
-  let closureCap = Math.max(64, nfaCount * 2);
-  let closureData = new Int32Array(closureCap);
-  let closureCursor = 0;
-  const closureStamp = new Int32Array(nfaCount);
-  const closureQueue = new Int32Array(nfaCount);
-  let nextStamp = 1;
-
-  const ensureClosure = (root: number): void => {
-    if (closureStart[root] >= 0) {
-      return;
-    }
-    const stamp = nextStamp;
-    nextStamp += 1;
-    let head = 0;
-    let tail = 0;
-    closureStamp[root] = stamp;
-    closureQueue[tail] = root;
-    tail += 1;
-    while (head < tail) {
-      const s = closureQueue[head];
-      head += 1;
-      const start = epsRowStart[s];
-      const stop = epsRowStart[s + 1];
-      for (let e = start; e < stop; e += 1) {
-        const next = epsTargets[e];
-        if (closureStamp[next] !== stamp) {
-          closureStamp[next] = stamp;
-          closureQueue[tail] = next;
-          tail += 1;
-        }
-      }
-    }
-    if (closureCursor + tail > closureCap) {
-      let nextCap = closureCap * 2;
-      while (nextCap < closureCursor + tail) {
-        nextCap *= 2;
-      }
-      const nextData = new Int32Array(nextCap);
-      nextData.set(closureData, 0);
-      closureData = nextData;
-      closureCap = nextCap;
-    }
-    closureStart[root] = closureCursor;
-    for (let i = 0; i < tail; i += 1) {
-      closureData[closureCursor] = closureQueue[i];
-      closureCursor += 1;
-    }
-    closureEnd[root] = closureCursor;
-  };
-
-  // Sparse bitset hash table for DFA states.
-  const wordCount = (nfaCount + 31) >>> 5;
-  const workBits = new Uint32Array(wordCount);
-  const touchedWords = new Int32Array(wordCount);
-  let touchedWordCount = 0;
-
-  let stateCap = 64;
-  let stateWordStart = new Int32Array(stateCap);
-  let stateWordLen = new Int32Array(stateCap);
-  let stateHashes = new Uint32Array(stateCap);
-  let stateNext = new Int32Array(stateCap);
-  let poolCap = Math.max(128, stateCap * 4);
-  let poolIdx = new Int32Array(poolCap);
-  let poolVal = new Uint32Array(poolCap);
-  let poolCursor = 0;
-  let bucketMask = 127;
-  let bucketHead = new Int32Array(bucketMask + 1);
-  bucketHead.fill(-1);
-
-  const dfaNfaMembers: Int32Array[] = [];
-  const dfaAccepting: boolean[] = [];
+  // A consuming destination is present in a closure exactly when it is
+  // one of its roots. Intern the roots before expanding each closure once.
+  const subsets = [[fragment.start]];
+  const ids = new Map<number | string, number>([[fragment.start, 0]]);
+  const seen = new Int32Array(nfaCount).fill(-1);
   const states: GpuIslandStatePlan[] = [];
-
-  const growStateTables = (): void => {
-    const nextCap = stateCap * 2;
-    const nextStart = new Int32Array(nextCap);
-    nextStart.set(stateWordStart, 0);
-    stateWordStart = nextStart;
-    const nextLen = new Int32Array(nextCap);
-    nextLen.set(stateWordLen, 0);
-    stateWordLen = nextLen;
-    const nextHashes = new Uint32Array(nextCap);
-    nextHashes.set(stateHashes, 0);
-    stateHashes = nextHashes;
-    const nextLinks = new Int32Array(nextCap);
-    nextLinks.set(stateNext, 0);
-    stateNext = nextLinks;
-    stateCap = nextCap;
-    if (stateCap > bucketMask + 1) {
-      const nextBucketCount = (bucketMask + 1) * 2;
-      bucketMask = nextBucketCount - 1;
-      bucketHead = new Int32Array(nextBucketCount);
-      bucketHead.fill(-1);
-      for (let sid = 0; sid < dfaNfaMembers.length; sid += 1) {
-        const b = stateHashes[sid] & bucketMask;
-        stateNext[sid] = bucketHead[b];
-        bucketHead[b] = sid;
-      }
-    }
-  };
-
-  const addStateFromTouchedWords = (): number => {
-    const count = touchedWordCount;
-    if (count === 2) {
-      const a = touchedWords[0];
-      const b = touchedWords[1];
-      if (a > b) {
-        touchedWords[0] = b;
-        touchedWords[1] = a;
-      }
-    } else if (count > 2) {
-      for (let i = 1; i < count; i += 1) {
-        const key = touchedWords[i];
-        let j = i - 1;
-        while (j >= 0 && touchedWords[j] > key) {
-          touchedWords[j + 1] = touchedWords[j];
-          j -= 1;
+  const outgoing: Bucket[] = [];
+  for (let stateId = 0; stateId < subsets.length; stateId++) {
+    outgoing.length = 0;
+    const queue = subsets[stateId];
+    for (let i = 0; i < queue.length; i++) {
+      const state = queue[i];
+      if (seen[state] === stateId) continue;
+      seen[state] = stateId;
+      for (let e = firstEdge[state]; e >= 0; e = nextEdge[e]) {
+        const bucket = byEdge[e];
+        if (bucket === null) {
+          queue.push(allTransitions[e].to);
+          continue;
         }
-        touchedWords[j + 1] = key;
+        if (bucket.candidates.length === 0) outgoing.push(bucket);
+        bucket.candidates.push(allTransitions[e]);
       }
     }
-
-    let hash = Math.imul(count ^ 2166136261, 16777619);
-    for (let i = 0; i < count; i += 1) {
-      const w = touchedWords[i];
-      hash = Math.imul(hash ^ w, 16777619);
-      hash = Math.imul(hash ^ workBits[w], 16777619);
-    }
-    const uhash = hash >>> 0;
-    let bucket = uhash & bucketMask;
-    for (
-      let existing = bucketHead[bucket];
-      existing >= 0;
-      existing = stateNext[existing]
-    ) {
-      if (stateHashes[existing] !== uhash || stateWordLen[existing] !== count) {
-        continue;
-      }
-      const start = stateWordStart[existing];
-      let equal = true;
-      for (let i = 0; i < count; i += 1) {
-        const w = touchedWords[i];
-        if (poolIdx[start + i] !== w || poolVal[start + i] !== workBits[w]) {
-          equal = false;
-          break;
-        }
-      }
-      if (equal) {
-        for (let i = 0; i < count; i += 1) {
-          workBits[touchedWords[i]] = 0;
-        }
-        touchedWordCount = 0;
-        return existing;
-      }
-    }
-
-    const newId = dfaNfaMembers.length;
-    if (newId >= stateCap) {
-      growStateTables();
-      bucket = uhash & bucketMask;
-    }
-    if (poolCursor + count > poolCap) {
-      let nextPoolCap = poolCap * 2;
-      while (nextPoolCap < poolCursor + count) {
-        nextPoolCap *= 2;
-      }
-      const nextIdx = new Int32Array(nextPoolCap);
-      nextIdx.set(poolIdx, 0);
-      poolIdx = nextIdx;
-      const nextVal = new Uint32Array(nextPoolCap);
-      nextVal.set(poolVal, 0);
-      poolVal = nextVal;
-      poolCap = nextPoolCap;
-    }
-
-    const poolStart = poolCursor;
-    let memberCount = 0;
-    for (let i = 0; i < count; i += 1) {
-      const w = touchedWords[i];
-      const word = workBits[w];
-      poolIdx[poolCursor] = w;
-      poolVal[poolCursor] = word;
-      poolCursor += 1;
-      // Popcount of 32-bit word
-      let x = word;
-      x = x - ((x >>> 1) & 0x55555555);
-      x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
-      memberCount += Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24;
-    }
-    const members = new Int32Array(memberCount);
-    let write = 0;
-    const endWord = fragment.end >>> 5;
-    const endBit = 1 << (fragment.end & 31);
-    const accepting = (workBits[endWord] & endBit) !== 0;
-    for (let i = 0; i < count; i += 1) {
-      const w = touchedWords[i];
-      let word = workBits[w];
-      workBits[w] = 0;
-      const wordOffset = w << 5;
-      while (word !== 0) {
-        const lowBit = word & -word;
-        const bitIndex = 31 - Math.clz32(lowBit);
-        members[write] = wordOffset + bitIndex;
-        write += 1;
-        word ^= lowBit;
-      }
-    }
-    touchedWordCount = 0;
-
-    stateWordStart[newId] = poolStart;
-    stateWordLen[newId] = count;
-    stateHashes[newId] = uhash;
-    stateNext[newId] = bucketHead[bucket];
-    bucketHead[bucket] = newId;
-    dfaNfaMembers.push(members);
-    dfaAccepting.push(accepting);
-    return newId;
-  };
-
-  // Seed initial state with epsilon closure of fragment.start.
-  ensureClosure(fragment.start);
-  for (
-    let p = closureStart[fragment.start], stop = closureEnd[fragment.start];
-    p < stop;
-    p += 1
-  ) {
-    const s = closureData[p];
-    const w = s >>> 5;
-    const prev = workBits[w];
-    if (prev === 0) {
-      touchedWords[touchedWordCount] = w;
-      touchedWordCount += 1;
-    }
-    workBits[w] = prev | (1 << (s & 31));
-  }
-  addStateFromTouchedWords();
-
-  for (let stateId = 0; stateId < dfaNfaMembers.length; stateId += 1) {
-    const members = dfaNfaMembers[stateId];
-    const outgoing = new Map<string, NfaTransition[]>();
-    for (let m = 0; m < members.length; m += 1) {
-      const s = members[m];
-      const start = transRowStart[s];
-      const stop = transRowStart[s + 1];
-      for (let t = start; t < stop; t += 1) {
-        const transition = nonEpsTransitions[t];
-        const key = `${transition.inputKind}:${transition.input}`;
-        const candidates = outgoing.get(key);
-        if (candidates === undefined) {
-          outgoing.set(key, [transition]);
-        } else {
-          candidates.push(transition);
-        }
-      }
-    }
-    const entries = [...outgoing.entries()];
-    entries.sort((left, right) => {
-      if (left[0] < right[0]) {
-        return -1;
-      }
-      if (left[0] > right[0]) {
-        return 1;
-      }
+    queue.length = 0;
+    // Existing plans number states by lexicographic input label.
+    outgoing.sort((left, right) => {
+      if (left.key < right.key) return -1;
+      if (left.key > right.key) return 1;
       return 0;
     });
     const transitions: GpuIslandTransitionPlan[] = [];
-    for (let e = 0; e < entries.length; e += 1) {
-      const key = entries[e][0];
-      const candidates = entries[e][1];
+    for (const { key, candidates } of outgoing) {
       const first = candidates[0];
       const firstEmit = first.emit;
       if (firstEmit === null || first.inputKind === "epsilon") {
@@ -1762,23 +1515,22 @@ function determinizeIsland(
           return undefined;
         }
       }
-      for (let c = 0; c < candidates.length; c += 1) {
-        const to = candidates[c].to;
-        ensureClosure(to);
-        const start = closureStart[to];
-        const stop = closureEnd[to];
-        for (let p = start; p < stop; p += 1) {
-          const s = closureData[p];
-          const w = s >>> 5;
-          const prev = workBits[w];
-          if (prev === 0) {
-            touchedWords[touchedWordCount] = w;
-            touchedWordCount += 1;
-          }
-          workBits[w] = prev | (1 << (s & 31));
-        }
+      let targetKey: number | string = first.to;
+      let roots: number[] | undefined;
+      if (candidates.length > 1) {
+        roots = candidates.map((candidate) => candidate.to).sort((a, b) =>
+          a - b
+        );
+        targetKey = roots.join(",");
       }
-      const target = addStateFromTouchedWords();
+      candidates.length = 0;
+      let target = ids.get(targetKey);
+      if (target === undefined) {
+        target = subsets.length;
+        ids.set(targetKey, target);
+        if (!roots) roots = [first.to];
+        subsets.push(roots);
+      }
       transitions.push({
         inputKind: first.inputKind,
         input: first.input,
@@ -1788,7 +1540,7 @@ function determinizeIsland(
     }
     states.push({
       id: stateId,
-      accepting: dfaAccepting[stateId],
+      accepting: seen[fragment.end] === stateId,
       transitions,
     });
   }
@@ -1799,34 +1551,6 @@ function determinizeIsland(
     startState: 0,
     states,
   };
-}
-
-function utf8ByteLength(value: string): number {
-  const length = value.length;
-  let bytes = 0;
-  for (let index = 0; index < length; index += 1) {
-    const code = value.charCodeAt(index);
-    if (code < 0x80) {
-      bytes += 1;
-    } else if (code < 0x800) {
-      bytes += 2;
-    } else if (
-      code >= 0xd800 &&
-      code <= 0xdbff &&
-      index + 1 < length
-    ) {
-      const next = value.charCodeAt(index + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        bytes += 4;
-        index += 1;
-      } else {
-        bytes += 3;
-      }
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
 }
 
 function collectFields(
