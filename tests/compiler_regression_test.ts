@@ -10,6 +10,7 @@ import {
   assertEquals,
   assertIncludes,
   generate,
+  parsePublicGrammar,
   validateGrammar,
 } from "./helpers.ts";
 
@@ -130,4 +131,34 @@ Deno.test("field cardinality distinguishes alternatives, sequences and repeated 
       'fieldArray(name: "seps"): ReadonlyArray<TokenCursor<"literal", ",">>;',
     ]
   ) assertIncludes(syntax.content, signature);
+});
+
+Deno.test("expression depth is bounded before traversing a programmatic grammar", () => {
+  const grammar = parsePublicGrammar('root = "a"?;');
+  const rule = grammar.declarations[0];
+  assert(rule.kind === "rule" && rule.expression.kind === "optional");
+  const limit = { wasm: { grammarExpressionDepthLimit: 2 } };
+  assertEquals(validateGrammar(grammar, limit).length, 0);
+  const leaf = rule.expression.expression;
+  rule.expression = {
+    kind: "choice",
+    options: [rule.expression, rule.expression],
+    span: rule.span,
+  };
+  const diagnostics = validateGrammar(grammar, limit);
+  assertEquals(diagnostics.length, 1);
+  assertEquals(diagnostics[0].code, "PORTABLE_GRAMMAR_EXPRESSION_DEPTH_LIMIT");
+  assertEquals(diagnostics[0].span?.start, leaf.span.start);
+  assertIncludes(diagnostics[0].message, "(2)");
+  for (let n = 0; n < 20_000; n++) {
+    rule.expression = {
+      kind: "optional",
+      expression: rule.expression,
+      span: rule.span,
+    };
+  }
+  const deep = validateGrammar(grammar);
+  assertEquals(deep.length, 1);
+  assertEquals(deep[0].code, "PORTABLE_GRAMMAR_EXPRESSION_DEPTH_LIMIT");
+  assertIncludes(deep[0].message, "(1024)");
 });

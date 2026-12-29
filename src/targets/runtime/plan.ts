@@ -1,11 +1,16 @@
 import { isError } from "../../errors.ts";
 import type { Diagnostic, WasmRuntimePlanningOptions } from "../../ast.ts";
-import type { AnalyzedGrammar } from "../../compiler/ir.ts";
+import type {
+  AnalyzedGrammar,
+  AnalyzedLiteral,
+  AnalyzedToken,
+} from "../../compiler/ir.ts";
 import type { RegexAst } from "../../compiler/regex/ast.ts";
 import {
   buildDfa,
   buildLiteralDfa,
   type Dfa,
+  literalDfaStateCount,
 } from "../../compiler/regex/dfa.ts";
 import { dfaMatchesLiteral } from "../../compiler/regex/intersect.ts";
 import {
@@ -120,27 +125,7 @@ const DEFAULT_REGEX_NFA_STATE_LIMIT = 100_000;
 const DEFAULT_REGEX_DFA_STATE_LIMIT = 50_000;
 const DEFAULT_REGEX_OVERLAP_STATE_LIMIT = 250_000;
 
-interface RuntimeRegexAnalysis {
-  diagnostics: readonly Diagnostic[];
-  dfaByTokenId: ReadonlyMap<number, Dfa>;
-  trailingContextByTokenId: ReadonlyMap<number, ContextualTrailingContextPlan>;
-  stats: Pick<
-    RuntimeParserAnalysisStatistics,
-    | "regexAstNodes"
-    | "regexNfaStates"
-    | "regexDfaStates"
-    | "regexDfaTransitions"
-  >;
-}
-
-interface RuntimeDfaAnalysis {
-  diagnostics: readonly Diagnostic[];
-  dfa?: Dfa;
-  stats: Pick<
-    RuntimeParserAnalysisStatistics,
-    "combinedLexerDfaStates" | "combinedLexerDfaTransitions"
-  >;
-}
+type PlanningDiagnostics = ReturnType<typeof runtimeDiagnostics>;
 
 type LexerTables = Pick<RuntimeLexerPlan, "dfa" | "lexer" | "analysisStats">;
 
@@ -191,10 +176,9 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
 ): (RuntimeLexerPlan & { parser: T | undefined }) | {
   diagnostics: readonly Diagnostic[];
 } {
-  const optionDiagnostics = runtimeOptionsDiagnostics(options, config);
-  if (optionDiagnostics.some(isError)) {
-    return { diagnostics: capDiagnostics(optionDiagnostics, options, config) };
-  }
+  const diagnostics = runtimeDiagnostics(options, config);
+  runtimeOptionsDiagnostics(options, diagnostics);
+  if (diagnostics.failed) return { diagnostics: diagnostics.finish() };
   let key;
   if (cache && !buildParser) {
     key = lexerKey(analyzed, options);
@@ -203,15 +187,14 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
       previous && key.length === previous.key.length &&
       key.every((part, i) => part === previous.key[i])
     ) {
-      const { terminals, diagnostics } = collectRuntimeTerminals(analyzed);
-      if (diagnostics.length) {
-        return {
-          diagnostics: capDiagnostics(
-            diagnostics.map((d) => retargetRuntimeDiagnostic(d, config)),
-            options,
-            config,
-          ),
-        };
+      const { terminals, diagnostics: errors } = collectRuntimeTerminals(
+        analyzed,
+      );
+      if (errors.length) {
+        for (const error of errors) {
+          diagnostics.push(retargetRuntimeDiagnostic(error, config));
+        }
+        return { diagnostics: diagnostics.finish() };
       }
       const schemas = collectRuleFieldSchemas(analyzed);
       return {
@@ -221,7 +204,7 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
         schemas,
         fields: collectRuntimeFieldSymbols(schemas),
         parser: undefined,
-        diagnostics,
+        diagnostics: errors,
       };
     }
   }
@@ -234,54 +217,56 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   }
 
   mark();
-  const regexAnalysis = analyzeRuntimeRegexes(analyzed, regexLimits, config);
+  const tokens = analyzed.tokens.filter((token) =>
+    token.kind === "skip" || analyzed.reachableTokens.has(token.id)
+  );
+  const regexAnalysis = analyzeRuntimeRegexes(tokens, regexLimits, diagnostics);
   mark("regex-automata");
-  const literalDfas = buildReachableLiteralDfas(analyzed, regexLimits, config);
-  const overlapBudget = createOverlapPairBudget(options, config);
-  const literalOverlapDiagnostics = runtimeLiteralOverlapDiagnostics(
+  const { dfaStateLimit, overlapProductStateLimit } = regexLimits;
+  const useCombined = overlapProductStateLimit === undefined ||
+    (dfaStateLimit !== undefined && overlapProductStateLimit >= dfaStateLimit);
+  const literalAnalysis = analyzeRuntimeLiterals(
+    diagnostics,
     analyzed,
+    regexLimits,
+    useCombined,
+  );
+  const { literals } = literalAnalysis;
+  const overlapBudget = createOverlapPairBudget(options, config);
+  runtimeLiteralOverlapDiagnostics(
+    diagnostics,
+    tokens,
+    literals,
     regexAnalysis.dfaByTokenId,
-    literalDfas.dfaByLiteralId,
     regexLimits,
     overlapBudget,
-    config,
   );
   const literalOverlapPairsCompared = overlapBudget.pairs;
   mark("literal-overlap");
-  const diagnostics: Diagnostic[] = [
-    ...optionDiagnostics,
-    ...regexAnalysis.diagnostics,
-    ...runtimeLiteralDiagnostics(analyzed, config),
-    ...literalDfas.diagnostics,
-    ...literalOverlapDiagnostics,
-  ];
-  if (diagnostics.some(isError)) {
-    return { diagnostics: capDiagnostics(diagnostics, options, config) };
+  if (diagnostics.failed) {
+    return { diagnostics: diagnostics.finish() };
   }
 
   mark();
-  const dfaAnalysis = runtimeLexerDfaDiagnostics(
-    analyzed,
+  const dfaAnalysis = compileLexer(
+    diagnostics,
+    tokens,
+    literals,
     options,
     regexLimits,
-    config,
   );
   mark("combined-lexer-dfa");
-  diagnostics.push(...dfaAnalysis.diagnostics);
-  if (diagnostics.some(isError) || dfaAnalysis.dfa === undefined) {
-    return { diagnostics: capDiagnostics(diagnostics, options, config) };
-  }
+  if (!dfaAnalysis) return { diagnostics: diagnostics.finish() };
+  const { dfa, combinedLexerDfaTransitions } = dfaAnalysis;
 
   mark();
   const terminalIndex = collectRuntimeTerminals(analyzed);
   if (!buildParser) mark("terminal-lowering");
-  diagnostics.push(
-    ...terminalIndex.diagnostics.map((diagnostic) =>
-      retargetRuntimeDiagnostic(diagnostic, config)
-    ),
-  );
-  if (diagnostics.some(isError)) {
-    return { diagnostics: capDiagnostics(diagnostics, options, config) };
+  for (const diagnostic of terminalIndex.diagnostics) {
+    diagnostics.push(retargetRuntimeDiagnostic(diagnostic, config));
+  }
+  if (diagnostics.failed) {
+    return { diagnostics: diagnostics.finish() };
   }
 
   const parser = buildParser?.(terminalIndex);
@@ -292,77 +277,69 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
     }
   }
   mark();
-  const tokenOverlapDiagnostics = runtimeTokenOverlapDiagnostics(
-    analyzed,
+  const matches = lexerMatches(tokens, dfa, useCombined);
+  runtimeTokenOverlapDiagnostics(
+    diagnostics,
+    tokens,
+    matches.overlaps,
     regexAnalysis.dfaByTokenId,
     regexLimits,
     overlapBudget,
-    config,
     terminalIndex,
     lr,
   );
   mark("token-overlap");
-  diagnostics.push(...tokenOverlapDiagnostics);
   if (overlapBudget.exhausted) {
-    return { diagnostics: capDiagnostics(diagnostics, options, config) };
+    return { diagnostics: diagnostics.finish() };
   }
-  const shadowingAnalysis = runtimeShadowedTokenDiagnostics(
-    analyzed,
-    regexAnalysis.dfaByTokenId,
-    literalDfas.dfaByLiteralId,
-    regexLimits,
-    config,
-    terminalIndex,
-    lr,
-  );
+  const checkCoverage = (skip: boolean) =>
+    runtimeShadowedTokenDiagnostics(
+      diagnostics,
+      tokens,
+      literalAnalysis,
+      matches,
+      skip,
+      regexAnalysis.dfaByTokenId,
+      regexLimits,
+      terminalIndex,
+      lr,
+    );
+  let shadowingAnalyses = checkCoverage(false);
   mark("token-shadowing");
-  diagnostics.push(...shadowingAnalysis.diagnostics);
-  const unusedSkipAnalysis = runtimeUnusedSkipDiagnostics(
-    analyzed,
-    regexAnalysis.dfaByTokenId,
-    literalDfas.dfaByLiteralId,
-    regexLimits,
-    config,
-    terminalIndex,
-  );
+  shadowingAnalyses += checkCoverage(true);
   mark("unused-skips");
-  diagnostics.push(...unusedSkipAnalysis.diagnostics);
-  if (diagnostics.some(isError)) {
-    return { diagnostics: capDiagnostics(diagnostics, options, config) };
+  if (diagnostics.failed) {
+    return { diagnostics: diagnostics.finish() };
   }
 
   mark();
   const lexer = createRuntimeLexerPlan(
     analyzed,
     terminalIndex,
-    dfaAnalysis.dfa,
+    dfa,
     regexAnalysis.trailingContextByTokenId,
   );
   const schemas = collectRuleFieldSchemas(analyzed);
   const fields = collectRuntimeFieldSymbols(schemas);
   if (!parser) mark("lexer-encoding");
 
-  const cappedDiagnostics = capDiagnostics(diagnostics, options, config);
-  let diagnosticsSuppressed = 0;
-  if (diagnostics !== cappedDiagnostics) {
-    diagnosticsSuppressed = diagnostics.length - cappedDiagnostics.length + 1;
-  }
+  const cappedDiagnostics = diagnostics.finish();
   const tables = {
-    dfa: dfaAnalysis.dfa,
+    dfa,
     lexer,
     analysisStats: {
       ...regexAnalysis.stats,
-      ...dfaAnalysis.stats,
+      combinedLexerDfaStates: dfa.states.length,
+      combinedLexerDfaTransitions,
       tokenOverlapPairsCompared: overlapBudget.pairs -
         literalOverlapPairsCompared,
       literalOverlapPairsCompared,
-      shadowingAnalyses: shadowingAnalysis.analyses +
-        unusedSkipAnalysis.analyses,
+      shadowingAnalyses,
       diagnosticsEmitted: cappedDiagnostics.length,
-      diagnosticsSuppressed,
+      diagnosticsSuppressed: diagnostics.suppressed,
     },
   };
-  if (cache && key !== undefined && diagnostics.length === 0) {
+  if (cache && key !== undefined && cappedDiagnostics.length === 0) {
     cache.entry = { key, tables };
   }
   return {
@@ -386,16 +363,11 @@ function retargetRuntimeDiagnostic(
 }
 
 function runtimeLexerSpecs(
-  analyzed: AnalyzedGrammar,
+  tokens: readonly AnalyzedToken[],
+  literals: readonly AnalyzedLiteral[],
 ): LexerRegexSpec[] {
   const specs: LexerRegexSpec[] = [];
-  for (const token of analyzed.tokens) {
-    if (
-      token.kind !== "skip" &&
-      !analyzed.reachableTokens.has(token.id)
-    ) {
-      continue;
-    }
+  for (const token of tokens) {
     specs.push({
       ast: token.pattern,
       type: "named",
@@ -404,8 +376,7 @@ function runtimeLexerSpecs(
       contextual: token.kind === "contextual",
     });
   }
-  for (const literal of analyzed.literals) {
-    if (!analyzed.reachableLiterals.has(literal.id)) continue;
+  for (const literal of literals) {
     specs.push({
       ast: literalAst(literal.value),
       type: "literal",
@@ -418,11 +389,10 @@ function runtimeLexerSpecs(
 }
 
 function analyzeRuntimeRegexes(
-  analyzed: AnalyzedGrammar,
+  tokens: readonly AnalyzedToken[],
   limits: RegexCompilerLimits,
-  config: RuntimeParserTargetConfig,
-): RuntimeRegexAnalysis {
-  const diagnostics: Diagnostic[] = [];
+  diagnostics: PlanningDiagnostics,
+) {
   const dfaByTokenId = new Map<number, Dfa>();
   const trailingContextByTokenId = new Map<
     number,
@@ -432,66 +402,35 @@ function analyzeRuntimeRegexes(
   let regexNfaStates = 0;
   let regexDfaStates = 0;
   let regexDfaTransitions = 0;
-  for (const token of analyzed.tokens) {
-    if (token.kind !== "skip" && !analyzed.reachableTokens.has(token.id)) {
-      continue;
-    }
+  function compile(ast: RegexAst): Dfa {
+    regexAstNodes += enforceRegexAstNodeLimit(ast, limits);
+    const nfa = buildRegexNfa(ast, 0, limits);
+    regexNfaStates += nfa.states.length;
+    const dfa = buildDfa(nfa, undefined, limits);
+    regexDfaStates += dfa.states.length;
+    regexDfaTransitions += countDfaTransitions(dfa);
+    return dfa;
+  }
+  for (const token of tokens) {
     try {
-      const patterns: {
-        readonly role: "token" | "followedBy" | "notFollowedBy";
-        readonly ast: RegexAst;
-      }[] = [{ role: "token", ast: token.pattern }];
-      const trailingContext = token.trailingContext;
-      if (trailingContext !== undefined) {
-        if (trailingContext.followedBy !== undefined) {
-          patterns.push({
-            role: "followedBy",
-            ast: trailingContext.followedBy,
-          });
-        }
-        if (trailingContext.notFollowedBy !== undefined) {
-          patterns.push({
-            role: "notFollowedBy",
-            ast: trailingContext.notFollowedBy,
-          });
-        }
-      }
-      let followedBy: Dfa | undefined;
-      let notFollowedBy: Dfa | undefined;
-      for (const pattern of patterns) {
-        regexAstNodes += enforceRegexAstNodeLimit(pattern.ast, limits);
-        const nfa = buildRegexNfa(pattern.ast, 0, limits);
-        regexNfaStates += nfa.states.length;
-        const dfa = buildDfa(nfa, undefined, limits);
-        regexDfaStates += dfa.states.length;
-        regexDfaTransitions += countDfaTransitions(dfa);
-        if (pattern.role === "token") {
-          dfaByTokenId.set(token.id, dfa);
-        } else if (pattern.role === "followedBy") {
-          followedBy = dfa;
-        } else {
-          notFollowedBy = dfa;
-        }
-      }
-      if (trailingContext !== undefined) {
+      dfaByTokenId.set(token.id, compile(token.pattern));
+      if (token.trailingContext !== undefined) {
+        const { followedBy, followedByEof, notFollowedBy, excludedWords } =
+          token.trailingContext;
         trailingContextByTokenId.set(token.id, {
-          followedBy,
-          followedByEof: trailingContext.followedByEof,
-          notFollowedBy,
-          excludedWords: trailingContext.excludedWords,
+          followedBy: followedBy && compile(followedBy),
+          followedByEof,
+          notFollowedBy: notFollowedBy && compile(notFollowedBy),
+          excludedWords,
         });
       }
     } catch (error) {
-      const diagnostic = regexLimitDiagnostic(error, config, token.span);
-      if (diagnostic) {
-        diagnostics.push(diagnostic);
-        continue;
-      }
-      throw error;
+      diagnostics.push(
+        regexLimitDiagnostic(error, diagnostics.config, token.span),
+      );
     }
   }
   return {
-    diagnostics,
     dfaByTokenId,
     trailingContextByTokenId,
     stats: {
@@ -503,141 +442,149 @@ function analyzeRuntimeRegexes(
   };
 }
 
+// Every product state visited by an overlap or coverage check is a
+// projection of a reachable combined DFA state before minimization. A
+// smaller overlap budget still needs the individual searches to preserve
+// the exact point where the limit is reached.
+function lexerMatches(
+  tokens: readonly AnalyzedToken[],
+  dfa: Dfa,
+  useCombined: boolean,
+) {
+  let first = tokens[0];
+  for (const token of tokens) {
+    if (compareNamedTokenToToken(token, first) < 0) first = token;
+  }
+  if (!useCombined || !tokens.length) return { first };
+  const selected = new Uint8Array(tokens.length);
+  const low = new Uint32Array(tokens.length).fill(tokens.length);
+  const high = new Uint32Array(tokens.length);
+  for (const { accepts, selectedAccept } of dfa.states) {
+    if (selectedAccept !== null && selectedAccept < tokens.length) {
+      selected[selectedAccept] = 1;
+    }
+    // Accepts are sorted by specification index, with all literals last.
+    // Bound the possible partners of each left token. A shared
+    // identifier pattern can precede or follow thousands of keywords.
+    let next = -1;
+    let last = -1;
+    for (let i = accepts.length - 1; i >= 0; i--) {
+      const index = accepts[i];
+      if (index >= tokens.length || tokens[index].kind === "contextual") {
+        continue;
+      }
+      if (next === -1) {
+        last = index;
+      } else {
+        low[index] = Math.min(low[index], next);
+        high[index] = Math.max(high[index], last + 1);
+      }
+      next = index;
+    }
+  }
+  return { first, selected, overlaps: { low, high } };
+}
+
 function runtimeTokenOverlapDiagnostics(
-  analyzed: AnalyzedGrammar,
+  diagnostics: PlanningDiagnostics,
+  tokens: readonly AnalyzedToken[],
+  overlaps: ReturnType<typeof lexerMatches>["overlaps"],
   dfaByTokenId: ReadonlyMap<number, Dfa>,
   limits: RegexCompilerLimits,
   overlapBudget: ReturnType<typeof createOverlapPairBudget>,
-  config: RuntimeParserTargetConfig,
   terminalIndex: RuntimeTerminals,
   lr: ParserContext | undefined,
-): Diagnostic[] {
-  const tokens = analyzed.tokens.filter((token) =>
-    token.kind === "skip" ||
-    analyzed.reachableTokens.has(token.id)
-  );
-  const diagnostics: Diagnostic[] = [];
+): void {
+  const { config } = diagnostics;
   for (let leftIndex = 0; leftIndex < tokens.length; leftIndex++) {
-    for (
-      let rightIndex = leftIndex + 1;
-      rightIndex < tokens.length;
-      rightIndex++
-    ) {
-      const left = tokens[leftIndex];
+    // All pairs count against the budget, even ones proven disjoint.
+    let start = leftIndex + 1;
+    const stop = start + overlapBudget.take(tokens.length - start);
+    let end = stop;
+    if (overlaps) {
+      start = overlaps.low[leftIndex];
+      end = Math.min(end, overlaps.high[leftIndex]);
+    }
+    const left = tokens[leftIndex];
+    const leftDfa = dfaByTokenId.get(left.id);
+    if (!leftDfa) throw new Error("Missing token DFA for " + left.name);
+    for (let rightIndex = start; rightIndex < end; rightIndex++) {
       const right = tokens[rightIndex];
-      const budgetDiagnostic = overlapBudget.consume(right.span);
-      if (budgetDiagnostic) {
-        return [...diagnostics, budgetDiagnostic];
-      }
-      const leftDfa = dfaByTokenId.get(left.id);
+      if (overlaps && right.kind === "contextual") continue;
       const rightDfa = dfaByTokenId.get(right.id);
-      if (!leftDfa || !rightDfa) continue;
+      if (!rightDfa) throw new Error("Missing token DFA for " + right.name);
       let witness: string | null;
       try {
         witness = dfaOverlapWitness(leftDfa, rightDfa, limits);
       } catch (error) {
-        const diagnostic = regexLimitDiagnostic(error, config, right.span);
-        if (diagnostic) {
-          diagnostics.push(diagnostic);
-          continue;
-        }
-        throw error;
+        diagnostics.push(regexLimitDiagnostic(error, config, right.span));
+        continue;
       }
       if (!witness) continue;
       if (left.kind === "contextual" || right.kind === "contextual") {
         continue;
       }
-      const selected = selectNamedToken(left, right);
+      if (diagnostics.omit()) continue;
+      let selected = right;
+      if (compareNamedTokenToToken(left, right) < 0) selected = left;
       let shadowed = left;
       if (selected === left) shadowed = right;
       const skipOnly = left.kind === "skip" && right.kind === "skip";
       const mainTokenOnly = left.kind !== "skip" && right.kind !== "skip";
-      let tokenContext = { distinguishable: false };
-      if (mainTokenOnly && lr !== undefined) {
-        tokenContext = tokenOverlapContext(left, right, terminalIndex, lr);
-      }
+      const distinguishable = mainTokenOnly &&
+        terminalsAreContextuallyDistinguishable(
+          terminalIndex.byTokenId.get(left.id),
+          terminalIndex.byTokenId.get(right.id),
+          lr,
+        );
+      const overlap = `${tokenLabel(left)} and ${
+        tokenLabel(right)
+      } can both match ${JSON.stringify(witness)}.`;
+      const selection = `${tokenLabel(selected)} before ${
+        tokenLabel(shadowed)
+      }`;
+      const related = overlapRelated(left, right);
       if (left.priority !== right.priority) {
+        let span = shadowed.span;
+        let severity: "error" | "warning" = "warning";
+        let reason: string;
         if (skipOnly) {
-          diagnostics.push(targetDiagnostic(
-            config,
-            "LEXER_TOKEN_OVERLAP",
-            "warning",
-            `${tokenLabel(left)} and ${tokenLabel(right)} can both match ${
-              JSON.stringify(witness)
-            }. Priority ${selected.priority} selects ${
-              tokenLabel(selected)
-            } before ${tokenLabel(shadowed)} for this trivia input.`,
-            { span: shadowed.span, related: overlapRelated(left, right) },
-          ));
-          continue;
-        }
-        if (selected.kind === "skip") {
-          diagnostics.push(targetDiagnostic(
-            config,
-            "LEXER_TOKEN_OVERLAP",
-            "error",
-            `${tokenLabel(left)} and ${tokenLabel(right)} can both match ${
-              JSON.stringify(witness)
-            }. Priority ${selected.priority} selects ${
-              tokenLabel(selected)
-            } before ${tokenLabel(shadowed)}, so ${
-              tokenLabel(shadowed)
-            } cannot reach the parser for this input.`,
-            { span: selected.span, related: overlapRelated(left, right) },
-          ));
-          continue;
-        }
-        if (shadowed.kind === "skip") {
-          diagnostics.push(targetDiagnostic(
-            config,
-            "LEXER_TOKEN_OVERLAP",
-            "warning",
-            `${tokenLabel(left)} and ${tokenLabel(right)} can both match ${
-              JSON.stringify(witness)
-            }. Priority ${selected.priority} selects ${
-              tokenLabel(selected)
-            } before ${
-              tokenLabel(shadowed)
-            }; the parser token remains reachable, but this input is not trivia for the ${config.label}.`,
-            { span: shadowed.span, related: overlapRelated(left, right) },
-          ));
-          continue;
-        }
-        let contextMessage =
-          "The lexer priority is the only distinction for this witness.";
-        if (lr !== undefined && tokenContext.distinguishable) {
-          contextMessage = `Contextual parse() can still select ${
+          reason = " for this trivia input.";
+        } else if (selected.kind === "skip") {
+          severity = "error";
+          span = selected.span;
+          reason = `, so ${
             tokenLabel(shadowed)
-          } when the LR parser state expects it separately.`;
-        } else if (lr !== undefined) {
-          contextMessage =
-            "The LR table has no state pair that expects these tokens separately; the explicit priority is the only portable distinction for this witness.";
+          } cannot reach the parser for this input.`;
+        } else if (shadowed.kind === "skip") {
+          reason =
+            `; the parser token remains reachable, but this input is not trivia for the ${config.label}.`;
+        } else {
+          let context =
+            "The lexer priority is the only distinction for this witness.";
+          if (distinguishable) {
+            context = `Contextual parse() can still select ${
+              tokenLabel(shadowed)
+            } when the LR parser state expects it separately.`;
+          } else if (lr) {
+            context =
+              "The LR table has no state pair that expects these tokens separately; the explicit priority is the only portable distinction for this witness.";
+          }
+          reason = " with standalone lex(). " + context;
         }
         diagnostics.push(targetDiagnostic(
           config,
           "LEXER_TOKEN_OVERLAP",
-          "warning",
-          `${tokenLabel(left)} and ${tokenLabel(right)} can both match ${
-            JSON.stringify(witness)
-          }. Priority ${selected.priority} selects ${
-            tokenLabel(selected)
-          } before ${
-            tokenLabel(shadowed)
-          } with standalone lex(). ${contextMessage}`,
-          { span: shadowed.span, related: overlapRelated(left, right) },
+          severity,
+          `${overlap} Priority ${selected.priority} selects ${selection}${reason}`,
+          { span, related },
         ));
         continue;
       }
-      let severity: "error" | "warning";
-      if (
-        skipOnly || (mainTokenOnly && tokenContext.distinguishable)
-      ) {
-        severity = "warning";
-      } else {
-        severity = "error";
-      }
+      let severity: "error" | "warning" = "error";
+      if (skipOnly || distinguishable) severity = "warning";
       let selectionReason = "";
-      if (mainTokenOnly && lr !== undefined && tokenContext.distinguishable) {
+      if (distinguishable) {
         selectionReason =
           "; contextual parse() may choose another main token when the parser state expects it separately";
       } else if (mainTokenOnly && lr !== undefined) {
@@ -651,82 +598,95 @@ function runtimeTokenOverlapDiagnostics(
         config,
         "LEXER_TOKEN_OVERLAP",
         severity,
-        `${tokenLabel(left)} and ${tokenLabel(right)} can both match ${
-          JSON.stringify(witness)
-        }. The standalone lexer would select ${tokenLabel(selected)} before ${
-          tokenLabel(shadowed)
-        } for this input by declaration order${selectionReason}.`,
-        { span: right.span, related: overlapRelated(left, right) },
+        `${overlap} The standalone lexer would select ${selection} for this input by declaration order${selectionReason}.`,
+        { span: right.span, related },
       ));
     }
+    if (stop < tokens.length) {
+      diagnostics.push(overlapBudget.reject(tokens[stop].span));
+      return;
+    }
   }
-  return diagnostics;
-}
-
-interface ShadowingCandidate {
-  readonly label: string;
-  readonly dfa: Dfa;
-  readonly terminalId: number | null;
-  readonly span: NonNullable<Diagnostic["span"]>;
 }
 
 function runtimeShadowedTokenDiagnostics(
-  analyzed: AnalyzedGrammar,
+  diagnostics: PlanningDiagnostics,
+  tokens: readonly AnalyzedToken[],
+  { literals, dfaByLiteralId }: ReturnType<typeof analyzeRuntimeLiterals>,
+  { first, selected }: ReturnType<typeof lexerMatches>,
+  skip: boolean,
   dfaByTokenId: ReadonlyMap<number, Dfa>,
-  dfaByLiteralId: ReadonlyMap<number, Dfa>,
   limits: RegexCompilerLimits,
-  config: RuntimeParserTargetConfig,
   terminalIndex: RuntimeTerminals,
   lr: ParserContext | undefined,
-): { diagnostics: Diagnostic[]; analyses: number } {
-  const diagnostics: Diagnostic[] = [];
+): number {
+  const { config } = diagnostics;
   let analyses = 0;
-  for (const token of analyzed.tokens) {
-    if (
-      token.kind === "skip" || token.kind === "contextual" ||
-      !analyzed.reachableTokens.has(token.id)
-    ) {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.kind === "contextual" || (token.kind === "skip") !== skip) {
       continue;
     }
-    const tokenDfa = dfaByTokenId.get(token.id);
-    if (!tokenDfa) continue;
-    const tokenTerminal = terminalIdForToken(terminalIndex, token.id);
-    const candidates = coveringCandidatesForToken(
-      analyzed,
-      dfaByTokenId,
-      dfaByLiteralId,
-      terminalIndex,
-      token,
+    if (token === first && (token.priority > 0 || !literals.length)) {
+      continue;
+    }
+    analyses++;
+    if (selected && selected[i]) continue;
+    const candidates: (AnalyzedToken | AnalyzedLiteral)[] = tokens.filter(
+      (other) => compareNamedTokenToToken(other, token) < 0,
     );
-    if (candidates.length === 0) continue;
-    let uncovered: string | null;
-    try {
-      analyses++;
-      uncovered = dfaUncoveredWitness(
-        tokenDfa,
-        candidates.map((candidate) => candidate.dfa),
-        limits,
-      );
-    } catch (error) {
-      const diagnostic = regexLimitDiagnostic(error, config, token.span);
-      if (diagnostic) {
-        diagnostics.push(diagnostic);
+    if (token.priority <= 0) {
+      for (const literal of literals) candidates.push(literal);
+    }
+    if (!selected) {
+      const tokenDfa = dfaByTokenId.get(token.id);
+      if (!tokenDfa) throw new Error("Missing token DFA for " + token.name);
+      const covering = candidates.map((candidate) => {
+        let dfa;
+        if ("kind" in candidate) dfa = dfaByTokenId.get(candidate.id);
+        else dfa = dfaByLiteralId.get(candidate.id);
+        if (!dfa) {
+          throw new Error("Missing covering DFA for candidate " + candidate.id);
+        }
+        return dfa;
+      });
+      try {
+        if (dfaUncoveredWitness(tokenDfa, covering, limits) !== null) continue;
+      } catch (error) {
+        diagnostics.push(regexLimitDiagnostic(error, config, token.span));
         continue;
       }
-      throw error;
     }
-    if (uncovered !== null) continue;
-    let contextual = false;
-    if (lr !== undefined && tokenTerminal !== null) {
-      contextual = candidates.some((candidate) =>
-        candidate.terminalId !== null &&
-        terminalsAreContextuallyDistinguishable(
-          tokenTerminal,
-          candidate.terminalId,
-          lr,
-        )
+    const related = candidates.slice(0, 5).map((candidate) => {
+      let label;
+      if ("kind" in candidate) label = tokenLabel(candidate);
+      else label = `literal ${JSON.stringify(candidate.value)}`;
+      return { message: `Covering candidate: ${label}`, span: candidate.span };
+    });
+    if (skip) {
+      diagnostics.push(targetDiagnostic(
+        config,
+        "UNUSED_SKIP_DECLARATION",
+        "warning",
+        `${
+          tokenLabel(token)
+        } is completely shadowed by higher-precedence lexer candidates and is never emitted as ${config.label} trivia.`,
+        { span: token.span, related },
+      ));
+      continue;
+    }
+    const tokenTerminal = terminalIndex.byTokenId.get(token.id);
+    const contextual = lr && candidates.some((candidate) => {
+      let terminal;
+      if ("kind" in candidate) {
+        terminal = terminalIndex.byTokenId.get(candidate.id);
+      } else terminal = terminalIndex.byLiteralId.get(candidate.id);
+      return terminalsAreContextuallyDistinguishable(
+        tokenTerminal,
+        terminal,
+        lr,
       );
-    }
+    });
     let recoveryMessage =
       " The standalone lexer cannot recover it from the covering candidates.";
     if (contextual) {
@@ -743,175 +703,56 @@ function runtimeShadowedTokenDiagnostics(
       `${
         tokenLabel(token)
       } is completely shadowed by higher-precedence lexer candidates under standalone lex() and cannot be emitted globally.${recoveryMessage}`,
-      {
-        span: token.span,
-        related: candidates.slice(0, 5).map((candidate) => ({
-          message: `Covering candidate: ${candidate.label}`,
-          span: candidate.span,
-        })),
-      },
+      { span: token.span, related },
     ));
   }
-  return { diagnostics, analyses };
+  return analyses;
 }
 
-function buildReachableLiteralDfas(
+function analyzeRuntimeLiterals(
+  diagnostics: PlanningDiagnostics,
   analyzed: AnalyzedGrammar,
   limits: RegexCompilerLimits,
-  config: RuntimeParserTargetConfig,
-): {
-  diagnostics: readonly Diagnostic[];
-  dfaByLiteralId: ReadonlyMap<number, Dfa>;
-} {
-  const diagnostics: Diagnostic[] = [];
+  useCombined: boolean,
+) {
+  const { config } = diagnostics;
+  const failures: Diagnostic[] = [];
+  const literals: AnalyzedLiteral[] = [];
   const dfaByLiteralId = new Map<number, Dfa>();
   for (const literal of analyzed.literals) {
     if (!analyzed.reachableLiterals.has(literal.id)) continue;
+    if (literal.value.length === 0) {
+      diagnostics.push(targetDiagnostic(
+        config,
+        "LEXER_GENERATION_ERROR",
+        "error",
+        `The ${config.label} target cannot generate a zero-length literal token.`,
+        { span: literal.span },
+      ));
+    }
     try {
-      dfaByLiteralId.set(
-        literal.id,
-        buildLiteralDfa(literal.value, limits),
-      );
-    } catch (error) {
-      const diagnostic = regexLimitDiagnostic(error, config, literal.span);
-      if (diagnostic) {
-        diagnostics.push(diagnostic);
-        continue;
+      if (useCombined) {
+        literalDfaStateCount(literal.value, limits);
+      } else {
+        dfaByLiteralId.set(literal.id, buildLiteralDfa(literal.value, limits));
       }
-      throw error;
-    }
-  }
-  return { diagnostics, dfaByLiteralId };
-}
-
-function coveringCandidatesForToken(
-  analyzed: AnalyzedGrammar,
-  dfaByTokenId: ReadonlyMap<number, Dfa>,
-  dfaByLiteralId: ReadonlyMap<number, Dfa>,
-  terminalIndex: RuntimeTerminals,
-  token: AnalyzedGrammar["tokens"][number],
-): ShadowingCandidate[] {
-  const candidates: ShadowingCandidate[] = [];
-  for (const other of analyzed.tokens) {
-    if (other.id === token.id) continue;
-    if (
-      other.kind !== "skip" &&
-      !analyzed.reachableTokens.has(other.id)
-    ) {
-      continue;
-    }
-    if (compareNamedTokenToToken(other, token) >= 0) continue;
-    const dfa = dfaByTokenId.get(other.id);
-    if (!dfa) continue;
-    let terminalId: number | null = null;
-    if (other.kind !== "skip") {
-      terminalId = terminalIdForToken(terminalIndex, other.id);
-    }
-    candidates.push({
-      label: tokenLabel(other),
-      dfa,
-      terminalId,
-      span: other.span,
-    });
-  }
-  for (const literal of analyzed.literals) {
-    if (!analyzed.reachableLiterals.has(literal.id)) continue;
-    if (compareLiteralToToken(literal, token) >= 0) continue;
-    const dfa = dfaByLiteralId.get(literal.id);
-    if (!dfa) continue;
-    candidates.push({
-      label: `literal ${JSON.stringify(literal.value)}`,
-      dfa,
-      terminalId: terminalIdForLiteral(terminalIndex, literal.id),
-      span: literal.span,
-    });
-  }
-  return candidates;
-}
-
-function runtimeUnusedSkipDiagnostics(
-  analyzed: AnalyzedGrammar,
-  dfaByTokenId: ReadonlyMap<number, Dfa>,
-  dfaByLiteralId: ReadonlyMap<number, Dfa>,
-  limits: RegexCompilerLimits,
-  config: RuntimeParserTargetConfig,
-  terminalIndex: RuntimeTerminals,
-): { diagnostics: Diagnostic[]; analyses: number } {
-  const diagnostics: Diagnostic[] = [];
-  let analyses = 0;
-  for (const skip of analyzed.tokens) {
-    if (skip.kind !== "skip") continue;
-    const skipDfa = dfaByTokenId.get(skip.id);
-    if (!skipDfa) continue;
-    const candidates = coveringCandidatesForToken(
-      analyzed,
-      dfaByTokenId,
-      dfaByLiteralId,
-      terminalIndex,
-      skip,
-    );
-    if (candidates.length === 0) continue;
-    let uncovered: string | null;
-    try {
-      analyses++;
-      uncovered = dfaUncoveredWitness(
-        skipDfa,
-        candidates.map((candidate) => candidate.dfa),
-        limits,
-      );
+      literals.push(literal);
     } catch (error) {
-      const diagnostic = regexLimitDiagnostic(error, config, skip.span);
-      if (diagnostic) {
-        diagnostics.push(diagnostic);
-        continue;
-      }
-      throw error;
+      failures.push(regexLimitDiagnostic(error, config, literal.span));
     }
-    if (uncovered !== null) continue;
-    diagnostics.push(targetDiagnostic(
-      config,
-      "UNUSED_SKIP_DECLARATION",
-      "warning",
-      `${
-        tokenLabel(skip)
-      } is completely shadowed by higher-precedence lexer candidates and is never emitted as ${config.label} trivia.`,
-      {
-        span: skip.span,
-        related: candidates.slice(0, 5).map((candidate) => ({
-          message: `Covering candidate: ${candidate.label}`,
-          span: candidate.span,
-        })),
-      },
-    ));
   }
-  return { diagnostics, analyses };
-}
-
-function tokenOverlapContext(
-  left: AnalyzedGrammar["tokens"][number],
-  right: AnalyzedGrammar["tokens"][number],
-  terminalIndex: RuntimeTerminals,
-  lr: ParserContext,
-): { readonly distinguishable: boolean } {
-  const leftTerminal = terminalIdForToken(terminalIndex, left.id);
-  const rightTerminal = terminalIdForToken(terminalIndex, right.id);
-  if (leftTerminal === null || rightTerminal === null) {
-    return { distinguishable: false };
-  }
-  return {
-    distinguishable: terminalsAreContextuallyDistinguishable(
-      leftTerminal,
-      rightTerminal,
-      lr,
-    ),
-  };
+  for (const failure of failures) diagnostics.push(failure);
+  return { literals, dfaByLiteralId };
 }
 
 function terminalsAreContextuallyDistinguishable(
-  leftTerminal: number,
-  rightTerminal: number,
-  lr: ParserContext,
+  leftTerminal: number | undefined,
+  rightTerminal: number | undefined,
+  lr: ParserContext | undefined,
 ): boolean {
+  if (leftTerminal === undefined || rightTerminal === undefined || !lr) {
+    return false;
+  }
   let leftOnly = false;
   let rightOnly = false;
   for (const row of lr.actions.values()) {
@@ -924,101 +765,42 @@ function terminalsAreContextuallyDistinguishable(
   return false;
 }
 
-function terminalIdForToken(
-  terminalIndex: RuntimeTerminals,
-  tokenId: number,
-): number | null {
-  const found = terminalIndex.byTokenId.get(tokenId);
-  if (found === undefined) {
-    return null;
-  }
-  return found;
-}
-
-function terminalIdForLiteral(
-  terminalIndex: RuntimeTerminals,
-  literalId: number,
-): number | null {
-  const found = terminalIndex.byLiteralId.get(literalId);
-  if (found === undefined) {
-    return null;
-  }
-  return found;
-}
-
-function runtimeLiteralDiagnostics(
-  analyzed: AnalyzedGrammar,
-  config: RuntimeParserTargetConfig,
-): Diagnostic[] {
-  return analyzed.literals
-    .filter((literal) =>
-      analyzed.reachableLiterals.has(literal.id) && literal.value.length === 0
-    )
-    .map((literal): Diagnostic =>
-      targetDiagnostic(
-        config,
-        "LEXER_GENERATION_ERROR",
-        "error",
-        `The ${config.label} target cannot generate a zero-length literal token.`,
-        { span: literal.span },
-      )
-    );
-}
-
 function runtimeLiteralOverlapDiagnostics(
-  analyzed: AnalyzedGrammar,
+  diagnostics: PlanningDiagnostics,
+  tokens: readonly AnalyzedToken[],
+  literals: readonly AnalyzedLiteral[],
   dfaByTokenId: ReadonlyMap<number, Dfa>,
-  dfaByLiteralId: ReadonlyMap<number, Dfa>,
   limits: RegexCompilerLimits,
   overlapBudget: ReturnType<typeof createOverlapPairBudget>,
-  config: RuntimeParserTargetConfig,
-): Diagnostic[] {
-  const diagnostics: Diagnostic[] = [];
-  const tokens = analyzed.tokens.filter((token) =>
-    token.kind === "skip" ||
-    (token.kind === "token" && token.priority > 0 &&
-      analyzed.reachableTokens.has(token.id))
-  );
-  const literals = analyzed.literals.filter((literal) =>
-    analyzed.reachableLiterals.has(literal.id)
-  );
+): void {
+  const { config } = diagnostics;
   for (const token of tokens) {
+    if (
+      token.kind !== "skip" && (token.kind !== "token" || token.priority <= 0)
+    ) continue;
     const tokenDfa = dfaByTokenId.get(token.id);
     if (!tokenDfa) continue;
     for (const literal of literals) {
-      if (!dfaByLiteralId.has(literal.id)) continue;
-      const budgetDiagnostic = overlapBudget.consume(literal.span);
-      if (budgetDiagnostic) {
-        return [...diagnostics, budgetDiagnostic];
+      if (!overlapBudget.take(1)) {
+        diagnostics.push(overlapBudget.reject(literal.span));
+        return;
       }
       let witness: string | null;
       try {
         witness = dfaMatchesLiteral(tokenDfa, literal.value, limits);
       } catch (error) {
-        const diagnostic = regexLimitDiagnostic(error, config, token.span);
-        if (diagnostic) {
-          diagnostics.push(diagnostic);
-          continue;
-        }
-        throw error;
-      }
-      if (!witness) continue;
-      if (token.kind === "skip") {
-        diagnostics.push(targetDiagnostic(
-          config,
-          "LEXER_TOKEN_OVERLAP",
-          "error",
-          `${tokenLabel(token)} and literal ${
-            JSON.stringify(literal.value)
-          } can both match ${
-            JSON.stringify(witness)
-          }. Trivia cannot overlap a reachable literal because that literal may be skipped before the parser can consume it.`,
-          {
-            span: token.span,
-            related: tokenLiteralOverlapRelated(token, literal),
-          },
-        ));
+        diagnostics.push(regexLimitDiagnostic(error, config, token.span));
         continue;
+      }
+      if (!witness || diagnostics.omit()) continue;
+      let reason: string;
+      if (token.kind === "skip") {
+        reason =
+          "Trivia cannot overlap a reachable literal because that literal may be skipped before the parser can consume it.";
+      } else {
+        reason = `Priority ${token.priority} would select ${
+          tokenLabel(token)
+        } before the literal, making the literal unavailable for this input.`;
       }
       diagnostics.push(targetDiagnostic(
         config,
@@ -1026,11 +808,7 @@ function runtimeLiteralOverlapDiagnostics(
         "error",
         `${tokenLabel(token)} and literal ${
           JSON.stringify(literal.value)
-        } can both match ${
-          JSON.stringify(witness)
-        }. Priority ${token.priority} would select ${
-          tokenLabel(token)
-        } before the literal, making the literal unavailable for this input.`,
+        } can both match ${JSON.stringify(witness)}. ${reason}`,
         {
           span: token.span,
           related: tokenLiteralOverlapRelated(token, literal),
@@ -1038,46 +816,34 @@ function runtimeLiteralOverlapDiagnostics(
       ));
     }
   }
-  return diagnostics;
 }
 
-function runtimeLexerDfaDiagnostics(
-  analyzed: AnalyzedGrammar,
-  options: RuntimeParserPlanningOptions,
+function compileLexer(
+  diagnostics: PlanningDiagnostics,
+  tokens: readonly AnalyzedToken[],
+  literals: readonly AnalyzedLiteral[],
+  { lexerStateLimit: limit = DEFAULT_LEXER_STATE_LIMIT }:
+    RuntimeParserPlanningOptions,
   limits: RegexCompilerLimits,
-  config: RuntimeParserTargetConfig,
-): RuntimeDfaAnalysis {
-  const { lexerStateLimit: limit = DEFAULT_LEXER_STATE_LIMIT } = options;
+) {
+  const { config } = diagnostics;
   let dfa: Dfa;
   try {
-    dfa = buildLexerDfa(runtimeLexerSpecs(analyzed), limits);
+    dfa = buildLexerDfa(runtimeLexerSpecs(tokens, literals), limits);
   } catch (error) {
-    const diagnostic = regexLimitDiagnostic(error, config);
-    if (diagnostic) {
-      return {
-        diagnostics: [diagnostic],
-        stats: {
-          combinedLexerDfaStates: 0,
-          combinedLexerDfaTransitions: 0,
-        },
-      };
-    }
-    throw error;
+    diagnostics.push(regexLimitDiagnostic(error, config));
+    return;
   }
-  const stats = {
-    combinedLexerDfaStates: dfa.states.length,
-    combinedLexerDfaTransitions: countDfaTransitions(dfa),
-  };
-  if (dfa.states.length <= limit) return { diagnostics: [], dfa, stats };
-  return {
-    diagnostics: [targetDiagnostic(
+  if (dfa.states.length > limit) {
+    diagnostics.push(targetDiagnostic(
       config,
       "LEXER_STATE_LIMIT",
       "error",
       `The ${config.label} lexer generated ${dfa.states.length} DFA states, exceeding the configured limit (${limit}).`,
-    )],
-    stats,
-  };
+    ));
+    return;
+  }
+  return { dfa, combinedLexerDfaTransitions: countDfaTransitions(dfa) };
 }
 
 const runtimeLimits: readonly [keyof RuntimeParserPlanningOptions, string][] = [
@@ -1100,9 +866,9 @@ const runtimeLimits: readonly [keyof RuntimeParserPlanningOptions, string][] = [
 
 function runtimeOptionsDiagnostics(
   options: RuntimeParserPlanningOptions,
-  config: RuntimeParserTargetConfig,
-): Diagnostic[] {
-  const diagnostics: Diagnostic[] = [];
+  diagnostics: PlanningDiagnostics,
+): void {
+  const { config } = diagnostics;
   for (const [name, code] of runtimeLimits) {
     const value = options[name];
     if (
@@ -1119,7 +885,6 @@ function runtimeOptionsDiagnostics(
       );
     }
   }
-  return diagnostics;
 }
 
 function createOverlapPairBudget(
@@ -1129,11 +894,12 @@ function createOverlapPairBudget(
   return {
     pairs: 0,
     exhausted: false,
-    consume(span: Diagnostic["span"]): Diagnostic | null {
-      if (limit === undefined || this.pairs < limit) {
-        this.pairs++;
-        return null;
-      }
+    take(count: number) {
+      if (limit !== undefined) count = Math.min(limit - this.pairs, count);
+      this.pairs += count;
+      return count;
+    },
+    reject(span: Diagnostic["span"]): Diagnostic {
       this.exhausted = true;
       return targetDiagnostic(
         config,
@@ -1146,34 +912,51 @@ function createOverlapPairBudget(
   };
 }
 
-function capDiagnostics(
-  diagnostics: readonly Diagnostic[],
-  options: RuntimeParserPlanningOptions,
+function runtimeDiagnostics(
+  { diagnosticLimit: limit }: RuntimeParserPlanningOptions,
   config: RuntimeParserTargetConfig,
-): readonly Diagnostic[] {
-  const limit = options.diagnosticLimit;
-  if (
-    limit === undefined || !Number.isInteger(limit) || limit < 1 ||
-    diagnostics.length <= limit
-  ) return diagnostics;
-  const suppressed = diagnostics.length - limit;
-  let noun = "diagnostics";
-  if (suppressed === 1) noun = "diagnostic";
-  const visible = diagnostics.slice(0, limit);
-  // A warning must never hide the error that prevented plan construction.
-  if (!visible.some(isError)) {
-    const error = diagnostics.find(isError);
-    if (error) visible[limit - 1] = error;
+) {
+  const visible: Diagnostic[] = [];
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+    limit = undefined;
   }
-  return [
-    ...visible,
-    targetDiagnostic(
-      config,
-      "DIAGNOSTIC_LIMIT_REACHED",
-      "warning",
-      `The ${config.label} target suppressed ${suppressed} additional ${noun} after reaching diagnosticLimit (${limit}).`,
-    ),
-  ];
+  return {
+    config,
+    failed: false,
+    suppressed: 0,
+    // Once a full set includes the first error, subsequent overlap
+    // messages can be counted without formatting their witnesses.
+    omit(): boolean {
+      if (!this.failed || !this.suppressed) return false;
+      this.suppressed++;
+      return true;
+    },
+    push(diagnostic: Diagnostic) {
+      const error = isError(diagnostic);
+      if (limit === undefined || visible.length < limit) {
+        visible.push(diagnostic);
+      } else {
+        this.suppressed++;
+        // Keep the first error even if earlier warnings filled the cap.
+        if (error && !this.failed) visible[limit - 1] = diagnostic;
+      }
+      this.failed ||= error;
+    },
+    finish(): Diagnostic[] {
+      if (!this.suppressed) return visible;
+      let noun = "diagnostics";
+      if (this.suppressed === 1) noun = "diagnostic";
+      return [
+        ...visible,
+        targetDiagnostic(
+          config,
+          "DIAGNOSTIC_LIMIT_REACHED",
+          "warning",
+          `The ${config.label} target suppressed ${this.suppressed} additional ${noun} after reaching diagnosticLimit (${limit}).`,
+        ),
+      ];
+    },
+  };
 }
 
 function targetDiagnostic(
@@ -1225,8 +1008,8 @@ function regexLimitDiagnostic(
   error: unknown,
   config: RuntimeParserTargetConfig,
   span?: Diagnostic["span"],
-): Diagnostic | null {
-  if (!(error instanceof RegexResourceLimitError)) return null;
+): Diagnostic {
+  if (!(error instanceof RegexResourceLimitError)) throw error;
   return {
     code: `${config.codePrefix}_${error.code}`,
     severity: "error",
@@ -1245,22 +1028,21 @@ function countDfaTransitions(dfa: Dfa): number {
 
 function literalAst(value: string): RegexAst {
   const items: RegexAst[] = [];
-  for (let index = 0; index < value.length;) {
-    const codePoint = value.codePointAt(index)!;
-    items.push({ kind: "literal", codePoint });
-    index += codePoint > 0xffff ? 2 : 1;
+  for (const char of value) {
+    items.push({ kind: "literal", codePoint: char.codePointAt(0)! });
   }
   if (items.length === 0) return { kind: "empty" };
-  return items.length === 1 ? items[0] : { kind: "sequence", items };
+  if (items.length === 1) return items[0];
+  return { kind: "sequence", items };
 }
 
-function tokenLabel(token: AnalyzedGrammar["tokens"][number]): string {
+function tokenLabel(token: AnalyzedToken): string {
   return `${token.kind} ${token.name}`;
 }
 
 function overlapRelated(
-  left: AnalyzedGrammar["tokens"][number],
-  right: AnalyzedGrammar["tokens"][number],
+  left: AnalyzedToken,
+  right: AnalyzedToken,
 ): NonNullable<Diagnostic["related"]> {
   return [
     { message: `Left declaration: ${tokenLabel(left)}`, span: left.span },
@@ -1269,8 +1051,8 @@ function overlapRelated(
 }
 
 function tokenLiteralOverlapRelated(
-  token: AnalyzedGrammar["tokens"][number],
-  literal: AnalyzedGrammar["literals"][number],
+  token: AnalyzedToken,
+  literal: AnalyzedLiteral,
 ): NonNullable<Diagnostic["related"]> {
   return [
     { message: `Token declaration: ${tokenLabel(token)}`, span: token.span },
@@ -1281,31 +1063,9 @@ function tokenLiteralOverlapRelated(
   ];
 }
 
-function selectNamedToken(
-  left: AnalyzedGrammar["tokens"][number],
-  right: AnalyzedGrammar["tokens"][number],
-): AnalyzedGrammar["tokens"][number] {
-  if (left.kind === "contextual" && right.kind !== "contextual") {
-    return right;
-  }
-  if (right.kind === "contextual" && left.kind !== "contextual") {
-    return left;
-  }
-  if (left.priority !== right.priority) {
-    if (left.priority > right.priority) {
-      return left;
-    }
-    return right;
-  }
-  if (left.declarationOrder < right.declarationOrder) {
-    return left;
-  }
-  return right;
-}
-
 function compareNamedTokenToToken(
-  candidate: AnalyzedGrammar["tokens"][number],
-  token: AnalyzedGrammar["tokens"][number],
+  candidate: AnalyzedToken,
+  token: AnalyzedToken,
 ): number {
   let contextualOrder = 0;
   if (candidate.kind !== token.kind) {
@@ -1318,11 +1078,4 @@ function compareNamedTokenToToken(
   return contextualOrder ||
     token.priority - candidate.priority ||
     candidate.declarationOrder - token.declarationOrder;
-}
-
-function compareLiteralToToken(
-  _literal: AnalyzedGrammar["literals"][number],
-  token: AnalyzedGrammar["tokens"][number],
-): number {
-  return token.priority || -1;
 }

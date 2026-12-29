@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Index Tree-sitter fields and highlight suppressions once. Preserve selector
+  paths in diagnostics and keep capture ordering stable.
+- Use reachable combined lexer states to skip disjoint token comparisons and
+  prove coverage. Preserve tighter search budgets and bound retained diagnostics
+  as they are collected.
+- Apply the grammar depth limit while resolving the first expression tree,
+  including documents created through the public TypeScript API. Reuse
+  expressions that already match the runtime grammar.
 - Index tokens by lexer mode and record rule references while resolving names.
   Run reference-only checks outside the Wasm compiler and sort the finished
   bundle in place.

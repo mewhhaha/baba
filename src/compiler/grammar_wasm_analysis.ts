@@ -3,8 +3,6 @@ import type {
   GrammarDeclaration,
   GrammarDocument,
   GrammarExpression,
-  GrammarRule,
-  GrammarRuleAnnotation,
   GrammarTerminalPattern,
 } from "../ast.ts";
 import {
@@ -48,15 +46,16 @@ export interface AnalyzeGrammarDocumentForWasmOptions {
 interface ConversionContext {
   readonly diagnostics: Diagnostic[];
   readonly regexLimits: RegexCompilerLimits | undefined;
-  readonly expressionDepthLimit: number;
-  expressionDepthLimitReported: boolean;
 }
 
 export function analyzeGrammarDocumentForWasm(
   document: GrammarDocument,
   options: AnalyzeGrammarDocumentForWasmOptions = {},
 ): AnalyzedGrammar {
-  const source = resolveGrammar(document);
+  const {
+    grammarExpressionDepthLimit = DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT,
+  } = options;
+  const source = resolveGrammar(document, grammarExpressionDepthLimit);
   const {
     rootRule: selected,
     reachableRules,
@@ -66,18 +65,32 @@ export function analyzeGrammarDocumentForWasm(
   const { diagnostics, literals } = source;
   collectWasmSubsetDiagnostics(document, source, diagnostics);
 
-  const expressionDepthLimit = selectedExpressionDepthLimit(
-    options.grammarExpressionDepthLimit,
-  );
   const context: ConversionContext = {
     diagnostics,
     regexLimits: options.regexLimits,
-    expressionDepthLimit,
-    expressionDepthLimitReported: false,
   };
-
   const tokens = source.tokens.map((token) => convertToken(context, token));
-  const rules = source.rules.map((rule) => convertRule(context, rule));
+  if (source.depthExceeded) {
+    diagnostics.push({
+      code: "PORTABLE_GRAMMAR_EXPRESSION_DEPTH_LIMIT",
+      severity: "error",
+      message:
+        `Grammar expression depth exceeded the configured limit (${grammarExpressionDepthLimit}).`,
+      span: source.depthExceeded,
+    });
+  }
+  const rules = source.rules.map((rule): AnalyzedRule => {
+    const { id, name, span } = rule;
+    if (usesRuntimeExpressions(source, rule)) {
+      return { id, name, expression: rule.expression, span };
+    }
+    return {
+      id,
+      name,
+      expression: convertExpression(context, rule.expression),
+      span,
+    };
+  });
   const rootRule = selectedRootRule(selected, rules);
   const facts = analyzeRuntimeRules(
     rules,
@@ -87,8 +100,9 @@ export function analyzeGrammarDocumentForWasm(
     diagnostics,
   );
 
+  const { name = source.name } = options;
   return {
-    name: selectedGrammarName(options.name, source.name),
+    name,
     rootRule,
     rules,
     tokens,
@@ -158,122 +172,70 @@ function convertToken(
   };
 }
 
-function convertRule(
-  context: ConversionContext,
+// The resolver already built the exact runtime shape unless a constructor,
+// expression island or non-parser reference needs lowering or a diagnostic.
+function usesRuntimeExpressions(
+  source: AnalyzerContext,
   rule: ResolvedGrammarRule,
-): AnalyzedRule {
-  return {
-    id: rule.id,
-    name: rule.name,
-    expression: convertExpression(context, rule.expression, 1),
-    span: rule.span,
-  };
+): rule is ResolvedGrammarRule & AnalyzedRule {
+  if (source.constructors.length || source.expressionIslands.length) {
+    return false;
+  }
+  for (const reference of source.references[rule.id]) {
+    if (reference.kind === "skip" || reference.kind === "literal") return false;
+  }
+  return true;
 }
 
 function convertExpression(
   context: ConversionContext,
   expression: AnalyzedSourceGrammarExpression,
-  depth: number,
 ): AnalyzedExpression {
-  const id = expression.id;
-  if (depth > context.expressionDepthLimit) {
-    if (!context.expressionDepthLimitReported) {
-      context.diagnostics.push({
-        code: "PORTABLE_GRAMMAR_EXPRESSION_DEPTH_LIMIT",
-        severity: "error",
-        message:
-          `Grammar expression depth exceeded the configured limit (${context.expressionDepthLimit}).`,
-        span: expression.span,
-      });
-      context.expressionDepthLimitReported = true;
-    }
-    return {
-      id,
-      kind: "sequence",
-      items: [],
-      span: expression.span,
-    };
+  switch (expression.kind) {
+    case "literal":
+      return expression;
+    case "ref":
+      return {
+        ...expression,
+        reference: convertReference(context, expression),
+      };
+    case "sequence":
+      return {
+        ...expression,
+        items: expression.items.map((item) => convertExpression(context, item)),
+      };
+    case "choice":
+      return {
+        ...expression,
+        options: expression.options.map((item) =>
+          convertExpression(context, item)
+        ),
+      };
+    case "field":
+    case "optional":
+    case "repeat":
+    case "repeat1":
+      return {
+        ...expression,
+        expression: convertExpression(context, expression.expression),
+      };
+    case "separated":
+      return {
+        ...expression,
+        item: convertExpression(context, expression.item),
+        separator: convertExpression(context, expression.separator),
+      };
+    case "constructor":
+      return convertExpression(context, expression.expression);
+    case "expressionIsland":
+      return convertExpression(context, expression.atom);
   }
-
-  if (expression.kind === "field") {
-    return {
-      id,
-      kind: "field",
-      name: expression.name,
-      expression: convertExpression(context, expression.expression, depth + 1),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "ref") {
-    return {
-      id,
-      kind: "ref",
-      name: expression.name,
-      reference: convertReference(context, expression),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "literal") return expression;
-  if (expression.kind === "sequence") {
-    const items: AnalyzedExpression[] = [];
-    for (const item of expression.items) {
-      items.push(convertExpression(context, item, depth + 1));
-    }
-    return {
-      id,
-      kind: "sequence",
-      items,
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "choice") {
-    const options: AnalyzedExpression[] = [];
-    for (const option of expression.options) {
-      options.push(convertExpression(context, option, depth + 1));
-    }
-    return {
-      id,
-      kind: "choice",
-      options,
-      span: expression.span,
-    };
-  }
-  if (
-    expression.kind === "optional" || expression.kind === "repeat" ||
-    expression.kind === "repeat1"
-  ) {
-    return {
-      id,
-      kind: expression.kind,
-      expression: convertExpression(context, expression.expression, depth + 1),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "separated") {
-    return {
-      id,
-      kind: "separated",
-      item: convertExpression(context, expression.item, depth + 1),
-      separator: convertExpression(context, expression.separator, depth + 1),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "constructor") {
-    return convertExpression(context, expression.expression, depth + 1);
-  }
-  return convertExpression(context, expression.atom, depth + 1);
 }
 
 function convertReference(
   context: ConversionContext,
   expression: Extract<AnalyzedSourceGrammarExpression, { kind: "ref" }>,
 ): ResolvedReference {
-  if (expression.reference.kind === "rule") {
-    return { kind: "rule", ruleId: expression.reference.ruleId };
-  }
-  if (expression.reference.kind === "token") {
-    return { kind: "token", tokenId: expression.reference.tokenId };
-  }
   if (expression.reference.kind === "skip") {
     context.diagnostics.push({
       code: "SKIP_TOKEN_REFERENCE",
@@ -282,7 +244,6 @@ function convertReference(
         `Rule references skip declaration '${expression.name}'. Skip declarations are consumed as trivia and cannot appear in parser rules. Use a token declaration if ${expression.name} must be syntactically significant.`,
       span: expression.span,
     });
-    return { kind: "skip", tokenId: expression.reference.tokenId };
   }
   if (expression.reference.kind === "literal") {
     context.diagnostics.push({
@@ -294,7 +255,7 @@ function convertReference(
     });
     return { kind: "unknown", name: expression.name };
   }
-  return { kind: "unknown", name: expression.name };
+  return expression.reference;
 }
 
 function collectWasmSubsetDiagnostics(
@@ -312,10 +273,25 @@ function collectWasmSubsetDiagnostics(
     });
   }
   const defaultModeId = defaultMode?.id;
+  const checkExpressions = !source.depthExceeded &&
+    (diagnostics.length > 0 || source.constructors.length > 0 ||
+      source.expressionIslands.length > 0);
   for (const declaration of document.declarations) {
-    collectUnsupportedDeclarationDiagnostic(declaration, diagnostics);
-    if (declaration.kind === "rule") {
-      collectRuleSubsetDiagnostics(declaration, diagnostics);
+    if (declaration.kind !== "rule") {
+      collectUnsupportedDeclarationDiagnostic(declaration, diagnostics);
+      continue;
+    }
+    for (const annotation of declaration.annotations) {
+      diagnostics.push({
+        code: "GRAMMAR_UNSUPPORTED_SYNC_ANNOTATION",
+        severity: "error",
+        message:
+          `Rule '${declaration.name}' declares sync recovery, but the current Wasm parser plan does not encode sync sets.`,
+        span: annotation.span,
+      });
+    }
+    if (checkExpressions) {
+      collectExpressionSubsetDiagnostics(declaration.expression, diagnostics);
     }
   }
   for (const token of source.tokens) {
@@ -364,36 +340,6 @@ function collectUnsupportedDeclarationDiagnostic(
       message:
         `Extension for '${declaration.target}' must be composed before Wasm generation.`,
       span: declaration.span,
-    });
-  }
-}
-
-function collectRuleSubsetDiagnostics(
-  rule: GrammarRule,
-  diagnostics: Diagnostic[],
-): void {
-  for (const annotation of rule.annotations) {
-    collectUnsupportedRuleAnnotationDiagnostic(
-      rule.name,
-      annotation,
-      diagnostics,
-    );
-  }
-  collectExpressionSubsetDiagnostics(rule.expression, diagnostics);
-}
-
-function collectUnsupportedRuleAnnotationDiagnostic(
-  ruleName: string,
-  annotation: GrammarRuleAnnotation,
-  diagnostics: Diagnostic[],
-): void {
-  if (annotation.kind === "sync") {
-    diagnostics.push({
-      code: "GRAMMAR_UNSUPPORTED_SYNC_ANNOTATION",
-      severity: "error",
-      message:
-        `Rule '${ruleName}' declares sync recovery, but the current Wasm parser plan does not encode sync sets.`,
-      span: annotation.span,
     });
   }
 }
@@ -500,53 +446,6 @@ function selectedRootRule(
 }
 
 function terminalPatternSource(pattern: GrammarTerminalPattern): string {
-  if (pattern.kind === "regex") {
-    return pattern.pattern;
-  }
-  return escapeRegexLiteral(pattern.value);
-}
-
-function escapeRegexLiteral(value: string): string {
-  let escaped = "";
-  for (const char of value) {
-    if (isRegexSpecialChar(char)) {
-      escaped += "\\";
-    }
-    escaped += char;
-  }
-  return escaped;
-}
-
-function isRegexSpecialChar(char: string): boolean {
-  return char === "\\" ||
-    char === "." ||
-    char === "+" ||
-    char === "*" ||
-    char === "?" ||
-    char === "^" ||
-    char === "$" ||
-    char === "{" ||
-    char === "}" ||
-    char === "(" ||
-    char === ")" ||
-    char === "|" ||
-    char === "[" ||
-    char === "]";
-}
-
-function selectedExpressionDepthLimit(limit: number | undefined): number {
-  if (limit !== undefined) {
-    return limit;
-  }
-  return DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT;
-}
-
-function selectedGrammarName(
-  optionName: string | undefined,
-  analyzedName: string,
-): string {
-  if (optionName !== undefined) {
-    return optionName;
-  }
-  return analyzedName;
+  if (pattern.kind === "regex") return pattern.pattern;
+  return pattern.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

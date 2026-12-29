@@ -209,15 +209,14 @@ function transitionsOverlap(
   left: readonly EncodedTransition[],
   right: readonly EncodedTransition[],
 ): boolean {
-  for (const leftTransition of left) {
-    for (const rightTransition of right) {
-      if (
-        leftTransition.start <= rightTransition.end &&
-        rightTransition.start <= leftTransition.end
-      ) {
-        return true;
-      }
-    }
+  // DFA rows are ordered and disjoint. Only advance a range after the
+  // other row has passed its inclusive end.
+  let i = 0;
+  let j = 0;
+  while (i < left.length && j < right.length) {
+    if (left[i].end < right[j].start) i++;
+    else if (right[j].end < left[i].start) j++;
+    else return true;
   }
   return false;
 }

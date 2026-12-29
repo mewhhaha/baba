@@ -761,10 +761,10 @@ function expect(value: unknown, message: string): asserts value {
   }
 }
 
-export function buildLiteralDfa(
+export function literalDfaStateCount(
   value: string,
-  limits: RegexCompilerLimits = {},
-): Dfa {
+  limits: RegexCompilerLimits,
+): number {
   let count = 0;
   for (const _ of value) count++;
   const nfaStateCount = Math.max(2, count * 2);
@@ -789,6 +789,15 @@ export function buildLiteralDfa(
       limits.dfaStateLimit,
     );
   }
+  return dfaStateCount;
+}
+
+export function buildLiteralDfa(
+  value: string,
+  limits: RegexCompilerLimits = {},
+): Dfa {
+  const dfaStateCount = literalDfaStateCount(value, limits);
+  const count = dfaStateCount - 1;
   const states: DfaState[] = new Array<DfaState>(dfaStateCount);
   if (count === 0) {
     states[0] = {

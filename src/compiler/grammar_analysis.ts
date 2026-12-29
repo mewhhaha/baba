@@ -54,13 +54,18 @@ export interface AnalyzerContext {
   readonly extensions: AnalyzedGrammarExtension[];
   /** Forward edges and terminals in source order, excluding sync annotations. */
   readonly references: GrammarResolvedReference[][];
+  readonly expressionDepthLimit: number;
+  depthExceeded?: SourceSpan;
   nextExpressionId: GrammarExpressionId;
   currentRuleId: GrammarRuleId | undefined;
 }
 
 /** Resolve names and lower expressions once for both planning paths. */
-export function resolveGrammar(grammar: GrammarDocument): AnalyzerContext {
-  const context = createAnalyzerContext(grammar);
+export function resolveGrammar(
+  grammar: GrammarDocument,
+  expressionDepthLimit = Infinity,
+): AnalyzerContext {
+  const context = createAnalyzerContext(grammar, expressionDepthLimit);
   const rules: GrammarRule[] = [];
   const defaultMode = addMode(context, "default", grammar.span);
 
@@ -140,8 +145,12 @@ export function analyzeReachability(
   return { rootRule, reachableRules, reachableTokens, reachableLiterals };
 }
 
-function createAnalyzerContext(grammar: GrammarDocument): AnalyzerContext {
+function createAnalyzerContext(
+  grammar: GrammarDocument,
+  expressionDepthLimit: number,
+): AnalyzerContext {
   return {
+    expressionDepthLimit,
     name: grammarName(grammar),
     extensions: [],
     references: [],
@@ -351,15 +360,22 @@ function isSyncOnlyRule(rule: GrammarRule): boolean {
 function analyzeExpression(
   context: AnalyzerContext,
   expression: GrammarExpression,
+  depth = 1,
 ): AnalyzedGrammarExpression {
   const id = context.nextExpressionId++;
+  if (context.depthExceeded || depth > context.expressionDepthLimit) {
+    // Stop at the first out-of-budget node. The caller reports
+    // the first such span and rejects the grammar before planning.
+    if (!context.depthExceeded) context.depthExceeded = expression.span;
+    return { id, kind: "sequence", items: [], span: expression.span };
+  }
   if (expression.kind === "field") {
     collectField(context, expression.name, expression.span);
     return {
       id,
       kind: "field",
       name: expression.name,
-      expression: analyzeExpression(context, expression.expression),
+      expression: analyzeExpression(context, expression.expression, depth + 1),
       span: expression.span,
     };
   }
@@ -398,7 +414,9 @@ function analyzeExpression(
     return {
       id,
       kind: "sequence",
-      items: expression.items.map((item) => analyzeExpression(context, item)),
+      items: expression.items.map((item) =>
+        analyzeExpression(context, item, depth + 1)
+      ),
       span: expression.span,
     };
   }
@@ -407,32 +425,19 @@ function analyzeExpression(
       id,
       kind: "choice",
       options: expression.options.map((option) =>
-        analyzeExpression(context, option)
+        analyzeExpression(context, option, depth + 1)
       ),
       span: expression.span,
     };
   }
-  if (expression.kind === "optional") {
+  if (
+    expression.kind === "optional" || expression.kind === "repeat" ||
+    expression.kind === "repeat1"
+  ) {
     return {
       id,
-      kind: "optional",
-      expression: analyzeExpression(context, expression.expression),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "repeat") {
-    return {
-      id,
-      kind: "repeat",
-      expression: analyzeExpression(context, expression.expression),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "repeat1") {
-    return {
-      id,
-      kind: "repeat1",
-      expression: analyzeExpression(context, expression.expression),
+      kind: expression.kind,
+      expression: analyzeExpression(context, expression.expression, depth + 1),
       span: expression.span,
     };
   }
@@ -440,13 +445,17 @@ function analyzeExpression(
     return {
       id,
       kind: "separated",
-      item: analyzeExpression(context, expression.item),
-      separator: analyzeExpression(context, expression.separator),
+      item: analyzeExpression(context, expression.item, depth + 1),
+      separator: analyzeExpression(context, expression.separator, depth + 1),
       span: expression.span,
     };
   }
   if (expression.kind === "constructor") {
-    const innerExpression = analyzeExpression(context, expression.expression);
+    const innerExpression = analyzeExpression(
+      context,
+      expression.expression,
+      depth + 1,
+    );
     validateConstructorFields(
       context,
       expression.name,
@@ -468,7 +477,7 @@ function analyzeExpression(
       span: expression.span,
     };
   }
-  const atom = analyzeExpression(context, expression.atom);
+  const atom = analyzeExpression(context, expression.atom, depth + 1);
   validateExpressionOperators(context, expression.operators);
   const islandId: GrammarExpressionIslandId = context.expressionIslands.length;
   let ruleId: GrammarRuleId = -1;

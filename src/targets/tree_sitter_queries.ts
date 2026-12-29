@@ -1,36 +1,16 @@
 import type {
   BabaMetadata,
   GeneratedFile,
-  SourceSpan,
   TreeSitterCaptureMetadata,
   TreeSitterCaptureQueryEntry,
   TreeSitterCaptureSelectorMetadata,
   TreeSitterInjectionQueryEntry,
+  TreeSitterRainbowsMetadata,
 } from "../ast.ts";
 import type { AnalyzedExpression, AnalyzedGrammar } from "../compiler/ir.ts";
 
-interface TreeSitterQueryPlan {
-  readonly name: string;
-  readonly rootRuleName: string;
-  readonly rootRuleSpan: SourceSpan;
-  readonly rules: readonly TreeSitterQueryRulePlan[];
-  readonly tokens: readonly TreeSitterQueryTokenPlan[];
-  readonly reachableRules: ReadonlySet<string>;
-  readonly reachableTokens: ReadonlySet<string>;
-  readonly reachableLiterals: ReadonlySet<string>;
-}
-
-interface TreeSitterQueryRulePlan {
-  readonly name: string;
-  readonly expression: AnalyzedExpression;
-  readonly span: SourceSpan;
-}
-
-interface TreeSitterQueryTokenPlan {
-  readonly name: string;
-  readonly kind: "token" | "skip" | "contextual";
-  readonly span: SourceSpan;
-}
+const BRACKETS = ["(", ")", "[", "]", "{", "}"];
+const DELIMITERS = [",", ";", ":", "."];
 
 const treeSitterQueryOutputs: Array<
   readonly [outputPath: string, queryName: string]
@@ -73,66 +53,23 @@ export function generateAnalyzedTreeSitterQueries(
   analyzed: AnalyzedGrammar,
   metadata: BabaMetadata,
 ): Record<string, string> {
-  const plan = createAnalyzedQueryPlan(analyzed);
-  const queries = metadata.queries;
-  let locals: readonly TreeSitterCaptureQueryEntry[] = [];
-  let folds: readonly TreeSitterCaptureQueryEntry[] = [];
-  let indents: readonly TreeSitterCaptureQueryEntry[] = [];
-  let tags: readonly TreeSitterCaptureQueryEntry[] = [];
-  let textobjects: readonly TreeSitterCaptureQueryEntry[] = [];
-  if (queries !== undefined) {
-    if (queries.locals !== undefined) {
-      locals = queries.locals;
-    }
-    if (queries.folds !== undefined) {
-      folds = queries.folds;
-    }
-    if (queries.indents !== undefined) {
-      indents = queries.indents;
-    }
-    if (queries.tags !== undefined) {
-      tags = queries.tags;
-    }
-    if (queries.textobjects !== undefined) {
-      textobjects = queries.textobjects;
-    }
-  }
-  return {
-    "highlights.scm": generateHighlightsQuery(plan, metadata),
-    "locals.scm": renderCaptureQuery(locals),
-    "folds.scm": renderCaptureQuery(folds),
-    "indents.scm": renderCaptureQuery(indents),
-    "tags.scm": renderCaptureQuery(tags),
-    "textobjects.scm": renderCaptureQuery(textobjects),
-    "rainbows.scm": generateRainbowsQuery(plan, metadata),
-    "injections.scm": generateInjectionsQuery(metadata),
-  };
-}
-
-function createAnalyzedQueryPlan(
-  analyzed: AnalyzedGrammar,
-): TreeSitterQueryPlan {
   const rootRule = analyzed.rules[analyzed.rootRule];
   if (rootRule === undefined) {
     throw new Error("Tree-sitter query generation requires a root rule.");
   }
 
-  const reachableRules = new Set<string>();
   for (const ruleId of analyzed.reachableRules) {
     const rule = analyzed.rules[ruleId];
     if (rule === undefined) {
       throw new Error("Tree-sitter query generation found an unknown rule.");
     }
-    reachableRules.add(rule.name);
   }
 
-  const reachableTokens = new Set<string>();
   for (const tokenId of analyzed.reachableTokens) {
     const token = analyzed.tokens[tokenId];
     if (token === undefined) {
       throw new Error("Tree-sitter query generation found an unknown token.");
     }
-    reachableTokens.add(token.name);
   }
 
   const reachableLiterals = new Set<string>();
@@ -144,90 +81,32 @@ function createAnalyzedQueryPlan(
     reachableLiterals.add(literal.value);
   }
 
+  const queries = metadata.queries;
   return {
-    name: analyzed.name,
-    rootRuleName: rootRule.name,
-    rootRuleSpan: rootRule.span,
-    rules: analyzed.rules.map((rule) => ({
-      name: rule.name,
-      expression: rule.expression,
-      span: rule.span,
-    })),
-    tokens: analyzed.tokens.map((token) => ({
-      name: token.name,
-      kind: token.kind,
-      span: token.span,
-    })),
-    reachableRules,
-    reachableTokens,
-    reachableLiterals,
+    "highlights.scm": generateHighlightsQuery(
+      analyzed,
+      reachableLiterals,
+      metadata,
+    ),
+    "locals.scm": renderCaptureQuery(queries?.locals),
+    "folds.scm": renderCaptureQuery(queries?.folds),
+    "indents.scm": renderCaptureQuery(queries?.indents),
+    "tags.scm": renderCaptureQuery(queries?.tags),
+    "textobjects.scm": renderCaptureQuery(queries?.textobjects),
+    "rainbows.scm": generateRainbowsQuery(reachableLiterals, queries?.rainbows),
+    "injections.scm": generateInjectionsQuery(queries?.injections),
   };
 }
 
-function generateHighlightsQuery(
-  plan: TreeSitterQueryPlan,
-  metadata: BabaMetadata,
-): string {
-  const highlightMetadata = metadata.queries?.highlights;
-  let explicitEntries: TreeSitterCaptureQueryEntry[] = [];
-  let suppress: TreeSitterCaptureSelectorMetadata[] = [];
-  let mode: "rich" | "minimal" = "rich";
-  if (highlightMetadata !== undefined) {
-    explicitEntries = highlightMetadata.entries;
-    if (highlightMetadata.defaults !== undefined) {
-      if (highlightMetadata.defaults.suppress !== undefined) {
-        suppress = highlightMetadata.defaults.suppress;
-      }
-      if (highlightMetadata.defaults.mode !== undefined) {
-        mode = highlightMetadata.defaults.mode;
-      }
-    }
-  }
-
-  const explicit = resolveHighlightCaptureSelectors(explicitEntries, plan);
-  const explicitSelectors = new Set<string>();
-  for (const entry of explicit) {
-    if (isCaptureMetadata(entry)) {
-      explicitSelectors.add(captureSelectorKey(entry));
-    }
-  }
-
-  const lines = [
-    ...renderCaptureQueryEntries(explicit),
-    ...renderCaptureQueryEntries(
-      defaultHighlightQueryEntries(plan, {
-        explicitSelectors,
-        suppress,
-        mode,
-      }),
-    ),
-  ];
-  if (lines.length === 0) {
-    return "";
-  }
-  return `${lines.join("\n")}\n`;
-}
-
 function generateRainbowsQuery(
-  plan: TreeSitterQueryPlan,
-  metadata: BabaMetadata,
+  literals: ReadonlySet<string>,
+  rainbow: TreeSitterRainbowsMetadata = {},
 ): string {
-  const rainbow = metadata.queries?.rainbows;
-  let patterns: readonly string[] = [];
-  let scopes: readonly string[] = [];
-  let brackets = collectDefaultRainbowBrackets(plan);
-  if (rainbow !== undefined) {
-    if (rainbow.patterns !== undefined) {
-      patterns = rainbow.patterns;
-    }
-    if (rainbow.scopes !== undefined) {
-      scopes = rainbow.scopes;
-    }
-    if (rainbow.brackets !== undefined) {
-      brackets = rainbow.brackets;
-    }
-  }
-
+  const {
+    patterns = [],
+    scopes = [],
+    brackets = BRACKETS.filter((token) => literals.has(token)),
+  } = rainbow;
   const lines: string[] = [...patterns];
   if (patterns.length > 0 && (scopes.length > 0 || brackets.length > 0)) {
     lines.push("");
@@ -255,21 +134,16 @@ function generateRainbowsQuery(
   return `${lines.join("\n")}\n`;
 }
 
-function generateInjectionsQuery(metadata: BabaMetadata): string {
-  let injections: readonly TreeSitterInjectionQueryEntry[] = [];
-  if (
-    metadata.queries !== undefined &&
-    metadata.queries.injections !== undefined
-  ) {
-    injections = metadata.queries.injections;
-  }
-  if (injections.length === 0) {
+function generateInjectionsQuery(
+  injections?: readonly TreeSitterInjectionQueryEntry[],
+): string {
+  if (injections === undefined || injections.length === 0) {
     return "";
   }
 
   const blocks: string[] = [];
   for (const injection of injections) {
-    if (isRawQueryEntry(injection)) {
+    if ("pattern" in injection) {
       blocks.push(injection.pattern, "");
       continue;
     }
@@ -282,23 +156,15 @@ function generateInjectionsQuery(metadata: BabaMetadata): string {
   return `${blocks.join("\n").trimEnd()}\n`;
 }
 
-function renderCaptureQuery(captures: readonly TreeSitterCaptureQueryEntry[]) {
-  const lines = renderCaptureQueryEntries(captures);
-  if (lines.length === 0) {
-    return "";
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-function renderCaptureQueryEntries(
-  captures: readonly TreeSitterCaptureQueryEntry[],
-): string[] {
-  return captures.map((capture) => {
-    if (isRawQueryEntry(capture)) {
-      return capture.pattern;
-    }
+function renderCaptureQuery(
+  captures?: readonly TreeSitterCaptureQueryEntry[],
+): string {
+  if (captures === undefined || captures.length === 0) return "";
+  const lines = captures.map((capture) => {
+    if ("pattern" in capture) return capture.pattern;
     return renderCaptureMetadata(capture);
   });
+  return `${lines.join("\n")}\n`;
 }
 
 function renderCaptureMetadata(capture: TreeSitterCaptureMetadata): string {
@@ -324,21 +190,8 @@ function renderCaptureMetadata(capture: TreeSitterCaptureMetadata): string {
 function captureSelectorKey(
   capture: TreeSitterCaptureSelectorMetadata,
 ): string {
-  let child: string;
-  if (capture.node !== undefined) {
-    child = `node:${capture.node}`;
-  } else {
-    child = `literal:${capture.literal}`;
-  }
-  let parent = "parent:*";
-  if (capture.parent !== undefined) {
-    parent = `parent:${capture.parent}`;
-  }
-  let field = "field:*";
-  if (capture.field !== undefined) {
-    field = `field:${capture.field}`;
-  }
-  return [parent, field, child].join("/");
+  const { parent = "*", field = "*" } = capture;
+  return `parent:${parent}/field:${field}/${captureChildSelectorKey(capture)}`;
 }
 
 function captureChildSelectorKey(
@@ -350,683 +203,315 @@ function captureChildSelectorKey(
   return `literal:${capture.literal}`;
 }
 
-function matchesCaptureSelector(
-  selector: TreeSitterCaptureSelectorMetadata,
-  candidate: TreeSitterCaptureSelectorMetadata,
-): boolean {
-  if (
-    captureChildSelectorKey(selector) !== captureChildSelectorKey(candidate)
-  ) {
-    return false;
+// A suppression matches its child exactly. Omitted parent and field names
+// are wildcards, unlike the exact selectors used for explicit overrides.
+function indexSuppressions(
+  selectors: readonly TreeSitterCaptureSelectorMetadata[] = [],
+) {
+  type Scope = string | undefined;
+  const index = new Map<string, Map<Scope, Set<Scope>>>();
+  for (const selector of selectors) {
+    const key = captureChildSelectorKey(selector);
+    let parents = index.get(key);
+    if (parents === undefined) {
+      parents = new Map();
+      index.set(key, parents);
+    }
+    let fields = parents.get(selector.parent);
+    if (fields === undefined) {
+      fields = new Set();
+      parents.set(selector.parent, fields);
+    }
+    fields.add(selector.field);
   }
-  if (selector.parent !== undefined && selector.parent !== candidate.parent) {
-    return false;
-  }
-  if (selector.field !== undefined && selector.field !== candidate.field) {
-    return false;
-  }
-  return true;
-}
-
-function resolveHighlightCaptureSelectors(
-  captures: readonly TreeSitterCaptureQueryEntry[],
-  plan: TreeSitterQueryPlan,
-): TreeSitterCaptureQueryEntry[] {
-  const anonymousLiterals = collectAnonymousLiteralTerminals(plan);
-  const singleLiteralRules = collectSingleLiteralRules(plan);
-  return captures.map((capture) => {
-    if (isRawQueryEntry(capture)) {
-      return capture;
-    }
-    if (
-      capture.literal === undefined || anonymousLiterals.has(capture.literal)
-    ) {
-      return capture;
-    }
-    const wrapper = singleLiteralRules.get(capture.literal);
-    if (wrapper === undefined) {
-      return capture;
-    }
-    return {
-      parent: capture.parent,
-      field: capture.field,
-      node: wrapper,
-      capture: capture.capture,
-    };
-  });
-}
-
-function isRawQueryEntry(
-  entry: TreeSitterCaptureQueryEntry | TreeSitterInjectionQueryEntry,
-): entry is { pattern: string } {
-  return "pattern" in entry;
-}
-
-function isCaptureMetadata(
-  entry: TreeSitterCaptureQueryEntry,
-): entry is TreeSitterCaptureMetadata {
-  if (isRawQueryEntry(entry)) {
-    return false;
-  }
-  return true;
-}
-
-function defaultHighlightQueryEntries(
-  plan: TreeSitterQueryPlan,
-  options: {
-    explicitSelectors: Set<string>;
-    suppress: TreeSitterCaptureSelectorMetadata[];
-    mode: "rich" | "minimal";
-  },
-): TreeSitterCaptureMetadata[] {
-  const entries: TreeSitterCaptureMetadata[] = [];
-  const seen = new Set<string>();
-  const pushEntry = (entry: TreeSitterCaptureMetadata) => {
-    if (shouldSkipDefaultHighlightEntry(entry, options)) {
-      return;
-    }
-    const key = captureSelectorKey(entry);
-    if (seen.has(key)) {
-      return;
-    }
-    seen.add(key);
-    entries.push(entry);
+  return (entry: TreeSitterCaptureMetadata) => {
+    if (!index.size) return false;
+    const parents = index.get(captureChildSelectorKey(entry));
+    if (!parents) return false;
+    const all = parents.get(undefined);
+    const scoped = parents.get(entry.parent);
+    return Boolean(
+      all?.has(undefined) || all?.has(entry.field) ||
+        scoped?.has(undefined) || scoped?.has(entry.field),
+    );
   };
-
-  if (options.mode === "minimal") {
-    pushMinimalDefaultHighlightEntries(plan, pushEntry);
-  } else {
-    pushRichLiteralDefaultHighlightEntries(plan, pushEntry);
-    pushRichDefaultHighlightEntries(plan, pushEntry);
-  }
-  return entries;
 }
 
-function shouldSkipDefaultHighlightEntry(
-  entry: TreeSitterCaptureMetadata,
-  options: {
-    explicitSelectors: Set<string>;
-    suppress: TreeSitterCaptureSelectorMetadata[];
-  },
-): boolean {
-  if (options.explicitSelectors.has(captureSelectorKey(entry))) {
-    return true;
-  }
-  return options.suppress.some((selector) =>
-    matchesCaptureSelector(selector, entry)
+function generateHighlightsQuery(
+  analyzed: AnalyzedGrammar,
+  literals: ReadonlySet<string>,
+  metadata: BabaMetadata,
+): string {
+  const highlights = metadata.queries?.highlights;
+  const rich = highlights?.defaults?.mode !== "minimal";
+  const suppressed = indexSuppressions(highlights?.defaults?.suppress);
+  const { named, wrappers, keywords, identifiers } = collectHighlights(
+    analyzed,
+    rich,
+    highlights?.entries.some((entry) => "literal" in entry) === true,
   );
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  if (highlights !== undefined) {
+    for (const capture of highlights.entries) {
+      if ("pattern" in capture) {
+        lines.push(capture.pattern);
+        continue;
+      }
+      let entry = capture;
+      if (capture.literal !== undefined) {
+        const wrapper = wrappers.get(capture.literal);
+        if (wrapper !== undefined && wrapper !== null) {
+          entry = {
+            parent: capture.parent,
+            field: capture.field,
+            node: wrapper,
+            capture: capture.capture,
+          };
+        }
+      }
+      seen.add(captureSelectorKey(entry));
+      lines.push(renderCaptureMetadata(entry));
+    }
+  }
+
+  function push(
+    entry: TreeSitterCaptureMetadata,
+    key = captureSelectorKey(entry),
+  ) {
+    if (seen.has(key) || suppressed(entry)) return;
+    seen.add(key);
+    lines.push(renderCaptureMetadata(entry));
+  }
+  for (const literal of [...literals].sort()) {
+    if (named.has(literal)) continue;
+    let capture = "operator";
+    if (isWordLikeLiteral(literal)) {
+      if (rich) continue;
+      capture = "keyword";
+    } else if (BRACKETS.includes(literal)) capture = "punctuation.bracket";
+    else if (DELIMITERS.includes(literal)) capture = "punctuation.delimiter";
+    push({ literal, capture });
+  }
+
+  if (rich) {
+    for (const [key, entry] of sortedCaptures(keywords)) {
+      if (entry.literal !== undefined && !named.has(entry.literal)) {
+        push(entry, key);
+      }
+    }
+    for (const rule of analyzed.rules) {
+      if (!analyzed.reachableRules.has(rule.id)) continue;
+      const capture = namedCapture(rule.name);
+      if (capture !== undefined) push({ node: rule.name, capture });
+    }
+    for (const token of analyzed.tokens) {
+      if (token.kind !== "skip" && !analyzed.reachableTokens.has(token.id)) {
+        continue;
+      }
+      const capture = namedCapture(token.name);
+      if (token.kind === "skip" && capture !== "comment") continue;
+      if (capture !== undefined) push({ node: token.name, capture });
+    }
+    for (const [key, entry] of sortedCaptures(identifiers)) push(entry, key);
+  }
+  if (!lines.length) return "";
+  return `${lines.join("\n")}\n`;
 }
 
-function pushMinimalDefaultHighlightEntries(
-  plan: TreeSitterQueryPlan,
-  push: (entry: TreeSitterCaptureMetadata) => void,
-): void {
-  const terminals = [...plan.reachableLiterals].sort();
-  const namedLiteralTerminals = collectNamedLiteralRuleTerminals(plan);
+type Captures = Map<string, TreeSitterCaptureMetadata>;
 
-  for (const terminal of terminals) {
-    if (namedLiteralTerminals.has(terminal)) {
-      continue;
-    }
-    const capture = defaultLiteralHighlightCapture(terminal);
-    if (capture !== undefined) {
-      push({ literal: terminal, capture });
-    }
-  }
+function sortedCaptures(entries: Captures) {
+  return [...entries].sort(([left], [right]) => left.localeCompare(right));
 }
 
-function pushRichLiteralDefaultHighlightEntries(
-  plan: TreeSitterQueryPlan,
-  push: (entry: TreeSitterCaptureMetadata) => void,
-): void {
-  const namedLiteralTerminals = collectNamedLiteralRuleTerminals(plan);
-  for (const terminal of [...plan.reachableLiterals].sort()) {
-    if (namedLiteralTerminals.has(terminal)) {
-      continue;
-    }
-    const capture = defaultLiteralHighlightCapture(terminal);
-    if (capture === undefined) {
-      continue;
-    }
-    if (isWordLikeLiteral(terminal)) {
-      continue;
-    }
-    push({ literal: terminal, capture });
-  }
+// Gather the different highlight views during one walk. A literal-only
+// choice has named terminals, but only a bare literal rule can wrap a
+// selector. Any anonymous occurrence prevents that wrapper substitution.
+function collectHighlights(
+  analyzed: AnalyzedGrammar,
+  rich: boolean,
+  resolveWrappers: boolean,
+) {
+  const named = new Set<string>();
+  const wrappers = new Map<string, string | null>();
+  const keywords: Captures = new Map();
+  const identifiers: Captures = new Map();
+  const identifierNames = new Map<string, boolean>();
+  const terminals: string[] = [];
+  let literalOnly: boolean;
 
-  for (const entry of inferContextualLiteralHighlightEntries(plan)) {
-    if (
-      entry.literal !== undefined && namedLiteralTerminals.has(entry.literal)
-    ) {
+  for (const rule of analyzed.rules) {
+    if (!analyzed.reachableRules.has(rule.id)) continue;
+    const { name: parent, expression } = rule;
+    if (expression.kind === "literal") {
+      const literal = expression.value;
+      named.add(literal);
+      if (resolveWrappers && wrappers.get(literal) !== null) {
+        wrappers.set(literal, parent);
+      }
       continue;
     }
-    push(entry);
-  }
-}
 
-function defaultLiteralHighlightCapture(literal: string): string | undefined {
-  if (isWordLikeLiteral(literal)) {
-    return "keyword";
+    literalOnly = true;
+    terminals.length = 0;
+    visit(expression, parent);
+    if (literalOnly) {
+      for (const terminal of terminals) named.add(terminal);
+    }
   }
-  const bracketLiterals = new Set(["(", ")", "[", "]", "{", "}"]);
-  const delimiterLiterals = new Set([",", ";", ":", "."]);
-  if (bracketLiterals.has(literal)) {
-    return "punctuation.bracket";
+  return { named, wrappers, keywords, identifiers };
+
+  function visit(
+    node: AnalyzedExpression,
+    parent: string,
+    field?: string,
+  ): void {
+    switch (node.kind) {
+      case "literal": {
+        const literal = node.value;
+        if (resolveWrappers) wrappers.set(literal, null);
+        if (literalOnly) terminals.push(literal);
+        if (rich && isWordLikeLiteral(literal)) {
+          const entry = { parent, field, literal, capture: "keyword" };
+          keywords.set(captureSelectorKey(entry), entry);
+        }
+        return;
+      }
+      case "field":
+        visit(node.expression, parent, node.name);
+        return;
+      case "choice":
+        for (const option of node.options) visit(option, parent, field);
+        return;
+    }
+    literalOnly = false;
+    switch (node.kind) {
+      case "ref": {
+        if (!rich || field === undefined) return;
+        let identifier = identifierNames.get(node.name);
+        if (identifier === undefined) {
+          identifier = nameParts(node.name).some((part) =>
+            IDENTIFIERS.has(part)
+          );
+          identifierNames.set(node.name, identifier);
+        }
+        if (!identifier) return;
+        let capture = fieldCapture(field);
+        if (capture === "name") capture = parentCapture(parent);
+        if (capture !== undefined) {
+          const entry = { parent, field, node: node.name, capture };
+          identifiers.set(captureSelectorKey(entry), entry);
+        }
+        return;
+      }
+      case "sequence":
+        for (const item of node.items) visit(item, parent, field);
+        return;
+      case "optional":
+      case "repeat":
+      case "repeat1":
+        visit(node.expression, parent, field);
+        return;
+      case "separated":
+        visit(node.item, parent, field);
+        visit(node.separator, parent, field);
+        return;
+    }
   }
-  if (delimiterLiterals.has(literal)) {
-    return "punctuation.delimiter";
-  }
-  return "operator";
 }
 
 function isWordLikeLiteral(literal: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(literal);
 }
 
-function inferContextualLiteralHighlightEntries(
-  plan: TreeSitterQueryPlan,
-): TreeSitterCaptureMetadata[] {
-  const entries: TreeSitterCaptureMetadata[] = [];
-  const seen = new Set<string>();
-  const push = (
-    parent: string,
-    field: string | undefined,
-    literal: string,
-    capture: string,
-  ) => {
-    const entry: TreeSitterCaptureMetadata = {
-      parent,
-      field,
-      literal,
-      capture,
-    };
-    const key = captureSelectorKey(entry);
-    if (seen.has(key)) {
-      return;
+const IDENTIFIERS = new Set(["ident", "identifier", "name", "symbol"]);
+const TYPES = [
+  "type",
+  "typename",
+  "class",
+  "struct",
+  "enum",
+  "interface",
+  "trait",
+  "record",
+];
+const MEMBERS = ["field", "member", "property"];
+const VARIABLES = ["variable", "var", "binding", "bind", "parameter", "param"];
+
+// Priority follows row order, independent of the order of words in a name.
+const namedCapture = classifyName([
+  ["comment", "comment"],
+  ["string", "string", "str", "char", "character", "text"],
+  [
+    "number",
+    "number",
+    "numeric",
+    "integer",
+    "int",
+    "float",
+    "double",
+    "decimal",
+    "hex",
+    "octal",
+    "binary",
+  ],
+  [
+    "constant.builtin",
+    "boolean",
+    "bool",
+    "true",
+    "false",
+    "null",
+    "nil",
+    "none",
+    "undefined",
+    "constant",
+    "const",
+  ],
+  ["function.builtin", "intrinsic", "builtin", "builtins"],
+  ["label", "label"],
+  ["variable.other.member", ...MEMBERS],
+  ["type", ...TYPES],
+]);
+
+const fieldCapture = classifyName([
+  ["function.call", "callee", "function", "func", "method"],
+  ["variable.other.member", ...MEMBERS],
+  ["label", "label"],
+  ["type", ...TYPES],
+  ["variable", ...VARIABLES, "target"],
+  ["name", "name", "identifier", "ident"],
+]);
+
+const parentCapture = classifyName([
+  ["function", "function", "fn", "func", "method", "procedure", "proc"],
+  ["type", ...TYPES],
+  ["variable.other.member", ...MEMBERS],
+  ["label", "label"],
+  ["variable", ...VARIABLES, "let"],
+]);
+
+function classifyName(
+  groups: readonly [capture: string, ...words: string[]][],
+) {
+  const ranks = new Map<string, number>();
+  for (const [rank, [, ...words]] of groups.entries()) {
+    for (const word of words) ranks.set(word, rank);
+  }
+  return (name: string): string | undefined => {
+    let best = groups.length;
+    for (const part of nameParts(name)) {
+      const rank = ranks.get(part);
+      if (rank !== undefined && rank < best) best = rank;
     }
-    seen.add(key);
-    entries.push(entry);
+    return groups[best]?.[0];
   };
-
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    collectContextualLiteralHighlightEntries(
-      rule.expression,
-      rule.name,
-      undefined,
-      push,
-    );
-  }
-  return entries.sort((left, right) =>
-    captureSelectorKey(left).localeCompare(captureSelectorKey(right))
-  );
-}
-
-function collectContextualLiteralHighlightEntries(
-  expression: AnalyzedExpression,
-  parent: string,
-  field: string | undefined,
-  push: (
-    parent: string,
-    field: string | undefined,
-    literal: string,
-    capture: string,
-  ) => void,
-): void {
-  if (expression.kind === "field") {
-    collectContextualLiteralHighlightEntries(
-      expression.expression,
-      parent,
-      expression.name,
-      push,
-    );
-    return;
-  }
-  if (expression.kind === "literal") {
-    const capture = defaultLiteralHighlightCapture(expression.value);
-    if (capture !== undefined && isWordLikeLiteral(expression.value)) {
-      push(parent, field, expression.value, capture);
-    }
-    return;
-  }
-  if (expression.kind === "ref") {
-    return;
-  }
-  for (const child of expressionChildren(expression)) {
-    collectContextualLiteralHighlightEntries(child, parent, field, push);
-  }
-}
-
-function pushRichDefaultHighlightEntries(
-  plan: TreeSitterQueryPlan,
-  push: (entry: TreeSitterCaptureMetadata) => void,
-): void {
-  for (const entry of inferNamedHighlightEntries(plan)) {
-    push(entry);
-  }
-  for (const entry of inferContextualIdentifierHighlightEntries(plan)) {
-    push(entry);
-  }
-}
-
-function inferNamedHighlightEntries(
-  plan: TreeSitterQueryPlan,
-): TreeSitterCaptureMetadata[] {
-  const entries: TreeSitterCaptureMetadata[] = [];
-  const pushNode = (node: string, capture: string) => {
-    entries.push({ node, capture });
-  };
-
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    const capture = inferNamedNodeHighlightCapture(rule.name, "rule");
-    if (capture !== undefined) {
-      pushNode(rule.name, capture);
-    }
-  }
-
-  for (const token of plan.tokens) {
-    let reachable = false;
-    if (token.kind === "skip") {
-      reachable = true;
-    } else if (plan.reachableTokens.has(token.name)) {
-      reachable = true;
-    }
-    if (!reachable) {
-      continue;
-    }
-    const capture = inferNamedNodeHighlightCapture(token.name, token.kind);
-    if (capture !== undefined) {
-      pushNode(token.name, capture);
-    }
-  }
-
-  return entries;
-}
-
-function inferNamedNodeHighlightCapture(
-  name: string,
-  kind: "rule" | "token" | "skip" | "contextual",
-): string | undefined {
-  const parts = nameParts(name);
-  if (parts.includes("comment")) {
-    return "comment";
-  }
-  if (kind === "skip") {
-    return undefined;
-  }
-  if (hasAnyPart(parts, ["string", "str", "char", "character", "text"])) {
-    return "string";
-  }
-  if (
-    hasAnyPart(parts, [
-      "number",
-      "numeric",
-      "integer",
-      "int",
-      "float",
-      "double",
-      "decimal",
-      "hex",
-      "octal",
-      "binary",
-    ])
-  ) {
-    return "number";
-  }
-  if (
-    hasAnyPart(parts, [
-      "boolean",
-      "bool",
-      "true",
-      "false",
-      "null",
-      "nil",
-      "none",
-      "undefined",
-      "constant",
-      "const",
-    ])
-  ) {
-    return "constant.builtin";
-  }
-  if (hasAnyPart(parts, ["intrinsic", "builtin", "builtins"])) {
-    return "function.builtin";
-  }
-  if (parts.includes("label")) {
-    return "label";
-  }
-  if (hasAnyPart(parts, ["field", "member", "property"])) {
-    return "variable.other.member";
-  }
-  if (isTypeLikeName(parts)) {
-    return "type";
-  }
-  return undefined;
-}
-
-function inferContextualIdentifierHighlightEntries(
-  plan: TreeSitterQueryPlan,
-): TreeSitterCaptureMetadata[] {
-  const entries: TreeSitterCaptureMetadata[] = [];
-  const seen = new Set<string>();
-  const push = (
-    parent: string,
-    field: string | undefined,
-    selector: TreeSitterCaptureSelectorMetadata,
-    capture: string,
-  ) => {
-    let entry: TreeSitterCaptureMetadata;
-    if (selector.node !== undefined) {
-      entry = { parent, field, node: selector.node, capture };
-    } else {
-      entry = { parent, field, literal: selector.literal, capture };
-    }
-    const key = captureSelectorKey(entry);
-    if (seen.has(key)) {
-      return;
-    }
-    seen.add(key);
-    entries.push(entry);
-  };
-
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    collectContextualIdentifierHighlightEntries(
-      rule.expression,
-      rule.name,
-      undefined,
-      push,
-    );
-  }
-  return entries.sort((left, right) =>
-    captureSelectorKey(left).localeCompare(captureSelectorKey(right))
-  );
-}
-
-function collectContextualIdentifierHighlightEntries(
-  expression: AnalyzedExpression,
-  parent: string,
-  field: string | undefined,
-  push: (
-    parent: string,
-    field: string | undefined,
-    selector: TreeSitterCaptureSelectorMetadata,
-    capture: string,
-  ) => void,
-): void {
-  if (expression.kind === "field") {
-    collectContextualIdentifierHighlightEntries(
-      expression.expression,
-      parent,
-      expression.name,
-      push,
-    );
-    return;
-  }
-  if (expression.kind === "ref") {
-    if (field !== undefined && isIdentifierLikeName(expression.name)) {
-      const capture = inferContextualIdentifierCapture(parent, field);
-      if (capture !== undefined) {
-        push(parent, field, { node: expression.name }, capture);
-      }
-    }
-    return;
-  }
-  if (expression.kind === "literal") {
-    return;
-  }
-  for (const child of expressionChildren(expression)) {
-    collectContextualIdentifierHighlightEntries(child, parent, field, push);
-  }
-}
-
-function inferContextualIdentifierCapture(
-  parent: string,
-  field: string,
-): string | undefined {
-  const parentParts = nameParts(parent);
-  const fieldParts = nameParts(field);
-  if (hasAnyPart(fieldParts, ["callee", "function", "func", "method"])) {
-    return "function.call";
-  }
-  if (hasAnyPart(fieldParts, ["field", "member", "property"])) {
-    return "variable.other.member";
-  }
-  if (fieldParts.includes("label")) {
-    return "label";
-  }
-  if (isTypeLikeName(fieldParts)) {
-    return "type";
-  }
-  if (
-    hasAnyPart(fieldParts, [
-      "variable",
-      "var",
-      "binding",
-      "bind",
-      "target",
-      "parameter",
-      "param",
-    ])
-  ) {
-    return "variable";
-  }
-  if (!hasAnyPart(fieldParts, ["name", "identifier", "ident"])) {
-    return undefined;
-  }
-  if (
-    hasAnyPart(parentParts, [
-      "function",
-      "fn",
-      "func",
-      "method",
-      "procedure",
-      "proc",
-    ])
-  ) {
-    return "function";
-  }
-  if (isTypeLikeName(parentParts)) {
-    return "type";
-  }
-  if (hasAnyPart(parentParts, ["field", "member", "property"])) {
-    return "variable.other.member";
-  }
-  if (parentParts.includes("label")) {
-    return "label";
-  }
-  if (
-    hasAnyPart(parentParts, [
-      "variable",
-      "var",
-      "binding",
-      "bind",
-      "let",
-      "parameter",
-      "param",
-    ])
-  ) {
-    return "variable";
-  }
-  return undefined;
-}
-
-function isIdentifierLikeName(name: string): boolean {
-  const parts = nameParts(name);
-  return hasAnyPart(parts, ["ident", "identifier", "name", "symbol"]);
-}
-
-function isTypeLikeName(parts: string[]): boolean {
-  return hasAnyPart(parts, [
-    "type",
-    "typename",
-    "class",
-    "struct",
-    "enum",
-    "interface",
-    "trait",
-    "record",
-  ]);
-}
-
-function hasAnyPart(parts: readonly string[], candidates: readonly string[]) {
-  return candidates.some((candidate) => parts.includes(candidate));
 }
 
 function nameParts(name: string): string[] {
-  return name
-    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-}
-
-function collectNamedLiteralRuleTerminals(
-  plan: TreeSitterQueryPlan,
-): Set<string> {
-  const terminals = new Set<string>();
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    collectLiteralOnlyExpressionTerminals(rule.expression, terminals);
+  if (/[a-z0-9][A-Z]/.test(name)) {
+    name = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
   }
-  return terminals;
-}
-
-function collectLiteralOnlyExpressionTerminals(
-  expression: AnalyzedExpression,
-  terminals: Set<string>,
-): boolean {
-  switch (expression.kind) {
-    case "field":
-      return collectLiteralOnlyExpressionTerminals(
-        expression.expression,
-        terminals,
-      );
-    case "literal":
-      terminals.add(expression.value);
-      return true;
-    case "choice": {
-      const optionTerminals = new Set<string>();
-      for (const option of expression.options) {
-        if (!collectLiteralOnlyExpressionTerminals(option, optionTerminals)) {
-          return false;
-        }
-      }
-      for (const terminal of optionTerminals) {
-        terminals.add(terminal);
-      }
-      return true;
-    }
-    case "ref":
-    case "sequence":
-    case "optional":
-    case "repeat":
-    case "repeat1":
-    case "separated":
-      return false;
-  }
-}
-
-function collectSingleLiteralRules(
-  plan: TreeSitterQueryPlan,
-): Map<string, string> {
-  const rules = new Map<string, string>();
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    if (rule.expression.kind === "literal") {
-      rules.set(rule.expression.value, rule.name);
-    }
-  }
-  return rules;
-}
-
-function collectAnonymousLiteralTerminals(
-  plan: TreeSitterQueryPlan,
-): Set<string> {
-  const terminals = new Set<string>();
-  for (const rule of plan.rules) {
-    if (!plan.reachableRules.has(rule.name)) {
-      continue;
-    }
-    if (rule.expression.kind === "literal") {
-      continue;
-    }
-    collectLiteralTerminals(rule.expression, terminals);
-  }
-  return terminals;
-}
-
-function collectLiteralTerminals(
-  expression: AnalyzedExpression,
-  terminals: Set<string>,
-): void {
-  switch (expression.kind) {
-    case "field":
-      collectLiteralTerminals(expression.expression, terminals);
-      return;
-    case "literal":
-      terminals.add(expression.value);
-      return;
-    case "sequence":
-      for (const item of expression.items) {
-        collectLiteralTerminals(item, terminals);
-      }
-      return;
-    case "choice":
-      for (const option of expression.options) {
-        collectLiteralTerminals(option, terminals);
-      }
-      return;
-    case "optional":
-    case "repeat":
-    case "repeat1":
-      collectLiteralTerminals(expression.expression, terminals);
-      return;
-    case "separated":
-      collectLiteralTerminals(expression.item, terminals);
-      collectLiteralTerminals(expression.separator, terminals);
-      return;
-    case "ref":
-      return;
-  }
-}
-
-function collectDefaultRainbowBrackets(
-  plan: TreeSitterQueryPlan,
-): string[] {
-  const terminals = plan.reachableLiterals;
-  return ["(", ")", "[", "]", "{", "}"].filter((token) => terminals.has(token));
-}
-
-function expressionChildren(
-  expression: AnalyzedExpression,
-): AnalyzedExpression[] {
-  switch (expression.kind) {
-    case "field":
-      return [expression.expression];
-    case "sequence":
-      return [...expression.items];
-    case "choice":
-      return [...expression.options];
-    case "optional":
-    case "repeat":
-    case "repeat1":
-      return [expression.expression];
-    case "separated":
-      return [expression.item, expression.separator];
-    case "ref":
-    case "literal":
-      return [];
-  }
+  return name.toLowerCase().split(/[^a-z0-9]+/);
 }
