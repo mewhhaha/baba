@@ -1,0 +1,197 @@
+import {
+  assert,
+  assertEquals,
+  assertThrowsIncludes,
+  compile,
+  parseMetadata,
+} from "./helpers.ts";
+import {
+  createParser,
+  createParserAsync,
+} from "../src/runtime/generated_wasm.ts";
+
+const fixture = new URL(
+  "../fixtures/perf/wasm/island-statements/",
+  import.meta.url,
+);
+const { bundle } = compile(
+  await Deno.readTextFile(new URL("grammar.baba", fixture)),
+  {
+    targets: ["wasm"],
+    metadata: parseMetadata(
+      await Deno.readTextFile(new URL("baba.json", fixture)),
+    ),
+  },
+);
+assert(bundle);
+const wasm = bundle.files.find((file) => file.path === "wasm/parser.wasm");
+const plan = bundle.files.find((file) => file.path === "wasm/parser.plan");
+assert(wasm?.encoding === "binary" && plan?.encoding === "binary");
+const options = { bytes: wasm.content, plan: plan.content };
+const statement = "let value = other;";
+
+Deno.test("Wasm action limits retain positive safe integer semantics across the i32 boundary", () => {
+  const parser = createParser(options);
+  try {
+    for (
+      const maxParserActions of [2 ** 31, 2 ** 32 + 1, Number.MAX_SAFE_INTEGER]
+    ) {
+      const limit = { maxParserActions };
+      assert(parser.parse(statement, limit).ok);
+      assert(parser.validate(statement, limit).ok);
+      assert(parser.parseRecords("", new Int32Array(), limit).ok);
+      const document = parser.createDocument(statement, {
+        goal: "parse",
+        maxParserActions,
+      });
+      assert(document.parse().ok);
+      document.applyEdits([{ start: 0, oldEnd: 0, newText: statement }]);
+      assert(document.validate().ok);
+    }
+    const limited = parser.validate(statement, { maxParserActions: 1 });
+    assert(!limited.ok);
+    assertEquals(limited.diagnostics[0].code, "PARSER_TRACE_LIMIT");
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("Wasm parse reads trivia policy once before shared records are live", () => {
+  const parser = createParser(options);
+  try {
+    let reads = 0;
+    const policy = {
+      get preserveTrivia() {
+        reads++;
+        parser.lex("!".repeat(statement.length));
+        return false;
+      },
+    };
+    const result = parser.parse(statement, policy);
+    assert(result.ok);
+    assertEquals(reads, 1);
+    const rule = result.cursor.child(0);
+    assert(rule?.type === "rule");
+    const name = rule.child(1);
+    assert(name?.type === "token");
+    assertEquals(name.text, "value");
+    assertEquals(name.tokenIndex, 1);
+    assertEquals(
+      parser.lex(statement, policy).tokenTape.token(1)?.text,
+      "value",
+    );
+    assertEquals(reads, 2);
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("Wasm edits forming a surrogate pair relex the original high surrogate", () => {
+  const parser = createParser(options);
+  try {
+    for (const oldText of ["\ud83dx", "\ud83dx\ude00"]) {
+      const document = parser.createDocument(oldText, { goal: "lex" });
+      let newText = "\ude00";
+      if (oldText.length === 3) newText = "";
+      const update = document.applyEdits([{ start: 1, oldEnd: 2, newText }]);
+      assertEquals(update.lexer.relexedRange.start, 0);
+      assertEquals(document.snapshot.text(), "😀");
+      const lexed = document.lex();
+      assertEquals(lexed.tokenTape.length, 2);
+      assertEquals(lexed.tokenTape.token(0)?.text, "😀");
+      assertEquals(lexed.diagnostics.length, 1);
+      assertEquals(lexed.diagnostics[0].span.start, 0);
+      assertEquals(lexed.diagnostics[0].span.end, 2);
+      assertEquals(
+        JSON.stringify(lexed.diagnostics),
+        JSON.stringify(parser.lex("😀").diagnostics),
+      );
+    }
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("Wasm batch edits share unchanged pieces without altering retained snapshots", () => {
+  const parser = createParser(options);
+  try {
+    const source = statement.repeat(256);
+    const document = parser.createDocument(source, { goal: "parse" });
+    const edits = Array.from({ length: 256 }, (_, index) => {
+      const start = index * statement.length + 4;
+      return { start, oldEnd: start + 5, newText: "first" };
+    });
+    document.applyEdits(edits);
+    const previous = document.snapshot;
+    document.applyEdits(
+      edits.map((edit) => ({
+        ...edit,
+        start: edit.start + 1,
+        oldEnd: edit.oldEnd - 1,
+        newText: "oooba",
+      })),
+    );
+    assertEquals(previous.text(), "let first = other;".repeat(256));
+    assertEquals(document.snapshot.text(), "let fooobat = other;".repeat(256));
+    const parsed = document.parse();
+    assert(parsed.ok);
+    assertEquals(parsed.cursor.childCount, 256);
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("Wasm plan and module downloads overlap and cancel together on failure", async () => {
+  const url = new URL("https://example.invalid/parser.wasm");
+  const planUrl = new URL("https://example.invalid/parser.plan");
+  const original = globalThis.fetch;
+  try {
+    let calls = 0;
+    globalThis.fetch = (input) => {
+      calls++;
+      let bytes = options.plan;
+      if (input === url) bytes = options.bytes;
+      return Promise.resolve(new Response(new Uint8Array(bytes)));
+    };
+    const pending = createParserAsync({ url, planUrl });
+    assertEquals(calls, 2);
+    const parser = await pending;
+    assert(parser.validate(statement).ok);
+    parser.dispose();
+
+    let aborted = false;
+    globalThis.fetch = (input, init) => {
+      if (input === planUrl) {
+        return Promise.resolve(new Response(null, { status: 404 }));
+      }
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(new Error("aborted"));
+        });
+      });
+    };
+    const error = await createParserAsync({ url, planUrl }).catch((error) =>
+      error
+    );
+    assert(error instanceof Error && error.message.includes("HTTP 404"));
+    assert(aborted);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+Deno.test("Wasm disposal invalidates live documents and keeps retained results readable", () => {
+  const parser = createParser(options);
+  const closed = parser.createDocument(statement, { goal: "parse" });
+  const active = parser.createDocument(statement, { goal: "lex" });
+  const retained = active.lex();
+  closed.dispose();
+  assertThrowsIncludes(() => closed.parse(), "document is disposed");
+  assertEquals(active.version, 0);
+  parser.dispose();
+  parser.dispose();
+  assertThrowsIncludes(() => active.lex(), "document is disposed");
+  assertThrowsIncludes(() => parser.reset(), "instance is disposed");
+  assertEquals(retained.tokenTape.token(0)?.text, "let");
+});

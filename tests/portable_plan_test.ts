@@ -6,6 +6,7 @@ import {
 } from "../src/compiler/portable_plan_shared.ts";
 import {
   parsePortableParserPlanJson,
+  planPortableRuntime,
   type PortableParserPlan,
   portablePlanStatistics,
   portablePlanToBnf,
@@ -14,7 +15,6 @@ import {
   serializePortableParserPlanJson,
   validatePortableParserPlan,
 } from "../src/targets/runtime/portable_plan.ts";
-import { planPortableRuntime } from "../src/targets/runtime/plan.ts";
 import { assert, assertEquals, assertIncludes } from "./helpers.ts";
 
 Deno.test("portable plan FNV-1a hashes preserve the 64-bit contract", () => {

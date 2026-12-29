@@ -46,13 +46,22 @@ jobs:
           tree-sitter --version
 
       - name: Test
-        run: deno task test
+        run: |
+          deno task check:grammar-rs
+          deno task test
 
       - name: Short deterministic fuzz seeds
         run: deno task test:fuzz
 
-      - name: Bootstrap drift check
-        run: deno task bootstrap:check
+      - name: Check generated examples and run both CPU demos
+        run: |
+          deno task bootstrap:check
+          deno task bootstrap
+          (cd examples/funcfuck && deno task test)
+          (cd examples/gpu-duck && deno task test)
+
+      - name: Embedded island parser drift check
+        run: deno task build:island-parser:check
 
       - name: Embedded Wasm engine drift check
         run: deno task build:wasm-engine:check

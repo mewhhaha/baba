@@ -40,7 +40,6 @@
       "src/compiler/grammar_wasm_analysis.ts",
       "src/compiler/gpu_frontend.ts",
       "src/compiler/ir.ts",
-      "src/compiler/portable_plan_shared.ts",
       "src/compiler/regex/ast.ts",
       "src/compiler/regex/contextual.ts",
       "src/compiler/regex/dfa.ts",
@@ -80,7 +79,6 @@
       "src/targets/runtime/implementation.ts",
       "src/targets/runtime/parser_plan_contract.ts",
       "src/targets/runtime/plan.ts",
-      "src/targets/runtime/portable_plan.ts",
       "src/targets/runtime/provenance.ts",
       "src/targets/runtime/wasm_abi.ts",
       "src/targets/runtime/wasm_core_runtime_bytes.ts",
@@ -88,8 +86,7 @@
       "src/targets/tree_sitter_grammar.ts",
       "src/targets/tree_sitter_queries.ts",
       "src/targets/tree_sitter_scanner.ts",
-      "src/compiler/runtime_plan/bnf.ts",
-      "src/compiler/runtime_plan/lr1.ts",
+      "src/compiler/runtime_plan/terminals.ts",
       "src/compiler/runtime_plan/syntax_emit.ts",
       "src/targets/wasm/plan.ts"
     ]

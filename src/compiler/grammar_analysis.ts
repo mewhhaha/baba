@@ -51,6 +51,7 @@ interface AnalyzerContext {
   readonly modes: AnalyzedGrammarMode[];
   readonly tokens: AnalyzedGrammarToken[];
   readonly rules: AnalyzedGrammarRule[];
+  readonly ruleDependents: GrammarRuleId[][];
   readonly literals: AnalyzedGrammarLiteral[];
   readonly expressionIslands: AnalyzedGrammarExpressionIsland[];
   readonly constructors: AnalyzedGrammarConstructor[];
@@ -72,7 +73,10 @@ interface AnalyzerContext {
 export function analyzeGrammar(
   grammar: GrammarDocument,
   options: AnalyzeGrammarOptions = {},
-): AnalyzedGrammar {
+): AnalyzedGrammar & {
+  /** Reverse references indexed by rule ID, in declaration order. */
+  readonly ruleDependents: readonly (readonly GrammarRuleId[])[];
+} {
   const context = createAnalyzerContext();
   const defaultMode = addMode(context, "default", grammar.span);
 
@@ -108,8 +112,8 @@ export function analyzeGrammar(
     }
   }
 
-  analyzeRuleFacts(context);
-  detectPrattLeftRecursion(context);
+  const nullable = analyzeRuleFacts(context);
+  detectPrattLeftRecursion(context, nullable);
   const rootRule = selectRootRule(context, options.rootRule);
   const reachableRules = collectReachableRules(context.rules, rootRule);
   const reachableTokens = new Set<GrammarTokenId>();
@@ -168,6 +172,7 @@ export function analyzeGrammar(
     tokens: context.tokens,
     modes: context.modes,
     rules: context.rules,
+    ruleDependents: context.ruleDependents,
     literals: context.literals,
     expressionIslands: context.expressionIslands,
     constructors: context.constructors,
@@ -196,6 +201,7 @@ function createAnalyzerContext(): AnalyzerContext {
     modes: [],
     tokens: [],
     rules: [],
+    ruleDependents: [],
     literals: [],
     expressionIslands: [],
     constructors: [],
@@ -246,6 +252,7 @@ function collectTopLevelName(
     }
     const id = context.rules.length;
     context.rulesByName.set(declaration.name, id);
+    context.ruleDependents.push([]);
     context.rules.push({
       id,
       name: declaration.name,
@@ -584,6 +591,11 @@ function resolveReference(
 ): GrammarResolvedReference {
   const ruleId = context.rulesByName.get(name);
   if (ruleId !== undefined) {
+    const parent = context.currentRuleId.value;
+    if (parent !== undefined) {
+      const dependents = context.ruleDependents[ruleId];
+      if (dependents.at(-1) !== parent) dependents.push(parent);
+    }
     return { kind: "rule", ruleId };
   }
   const tokenId = context.tokensByName.get(name);
@@ -943,43 +955,48 @@ function terminalPatternKey(pattern: GrammarTerminalPattern): string {
   return `regex:${pattern.pattern}`;
 }
 
-function analyzeRuleFacts(context: AnalyzerContext): void {
-  const nullable = new Map<GrammarRuleId, boolean>();
-  const productive = new Map<GrammarRuleId, boolean>();
-  for (const rule of context.rules) {
-    nullable.set(rule.id, false);
-    productive.set(rule.id, false);
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const rule of context.rules) {
-      if (
-        !nullable.get(rule.id) && expressionNullable(rule.expression, nullable)
-      ) {
-        nullable.set(rule.id, true);
-        changed = true;
+/** Determine a monotone rule property. Only revisit parents of newly proven rules. */
+export function matchingRules<E>(
+  rules: readonly { id: GrammarRuleId; expression: E }[],
+  dependents: readonly (readonly GrammarRuleId[])[],
+  matches: (expression: E, known: ReadonlySet<GrammarRuleId>) => boolean,
+) {
+  const members = new Set<GrammarRuleId>();
+  const queue = rules.map((rule) => rule.id);
+  const queued = new Uint8Array(rules.length).fill(1);
+  let iterations = 1;
+  let head = 0;
+  while (head < queue.length) {
+    const end = queue.length;
+    const before = members.size;
+    while (head < end) {
+      const id = queue[head++];
+      queued[id] = 0;
+      if (!matches(rules[id].expression, members)) continue;
+      members.add(id);
+      for (const parent of dependents[id]) {
+        if (queued[parent] || members.has(parent)) continue;
+        queued[parent] = 1;
+        queue.push(parent);
       }
-      if (
-        !productive.get(rule.id) &&
-        expressionProductive(rule.expression, productive)
-      ) {
-        productive.set(rule.id, true);
-        changed = true;
-      }
     }
+    if (members.size !== before) iterations++;
   }
-  for (let index = 0; index < context.rules.length; index++) {
-    const rule = context.rules[index];
-    let isNullable = false;
-    if (nullable.get(rule.id) === true) {
-      isNullable = true;
-    }
-    let isProductive = false;
-    if (productive.get(rule.id) === true) {
-      isProductive = true;
-    }
-    context.rules[index] = {
+  return { members, iterations };
+}
+
+function analyzeRuleFacts(
+  context: AnalyzerContext,
+): ReadonlySet<GrammarRuleId> {
+  const { rules, ruleDependents } = context;
+  const nullable =
+    matchingRules(rules, ruleDependents, expressionNullable).members;
+  const productive =
+    matchingRules(rules, ruleDependents, expressionProductive).members;
+  for (const rule of rules) {
+    const isNullable = nullable.has(rule.id);
+    const isProductive = productive.has(rule.id);
+    context.rules[rule.id] = {
       ...rule,
       nullable: isNullable,
       productive: isProductive,
@@ -1001,16 +1018,14 @@ function analyzeRuleFacts(context: AnalyzerContext): void {
       );
     }
   }
+  return nullable;
 }
 
-function detectPrattLeftRecursion(context: AnalyzerContext): void {
-  if (context.expressionIslands.length === 0) {
-    return;
-  }
-  const nullableRules = new Map<GrammarRuleId, boolean>();
-  for (const rule of context.rules) {
-    nullableRules.set(rule.id, rule.nullable);
-  }
+function detectPrattLeftRecursion(
+  context: AnalyzerContext,
+  nullableRules: ReadonlySet<GrammarRuleId>,
+): void {
+  if (context.expressionIslands.length === 0) return;
   const firstRefsByRule = new Map<
     GrammarRuleId,
     readonly GrammarRuleId[]
@@ -1054,7 +1069,7 @@ function detectPrattLeftRecursion(context: AnalyzerContext): void {
 
 function firstRuleRefs(
   expression: AnalyzedGrammarExpression,
-  nullableRules: ReadonlyMap<GrammarRuleId, boolean>,
+  nullableRules: ReadonlySet<GrammarRuleId>,
 ): readonly GrammarRuleId[] {
   const refs = new Set<GrammarRuleId>();
   collectFirstRuleRefs(expression, nullableRules, refs);
@@ -1063,7 +1078,7 @@ function firstRuleRefs(
 
 function collectFirstRuleRefs(
   expression: AnalyzedGrammarExpression,
-  nullableRules: ReadonlyMap<GrammarRuleId, boolean>,
+  nullableRules: ReadonlySet<GrammarRuleId>,
   refs: Set<GrammarRuleId>,
 ): void {
   if (expression.kind === "ref") {
@@ -1129,7 +1144,7 @@ function findRuleCycle(
 
 function expressionNullable(
   expression: AnalyzedGrammarExpression,
-  nullableRules: ReadonlyMap<GrammarRuleId, boolean>,
+  nullableRules: ReadonlySet<GrammarRuleId>,
 ): boolean {
   if (expression.kind === "sequence") {
     return expression.items.every((item) =>
@@ -1148,14 +1163,14 @@ function expressionNullable(
     return expressionNullable(expression.expression, nullableRules);
   }
   if (expression.kind === "ref" && expression.reference.kind === "rule") {
-    return nullableRules.get(expression.reference.ruleId) === true;
+    return nullableRules.has(expression.reference.ruleId);
   }
   return false;
 }
 
 function expressionProductive(
   expression: AnalyzedGrammarExpression,
-  productiveRules: ReadonlyMap<GrammarRuleId, boolean>,
+  productiveRules: ReadonlySet<GrammarRuleId>,
 ): boolean {
   if (expression.kind === "literal") {
     return expression.value.length > 0;
@@ -1165,7 +1180,7 @@ function expressionProductive(
       return true;
     }
     if (expression.reference.kind === "rule") {
-      return productiveRules.get(expression.reference.ruleId) === true;
+      return productiveRules.has(expression.reference.ruleId);
     }
     if (expression.reference.kind === "literal") {
       return true;
@@ -1206,20 +1221,11 @@ function collectReachableRules(
   if (rootRule === undefined) {
     return reachable;
   }
-  const queue = [rootRule];
-  while (queue.length > 0) {
-    const id = queue.shift();
-    if (id === undefined || reachable.has(id)) {
-      continue;
-    }
-    reachable.add(id);
-    const rule = rules[id];
-    visitExpression(rule.expression, (expression) => {
-      if (expression.kind !== "ref") {
-        return;
-      }
-      if (expression.reference.kind === "rule") {
-        queue.push(expression.reference.ruleId);
+  reachable.add(rootRule);
+  for (const id of reachable) {
+    visitExpression(rules[id].expression, (expression) => {
+      if (expression.kind === "ref" && expression.reference.kind === "rule") {
+        reachable.add(expression.reference.ruleId);
       }
     });
   }

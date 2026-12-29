@@ -13,15 +13,15 @@ import type {
   LrActionSet,
   LrTable,
 } from "../../compiler/runtime_plan/lr1.ts";
+import { lowerToBnf } from "../../compiler/runtime_plan/bnf.ts";
+import { buildCanonicalLr1Table } from "../../compiler/runtime_plan/lr1.ts";
 import {
-  collectRuleFieldSchemas,
-  collectRuntimeFieldSymbols,
-} from "./field_schema.ts";
-import {
-  type ContextualTrailingContextPlan,
-  createRuntimeLexerPlan,
-  type LexerPlan,
-} from "./lexer_plan.ts";
+  planRuntimeLexer,
+  type RuntimeLexerPlan,
+  type RuntimeParserPlanningOptions,
+  type RuntimePlanningObserver,
+} from "./plan.ts";
+import type { LexerPlan } from "./lexer_plan.ts";
 import {
   canonicalValue,
   fnv1a64Bytes,
@@ -275,22 +275,79 @@ export interface PortablePlanStatistics {
   readonly serializedJsonBytes: number;
 }
 
-export function createPortableParserPlan(
+export function planPortableRuntime(
   analyzed: AnalyzedGrammar,
+  options: RuntimeParserPlanningOptions = {},
+  observe?: RuntimePlanningObserver,
+) {
+  const runtime = planRuntimeLexer(analyzed, options, observe, {
+    backend: "portable",
+    codePrefix: "PORTABLE",
+    label: "portable runtime",
+  }, (table) => {
+    let start = 0;
+    if (observe) start = performance.now();
+    const bnf = lowerToBnf(analyzed, table);
+    if (observe) {
+      observe({ stage: "bnf-lowering", durationMs: performance.now() - start });
+      start = performance.now();
+    }
+    const { parserStateLimit: stateLimit = 20_000 } = options;
+    const lr = buildCanonicalLr1Table(bnf, {
+      stateLimit,
+      itemLimit: options.parserItemLimit,
+      closureWorkLimit: options.lrClosureWorkLimit,
+      tableEntryLimit: options.parserTableEntryLimit,
+    });
+    if (observe) {
+      observe({ stage: "lr-table", durationMs: performance.now() - start });
+    }
+    return { bnf, lr };
+  });
+  if (!("lexer" in runtime)) return runtime;
+  if (!runtime.parser) {
+    throw new Error("Portable planning requires an LR table.");
+  }
+  const { bnf, lr } = runtime.parser;
+  let start = 0;
+  if (observe) start = performance.now();
+  const portable = createPortableParserPlan(runtime, bnf, lr);
+  if (observe) {
+    observe({
+      stage: "portable-encoding",
+      durationMs: performance.now() - start,
+    });
+    start = performance.now();
+  }
+  const portableMetadata = portableParserPlanMetadata(portable);
+  if (observe) {
+    observe({
+      stage: "portable-metadata",
+      durationMs: performance.now() - start,
+    });
+  }
+  const { dfa, analysisStats, diagnostics } = runtime;
+  return {
+    analyzed,
+    bnf,
+    lr,
+    dfa,
+    portable,
+    portableMetadata,
+    analysisStats,
+    diagnostics,
+  };
+}
+
+function createPortableParserPlan(
+  { analyzed, schemas: cstRules, fields, lexer }: RuntimeLexerPlan,
   bnf: BnfGrammar,
   lr: LrTable,
-  dfa: Dfa,
-  trailingContextByTokenId: ReadonlyMap<
-    number,
-    ContextualTrailingContextPlan
-  > = new Map(),
 ): PortableParserPlan {
   const rootRule = analyzed.rules[analyzed.rootRule];
-  const cstRules = collectRuleFieldSchemas(analyzed);
   const rootCstRule = cstRules.find((rule) =>
     rule.ruleId === analyzed.rootRule
   );
-  const fields = collectRuntimeFieldSymbols(analyzed);
   const productions = bnf.productions.map((production) =>
     productionPlan(bnf, production)
   );
@@ -334,12 +391,7 @@ export function createPortableParserPlan(
       })),
       fields,
     },
-    lexer: createRuntimeLexerPlan(
-      analyzed,
-      bnf,
-      dfa,
-      trailingContextByTokenId,
-    ),
+    lexer,
     parser: {
       startState: 0,
       eofTerminal: bnf.eofTerminal,

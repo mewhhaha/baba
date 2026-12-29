@@ -1,5 +1,8 @@
-import type { GeneratedBundle, GeneratedFile } from "./ast.ts";
+import type { Diagnostic, GeneratedBundle, GeneratedFile } from "./ast.ts";
 import { BabaError } from "./errors.ts";
+
+const manifestName = ".baba-manifest.json";
+const encoder = new TextEncoder();
 
 interface OutputManifest {
   generator: string;
@@ -17,178 +20,160 @@ interface OutputManifest {
 
 /** Applies a generated bundle to a directory using baba ownership manifests. */
 export async function applyBundle(
-  bundle: GeneratedBundle,
-  options: { root: string },
+  { files, cleanupPaths = [] }: GeneratedBundle,
+  { root }: { root: string },
 ): Promise<void> {
-  await writeGeneratedFiles(
-    options.root,
-    bundle.files,
-    bundle.cleanupPaths ?? [],
-  );
-}
+  if (!root) throw new BabaError(invalidPathDiagnostic(root));
+  const [problem] = collectBundlePathDiagnostics(files);
+  if (problem) throw new BabaError(problem);
 
-async function writeGeneratedFiles(
-  rootDir: string,
-  files: GeneratedFile[],
-  cleanupPaths: string[],
-): Promise<void> {
-  await Deno.mkdir(rootDir, { recursive: true });
-  const previous = await readManifest(rootDir);
-  for (const file of files) validateBundlePath(file.path);
-  for (const cleanupPath of cleanupPaths) validateBundlePath(cleanupPath);
-  for (const previousPath of Object.keys(previous?.files ?? {})) {
-    validateBundlePath(previousPath);
-  }
-  assertNoBundlePathCollisions(files.map((file) => file.path));
-  const nextPaths = new Set(files.map((file) => file.path));
-  const stalePaths = previous
-    ? Object.keys(previous.files).filter((path) => !nextPaths.has(path))
-    : [];
-  const removePaths = [...new Set([...cleanupPaths, ...stalePaths])];
+  const manifestPath = `${root}/${manifestName}`;
+  const previous = await readManifest(manifestPath);
+  const next: OutputManifest = {
+    generator: "@mewhhaha/baba",
+    manifestVersion: 1,
+    files: Object.create(null),
+  };
+  const directories = new Set<string>();
+  const writes = new Map<string, Uint8Array>();
+  const removals = new Set([...Object.keys(previous.files), ...cleanupPaths]);
 
   for (const file of files) {
-    await assertCanOverwrite(`${rootDir}/${file.path}`, file.path, previous);
-  }
-  for (const cleanupPath of removePaths) {
-    await assertCanRemove(`${rootDir}/${cleanupPath}`, cleanupPath, previous);
-  }
-
-  const stagedWrites: Array<{ finalPath: string; tempPath: string }> = [];
-  let manifestTempPath: string | null = null;
-  try {
-    for (const file of files) {
-      const path = `${rootDir}/${file.path}`;
-      const parent = parentDir(path);
-      if (parent) await Deno.mkdir(parent, { recursive: true });
-      const tempPath = temporarySiblingPath(path);
-      await Deno.writeFile(tempPath, generatedFileBytes(file));
-      stagedWrites.push({ finalPath: path, tempPath });
-    }
-
-    const manifestFiles: OutputManifest["files"] = {};
-    for (const file of files) {
-      manifestFiles[file.path] = {
-        hash: await hashBytes(generatedFileBytes(file)),
-        ownership: "generated",
-        encoding: file.encoding,
-        kind: file.kind,
-      };
-    }
-    const manifest: OutputManifest = {
-      generator: "@mewhhaha/baba",
-      manifestVersion: 1,
-      files: manifestFiles,
+    removals.delete(file.path);
+    const current = await ownedHash(file.path, "overwrite");
+    let bytes: Uint8Array<ArrayBuffer>;
+    if (file.encoding === "binary") bytes = new Uint8Array(file.content);
+    else bytes = encoder.encode(file.content);
+    const hash = await hashBytes(bytes);
+    next.files[file.path] = {
+      hash,
+      ownership: "generated",
+      encoding: file.encoding,
+      kind: file.kind,
     };
-    manifestTempPath = temporarySiblingPath(manifestPath(rootDir));
-    await Deno.writeTextFile(
-      manifestTempPath,
-      `${JSON.stringify(manifest, null, 2)}\n`,
-    );
+    if (hash !== current) writes.set(`${root}/${file.path}`, bytes);
+  }
+  for (const path of removals) {
+    if (!isSafeOutputPath(path)) {
+      throw new BabaError(invalidPathDiagnostic(path));
+    }
+    if (!await ownedHash(path, "remove")) removals.delete(path);
+  }
 
-    for (const staged of stagedWrites) {
-      await Deno.rename(staged.tempPath, staged.finalPath);
+  // Stage all changes before replacing any outputs. Commit the manifest last.
+  const source = `${JSON.stringify(next, null, 2)}\n`;
+  if (source !== previous.source) {
+    writes.set(manifestPath, encoder.encode(source));
+  }
+  const staged = new Map<string, string>();
+  try {
+    for (const [path, bytes] of writes) {
+      const parent = path.slice(0, path.lastIndexOf("/"));
+      if (!directories.has(parent)) {
+        await Deno.mkdir(parent, { recursive: true });
+        directories.add(parent);
+      }
+      const temp = `${parent}/.baba-${crypto.randomUUID()}.tmp`;
+      try {
+        await Deno.writeFile(temp, bytes, { createNew: true });
+      } catch (error) {
+        if (!(error instanceof Deno.errors.AlreadyExists)) {
+          await removeIfExists(temp);
+        }
+        throw error;
+      }
+      staged.set(path, temp);
     }
-    for (const cleanupPath of removePaths) {
-      await removeIfExists(`${rootDir}/${cleanupPath}`);
-    }
-    await Deno.rename(manifestTempPath, manifestPath(rootDir));
-    manifestTempPath = null;
+    for (const path of removals) await removeIfExists(`${root}/${path}`);
+    for (const [path, temp] of staged) await Deno.rename(temp, path);
   } catch (error) {
-    for (const staged of stagedWrites) {
-      await removeIfExists(staged.tempPath);
-    }
-    if (manifestTempPath) await removeIfExists(manifestTempPath);
+    for (const temp of staged.values()) await removeIfExists(temp);
     throw error;
   }
-}
 
-function validateBundlePath(path: string): void {
-  if (
-    path.length === 0 ||
-    path.includes("\0") ||
-    path.includes("\\") ||
-    path.startsWith("/") ||
-    /^[A-Za-z]:/.test(path)
-  ) {
-    throwInvalidBundlePath(path);
-  }
-  for (const component of path.split("/")) {
-    if (component === "" || component === "." || component === "..") {
-      throwInvalidBundlePath(path);
+  // Never follow a linked generated directory or leaf when checking ownership.
+  async function ownedHash(
+    path: string,
+    action: "overwrite" | "remove",
+  ): Promise<string | undefined> {
+    let dir = root;
+    try {
+      for (const part of path.split("/").slice(0, -1)) {
+        dir += `/${part}`;
+        if (directories.has(dir)) continue;
+        if (!(await Deno.lstat(dir)).isDirectory) refuse(action, path);
+        directories.add(dir);
+      }
+      const file = `${root}/${path}`;
+      const entry = previous.files[path];
+      if (
+        !(await Deno.lstat(file)).isFile ||
+        entry?.ownership !== "generated" ||
+        entry.hash !== await hashBytes(await Deno.readFile(file))
+      ) refuse(action, path);
+      return entry.hash;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return;
+      throw error;
     }
   }
 }
 
-function throwInvalidBundlePath(path: string): never {
-  throw new BabaError({
-    code: "OUTPUT_INVALID_PATH",
-    message: `Refusing unsafe generated path '${path}'.`,
-  });
+/** Bundle paths are relative, slash-separated and cannot occupy the manifest. */
+export function isSafeOutputPath(path: string): boolean {
+  if (path.includes("\0") || path.includes("\\") || /^[A-Za-z]:/.test(path)) {
+    return false;
+  }
+  const parts = path.split("/");
+  return parts[0].toLowerCase() !== manifestName &&
+    parts.every((part) => part !== "" && part !== "." && part !== "..");
 }
 
-function assertNoBundlePathCollisions(paths: readonly string[]): void {
-  const seen = new Set(paths);
-  for (const path of seen) {
-    const parts = path.split("/");
-    for (let index = 1; index < parts.length; index++) {
-      const ancestor = parts.slice(0, index).join("/");
+function invalidPathDiagnostic(path: string): Diagnostic {
+  return {
+    code: "OUTPUT_INVALID_PATH",
+    severity: "error",
+    message: `Refusing unsafe generated path '${path}'.`,
+  };
+}
+
+/** Checks paths at both the compiler and public bundle writer boundaries. */
+export function collectBundlePathDiagnostics(
+  files: readonly GeneratedFile[],
+): Diagnostic[] {
+  const diagnostics: Diagnostic[] = [];
+  const paths = files.map((file) => file.path).sort();
+  const seen = new Set<string>();
+  for (const path of paths) {
+    if (!isSafeOutputPath(path)) diagnostics.push(invalidPathDiagnostic(path));
+    if (seen.has(path)) {
+      diagnostics.push({
+        code: "OUTPUT_PATH_COLLISION",
+        severity: "error",
+        message: `Generated output path '${path}' is produced more than once.`,
+      });
+    }
+    seen.add(path);
+    for (
+      let end = path.indexOf("/");
+      end >= 0;
+      end = path.indexOf("/", end + 1)
+    ) {
+      const ancestor = path.slice(0, end);
       if (seen.has(ancestor)) {
-        throw new BabaError({
+        diagnostics.push({
           code: "OUTPUT_PATH_COLLISION",
+          severity: "error",
           message:
             `Generated output path '${ancestor}' collides with nested path '${path}'.`,
         });
       }
     }
   }
+  return diagnostics;
 }
 
-async function assertCanOverwrite(
-  path: string,
-  relativePath: string,
-  manifest: OutputManifest | null,
-): Promise<void> {
-  let current: Uint8Array;
-  try {
-    current = await Deno.readFile(path);
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
-    throw error;
-  }
-
-  const manifestEntry = manifest?.files[relativePath];
-  if (!manifestEntry) {
-    throwOverwriteRefused("overwrite", relativePath);
-  }
-  const currentHash = await hashBytes(current);
-  if (manifestEntry.hash === currentHash) return;
-  throwOverwriteRefused("overwrite", relativePath);
-}
-
-async function assertCanRemove(
-  path: string,
-  relativePath: string,
-  manifest: OutputManifest | null,
-): Promise<void> {
-  let current: Uint8Array;
-  try {
-    current = await Deno.readFile(path);
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
-    throw error;
-  }
-
-  const manifestEntry = manifest?.files[relativePath];
-  if (!manifestEntry) throwOverwriteRefused("remove", relativePath);
-  const currentHash = await hashBytes(current);
-  if (manifestEntry.hash === currentHash) return;
-  throwOverwriteRefused("remove", relativePath);
-}
-
-function throwOverwriteRefused(
-  action: "overwrite" | "remove",
-  path: string,
-): never {
+function refuse(action: "overwrite" | "remove", path: string): never {
   throw new BabaError({
     code: "OUTPUT_REFUSED",
     message:
@@ -196,55 +181,34 @@ function throwOverwriteRefused(
   });
 }
 
-async function readManifest(rootDir: string): Promise<OutputManifest | null> {
+async function readManifest(
+  path: string,
+): Promise<{ source: string; files: OutputManifest["files"] }> {
   try {
-    const parsed = JSON.parse(await Deno.readTextFile(manifestPath(rootDir)));
+    if (!(await Deno.lstat(path)).isFile) refuse("overwrite", manifestName);
+    const source = await Deno.readTextFile(path);
+    const parsed: OutputManifest = JSON.parse(source);
     if (
       parsed?.generator !== "@mewhhaha/baba" ||
-      parsed?.manifestVersion !== 1 ||
-      typeof parsed?.files !== "object" ||
-      parsed.files === null
-    ) {
-      return null;
-    }
-    return parsed as OutputManifest;
+      parsed.manifestVersion !== 1 ||
+      typeof parsed.files !== "object" || parsed.files === null ||
+      Array.isArray(parsed.files) ||
+      Object.values(parsed.files).some((entry) =>
+        entry?.ownership !== "generated" || typeof entry.hash !== "string" ||
+        !/^[0-9a-f]{64}$/.test(entry.hash)
+      )
+    ) refuse("overwrite", manifestName);
+    return { source, files: parsed.files };
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return null;
+    if (error instanceof Deno.errors.NotFound) return { source: "", files: {} };
+    if (error instanceof SyntaxError) refuse("overwrite", manifestName);
     throw error;
   }
 }
 
-function manifestPath(rootDir: string): string {
-  return `${rootDir}/.baba-manifest.json`;
-}
-
-function generatedFileBytes(file: GeneratedFile): Uint8Array {
-  return file.encoding === "binary"
-    ? file.content
-    : new TextEncoder().encode(file.content);
-}
-
-async function hashBytes(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    copy.buffer as ArrayBuffer,
-  );
-  return [...new Uint8Array(digest)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function parentDir(path: string): string | null {
-  const normalized = path.replaceAll("\\", "/");
-  const slash = normalized.lastIndexOf("/");
-  if (slash === -1) return null;
-  return normalized.slice(0, slash) || ".";
-}
-
-function temporarySiblingPath(path: string): string {
-  return `${path}.tmp-${crypto.randomUUID()}`;
+async function hashBytes(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return new Uint8Array(digest).toHex();
 }
 
 async function removeIfExists(path: string): Promise<void> {

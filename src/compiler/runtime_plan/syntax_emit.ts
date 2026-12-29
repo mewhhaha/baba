@@ -230,12 +230,6 @@ export function emitSyntax(
       literalKinds.push(literal.value);
     }
   }
-  const ruleNames: string[] = [];
-  for (const rule of analyzed.rules) {
-    if (analyzed.reachableRules.has(rule.id)) {
-      ruleNames.push(rule.name);
-    }
-  }
   let fieldSchemas = precomputedFieldSchemas;
   if (fieldSchemas === undefined) {
     fieldSchemas = collectRuleFieldSchemas(analyzed);
@@ -248,131 +242,81 @@ export function emitSyntax(
       `Could not find a generated field schema for root rule ${analyzed.rootRule}.`,
     );
   }
-  let parserPlanVersion: number | undefined;
-  let parserPlanSemantics: string | undefined;
-  if (planIdentity !== undefined) {
-    parserPlanVersion = planIdentity.version;
-    parserPlanSemantics = planIdentity.semantics;
-  }
-  return emitSyntaxModel({
-    mainTokenKinds: mainTokens,
-    triviaTokenKinds: triviaTokens,
-    literalKinds,
-    ruleNames,
-    fieldSchemas: fieldSchemas.map((schema) => ({
-      ruleName: schema.ruleName,
-      nodeType: schema.nodeType,
-      fields: schema.fields.map((field) => {
-        let cardinality: "required" | "nullable" | "array" = "required";
-        if (field.array) {
-          cardinality = "array";
-        } else if (field.nullable) {
-          cardinality = "nullable";
-        }
-        return {
-          name: field.name,
-          type: field.type,
-          cardinality,
-        };
-      }),
-    })),
-    rootNodeType: rootSchema.nodeType,
-    parserPlanVersion,
-    parserPlanSemantics,
-  });
-}
-
-function emitSyntaxModel(model: {
-  mainTokenKinds: readonly string[];
-  triviaTokenKinds: readonly string[];
-  literalKinds: readonly string[];
-  ruleNames: readonly string[];
-  fieldSchemas: readonly {
-    readonly ruleName: string;
-    readonly nodeType: string;
-    readonly fields: readonly {
-      readonly name: string;
-      readonly type: string;
-      readonly cardinality: "required" | "nullable" | "array";
-    }[];
-  }[];
-  rootNodeType: string;
-  parserPlanVersion: number | undefined;
-  parserPlanSemantics: string | undefined;
-}): string {
   const cursorTypeByNodeType = new Map<string, string>();
-  for (const schema of model.fieldSchemas) {
-    cursorTypeByNodeType.set(schema.nodeType, cursorTypeName(schema.nodeType));
+  const usedCursorTypes = new Set([
+    "SyntaxCursor",
+    "TokenCursor",
+    "RuleCursor",
+    "RootCursor",
+    "AnyRuleCursor",
+  ]);
+  for (const { nodeType } of fieldSchemas) {
+    const base = `${nodeType.replace(/Node$/, "")}Cursor`;
+    let name = base;
+    for (let suffix = 2; usedCursorTypes.has(name); suffix++) {
+      name = `${base}${suffix}`;
+    }
+    usedCursorTypes.add(name);
+    cursorTypeByNodeType.set(nodeType, name);
   }
-  const cursorSchemas = model.fieldSchemas.map((schema) => ({
-    ...schema,
-    cursorType: cursorTypeForNodeType(cursorTypeByNodeType, schema.nodeType),
-    fields: schema.fields.map((field) => ({
-      ...field,
-      cursorType: cursorFieldType(field.type, cursorTypeByNodeType),
-      array: field.cardinality === "array",
-    })),
-  }));
-  const rootCursorTypeValue = cursorTypeByNodeType.get(model.rootNodeType);
-  if (rootCursorTypeValue === undefined) {
-    throw new Error(
-      `Could not find a generated cursor type for root node ${model.rootNodeType}.`,
-    );
-  }
-  const rootCursorType = rootCursorTypeValue;
+  const rootCursorType = cursorTypeForNodeType(
+    cursorTypeByNodeType,
+    rootSchema.nodeType,
+  );
 
   const lines: string[] = [
     generatedSourceBanner({
-      parserPlanVersion: model.parserPlanVersion,
-      parserPlanSemantics: model.parserPlanSemantics,
+      parserPlanVersion: planIdentity?.version,
+      parserPlanSemantics: planIdentity?.semantics,
     }),
     SYNTAX_SPAN_AND_DIAGNOSTIC_TYPES,
     "export type MainTokenKind =",
-    ...unionLines(model.mainTokenKinds),
+    ...unionLines(mainTokens),
     "",
     "export type TriviaTokenKind =",
-    ...unionLines(model.triviaTokenKinds),
+    ...unionLines(triviaTokens),
     SYNTAX_TOKEN_TYPES_MIDDLE,
     "export type LiteralKind =",
-    ...unionLines(model.literalKinds),
+    ...unionLines(literalKinds),
     SYNTAX_TOKEN_INTERFACES,
     "export type RuleName =",
-    ...unionLines(model.ruleNames),
+    ...unionLines(fieldSchemas.map((schema) => schema.ruleName)),
     "",
     SYNTAX_CURSOR_BASE_TYPES,
   ];
 
-  for (const schema of cursorSchemas) {
+  for (const schema of fieldSchemas) {
+    const cursorType = cursorTypeForNodeType(
+      cursorTypeByNodeType,
+      schema.nodeType,
+    );
     lines.push(
-      `export interface ${schema.cursorType} extends RuleCursorBase<${
-        quote(schema.ruleName)
+      `export interface ${cursorType} extends RuleCursorBase<${
+        JSON.stringify(schema.ruleName)
       }> {`,
     );
+    const arrays: string[] = [];
     for (const field of schema.fields) {
-      lines.push(
-        `  field(name: ${quote(field.name)}): ${field.cursorType};`,
-      );
-    }
-    if (schema.fields.length > 0) {
-      lines.push("  field(name: string): CursorFieldValue | undefined;");
-    }
-    for (const field of schema.fields) {
-      if (!field.array) {
-        continue;
+      const type = cursorFieldType(field.type, cursorTypeByNodeType);
+      const signature = `(name: ${JSON.stringify(field.name)}): ${type};`;
+      lines.push(`  field${signature}`);
+      if (field.array) {
+        arrays.push(`  fieldArray${signature}`);
       }
-      lines.push(
-        `  fieldArray(name: ${quote(field.name)}): ${field.cursorType};`,
-      );
     }
     if (schema.fields.length > 0) {
-      lines.push("  fieldArray(name: string): readonly CursorFieldValue[];");
+      lines.push(
+        "  field(name: string): CursorFieldValue | undefined;",
+        ...arrays,
+        "  fieldArray(name: string): readonly CursorFieldValue[];",
+      );
     }
     lines.push("}", "");
   }
 
   lines.push(
     "export type AnyRuleCursor =",
-    ...unionLines(cursorSchemas.map((schema) => schema.cursorType), false),
+    ...unionLines([...cursorTypeByNodeType.values()], false),
     "",
     "export type RuleCursor<N extends RuleName = RuleName> = Extract<",
     "  AnyRuleCursor,",
@@ -434,19 +378,11 @@ function emitSyntaxModel(model: {
 
 function unionLines(values: readonly string[], quoteValues = true): string[] {
   if (values.length === 0) return ["  never;"];
-  const sorted = [...values];
-  return sorted.map((value, index) =>
-    `  | ${quoteValues ? quote(value) : value}${
-      index === sorted.length - 1 ? ";" : ""
-    }`
-  );
-}
-
-function cursorTypeName(nodeType: string): string {
-  if (nodeType.endsWith("Node")) {
-    return `${nodeType.slice(0, -4)}Cursor`;
-  }
-  return `${nodeType}Cursor`;
+  return values.map((value, index) => {
+    if (quoteValues) value = JSON.stringify(value);
+    if (index === values.length - 1) return `  | ${value};`;
+    return `  | ${value}`;
+  });
 }
 
 function cursorTypeForNodeType(
@@ -464,28 +400,14 @@ function cursorFieldType(
   type: string,
   cursorTypeByNodeType: ReadonlyMap<string, string>,
 ): string {
-  let result = type.replace(
-    /NamedToken<([^>]+)>/g,
-    'TokenCursor<"named", $1>',
+  // Match each token's entire JSON string so a quoted node name stays data.
+  return type.replace(
+    /\b(Named|Literal)Token<("(?:[^"\\]|\\.)*")>|\b\w+Node\d*\b/g,
+    (reference, kind, value) => {
+      if (kind !== undefined) {
+        return `TokenCursor<"${kind.toLowerCase()}", ${value}>`;
+      }
+      return cursorTypeForNodeType(cursorTypeByNodeType, reference);
+    },
   );
-  result = result.replace(
-    /LiteralToken<([^>]+)>/g,
-    'TokenCursor<"literal", $1>',
-  );
-  const entries = [...cursorTypeByNodeType.entries()].sort(
-    (left, right) => right[0].length - left[0].length,
-  );
-  for (const [nodeType, cursorType] of entries) {
-    const pattern = new RegExp(`\\b${escapeRegExp(nodeType)}\\b`, "g");
-    result = result.replace(pattern, cursorType);
-  }
-  return result;
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-}
-
-function quote(value: string): string {
-  return JSON.stringify(value);
 }

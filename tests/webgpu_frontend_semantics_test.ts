@@ -1,4 +1,4 @@
-import { assert, assertEquals, compile, parseMetadata } from "./helpers.ts";
+import { assert, assertEquals, examplePlan } from "./helpers.ts";
 import { decodeGpuFrontendPlan } from "../src/runtime/webgpu/frontend_plan.ts";
 import {
   type CompactFrontendProgram,
@@ -6,28 +6,7 @@ import {
 } from "../src/runtime/webgpu/frontend.ts";
 import type { GpuFrontendDiagnosticRecord } from "../src/runtime/webgpu/frontend_contract.ts";
 
-const [grammar, metadataSource] = await Promise.all([
-  Deno.readTextFile(
-    new URL("../examples/funcfuck/grammar.baba", import.meta.url),
-  ),
-  Deno.readTextFile(new URL("../examples/funcfuck/baba.json", import.meta.url)),
-]);
-const built = compile(grammar, {
-  name: "funcfuck",
-  rootRule: "module",
-  metadata: parseMetadata(metadataSource),
-  targets: ["wasm"],
-});
-assert(
-  built.bundle,
-  built.diagnostics.map((diagnostic) => diagnostic.message).join("\n"),
-);
-const planFile = built.bundle.files.find((file) =>
-  file.path === "wasm/parser.plan"
-);
-assert(planFile);
-assert(planFile.encoding === "binary");
-const plan = decodeGpuFrontendPlan(planFile.content);
+const plan = decodeGpuFrontendPlan(await examplePlan("funcfuck"));
 
 Deno.test("compact semantic recipes preserve diagnostics with absent recipe classes", () => {
   const definition = plan.semanticRecipes.find((recipe) =>

@@ -10,7 +10,7 @@ import { DEFAULT_REGEX_NESTING_LIMIT } from "../src/compiler/regex/limits.ts";
 import { parseGrammarSource } from "../src/grammar.ts";
 import { parseMetadata } from "../src/metadata.ts";
 import {
-  planWasmLexerRuntime,
+  planRuntimeLexer,
   type RuntimeLexerPlan,
   type RuntimePlanningMeasurement,
   type RuntimePlanningStage,
@@ -20,7 +20,6 @@ import {
   emitWasmTarget,
   planWasmTarget,
   type WasmPlan,
-  wasmRuntimePlanningOptions,
 } from "../src/targets/wasm/plan.ts";
 
 type CompilerStage =
@@ -100,17 +99,21 @@ interface PipelineRun {
   readonly bundle: GeneratedBundle;
 }
 
-const compilerStages: readonly CompilerStage[] = [
-  "grammar-parse",
-  "grammar-analysis",
+const runtimePlanningStages: readonly RuntimePlanningStage[] = [
   "regex-automata",
   "literal-overlap",
   "combined-lexer-dfa",
-  "bnf-lowering",
+  "terminal-lowering",
   "token-overlap",
   "token-shadowing",
   "unused-skips",
   "lexer-encoding",
+];
+
+const compilerStages: readonly CompilerStage[] = [
+  "grammar-parse",
+  "grammar-analysis",
+  ...runtimePlanningStages,
   "runtime-plan-total",
   "wasm-plan",
   "bundle-emission",
@@ -245,33 +248,24 @@ function runPipeline(
     throw new Error(`Fixture ${name} did not produce a grammar document.`);
   }
 
-  const runtimeOptions = wasmRuntimePlanningOptions({});
-  let regexNestingLimit = DEFAULT_REGEX_NESTING_LIMIT;
-  if (runtimeOptions.regexNestingLimit !== undefined) {
-    regexNestingLimit = runtimeOptions.regexNestingLimit;
-  }
   stageStarted = performance.now();
   const analyzed = analyzeGrammarDocumentForWasm(parsed.grammar, {
     name,
-    regexLimits: {
-      sourceLengthLimit: runtimeOptions.regexSourceLengthLimit,
-      nestingLimit: regexNestingLimit,
-    },
-    grammarExpressionDepthLimit: runtimeOptions.grammarExpressionDepthLimit,
+    regexLimits: { nestingLimit: DEFAULT_REGEX_NESTING_LIMIT },
   });
   stageMs["grammar-analysis"] = performance.now() - stageStarted;
   throwOnDiagnostics(name, analyzed.diagnostics);
 
   const planningMeasurements: RuntimePlanningMeasurement[] = [];
   stageStarted = performance.now();
-  const runtimePlanResult = planWasmLexerRuntime(
+  const runtimePlanResult = planRuntimeLexer(
     analyzed,
-    runtimeOptions,
+    {},
     (measurement) => planningMeasurements.push(measurement),
   );
   stageMs["runtime-plan-total"] = performance.now() - stageStarted;
   throwOnDiagnostics(name, runtimePlanResult.diagnostics);
-  if (!isRuntimePlan(runtimePlanResult)) {
+  if (!("lexer" in runtimePlanResult)) {
     throw new Error(`Fixture ${name} did not produce a runtime plan.`);
   }
   for (const measurement of planningMeasurements) {
@@ -283,11 +277,11 @@ function runPipeline(
     analyzed,
     {},
     metadata,
-    runtimePlanResult,
+    { runtimePlan: runtimePlanResult },
   );
   stageMs["wasm-plan"] = performance.now() - stageStarted;
   throwOnDiagnostics(name, wasmPlanResult.diagnostics);
-  if (!isWasmPlan(wasmPlanResult)) {
+  if (!("wasm" in wasmPlanResult)) {
     throw new Error(`Fixture ${name} did not produce a Wasm plan.`);
   }
 
@@ -319,18 +313,6 @@ function emptyStageRecord(): Record<CompilerStage, number> {
     stages[stage] = 0;
   }
   return stages;
-}
-
-function isRuntimePlan(
-  result: RuntimeLexerPlan | { diagnostics: readonly Diagnostic[] },
-): result is RuntimeLexerPlan {
-  return "lexer" in result;
-}
-
-function isWasmPlan(
-  result: WasmPlan | { diagnostics: readonly Diagnostic[] },
-): result is WasmPlan {
-  return "wasm" in result;
 }
 
 function throwOnDiagnostics(
@@ -468,7 +450,7 @@ function renderTextReport(report: CompilerBenchReport): string {
         formatDistribution(fixture.steadyMs["runtime-plan-total"])
       }`,
     );
-    for (const stage of runtimePlanningStages()) {
+    for (const stage of runtimePlanningStages) {
       const distribution = fixture.steadyMs[stage];
       lines.push(
         `    ${stage}: ${formatDistribution(distribution)}, ${
@@ -486,19 +468,6 @@ function renderTextReport(report: CompilerBenchReport): string {
     );
   }
   return lines.join("\n");
-}
-
-function runtimePlanningStages(): readonly RuntimePlanningStage[] {
-  return [
-    "regex-automata",
-    "literal-overlap",
-    "combined-lexer-dfa",
-    "bnf-lowering",
-    "token-overlap",
-    "token-shadowing",
-    "unused-skips",
-    "lexer-encoding",
-  ];
 }
 
 function formatDistribution(measurement: SampleDistribution): string {

@@ -3,16 +3,23 @@
 Run these checks before publishing:
 
 ```sh
+deno fmt --check
+deno lint
+deno task check:grammar-rs
+deno task build:island-parser:check
 deno task build:wasm-engine:check
 deno task build:grammar-parser:check
 deno task check
 deno task test
 deno task test:fuzz -- --seed 12345 --max-time-ms 30000 --artifacts tmp/fuzz-artifacts
+deno task bootstrap
+deno task bootstrap:check
 for d in examples/funcfuck examples/gpu-duck; do (cd "$d" && deno task test); done
-deno task bench:compiler --json compiler-bench.json
-deno task bench:runtime --json runtime-bench.json
+mkdir -p tmp
+deno task bench:compiler --json tmp/compiler-bench.json
+deno task bench:runtime -- --json runtime-bench.json
 deno task size:check
-deno task inspect-plan generated/wasm/parser.plan
+deno task inspect-plan examples/funcfuck/generated/wasm/parser.plan
 deno task publish:dry-run
 ```
 
@@ -21,8 +28,8 @@ Manual review:
 - no giant generated runtime directories are checked into examples;
 - default generated output writes external `parser.wasm` and `parser.plan` files
   instead of embedding Wasm byte arrays in TypeScript;
-- `fixtures/perf/large-runtime` stays within current budgets and records target
-  budget deltas;
+- `fixtures/perf/wasm/island-statements` stays within current budgets and
+  records target budget deltas;
 - runtime parser plans contain no LR state, ACTION, GOTO, production, or reducer
   sections;
 - Wasm cold start and small-file parse numbers are present in the benchmark

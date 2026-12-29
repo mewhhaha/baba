@@ -1,11 +1,11 @@
+import { generate, parseMetadata } from "../src/mod.ts";
+export { generate, parseMetadata };
 export {
   applyBundle,
   BabaError,
   compile,
   formatDiagnostic,
-  generate,
   parseGrammar as parsePublicGrammar,
-  parseMetadata,
   validateGrammar,
 } from "../src/mod.ts";
 export type { Diagnostic, GrammarDocument } from "../src/ast.ts";
@@ -179,4 +179,23 @@ export async function denoCheck(path: string): Promise<void> {
       `${decoder.decode(output.stdout)}${decoder.decode(output.stderr)}`,
     );
   }
+}
+
+/** Build from checked-in inputs so a clean checkout can run the GPU tests. */
+export async function examplePlan(
+  example: "funcfuck" | "gpu-duck",
+): Promise<Uint8Array> {
+  const base = new URL(`../examples/${example}/`, import.meta.url);
+  const [grammar, metadata] = await Promise.all([
+    Deno.readTextFile(new URL("grammar.baba", base)),
+    Deno.readTextFile(new URL("baba.json", base)),
+  ]);
+  const { files } = generate(grammar, {
+    name: example.replace("-", "_"),
+    rootRule: "module",
+    metadata: parseMetadata(metadata),
+  });
+  const plan = files.find((file) => file.path === "wasm/parser.plan");
+  assert(plan?.encoding === "binary", `Missing parser.plan for ${example}`);
+  return plan.content;
 }

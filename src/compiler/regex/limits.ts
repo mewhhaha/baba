@@ -35,15 +35,15 @@ export class RegexResourceLimitError extends Error {
 export function enforceRegexAstNodeLimit(
   ast: RegexAst,
   limits: RegexCompilerLimits,
-): void {
+): number {
   const limit = limits.astNodeLimit;
-  if (limit === undefined) return;
   const count = countRegexAstNodes(ast);
-  if (count > limit) {
+  if (limit !== undefined && count > limit) {
     throw new RegexResourceLimitError(
       "REGEX_AST_NODE_LIMIT",
       `regex AST has ${count} nodes, exceeding the configured limit (${limit}).`,
       limit,
     );
   }
+  return count;
 }

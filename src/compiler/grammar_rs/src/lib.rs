@@ -218,30 +218,185 @@ struct Token {
     span: SourceSpan,
 }
 
+impl SourceSpan {
+    fn through(self, end: usize) -> Self {
+        Self { end, ..self }
+    }
+}
+
+impl Token {
+    fn is(&self, text: &str) -> bool {
+        matches!(self.kind, TokenKind::Identifier | TokenKind::Symbol) && self.text == text
+    }
+}
+
 struct Lexer<'a> {
-    source: &'a str,
-    line_starts: Vec<usize>,
-    tokens: Vec<Token>,
-    diagnostics: Vec<Diagnostic>,
-    index: usize,
+    remaining: &'a str,
+    offset: usize,
+    line: usize,
+    line_start: usize,
 }
 
 struct Parser {
     tokens: Vec<Token>,
-    line_starts: Vec<usize>,
     diagnostics: Vec<Diagnostic>,
     current: usize,
+    group_depth: usize,
+    postfix_depth: usize,
+    nesting_error: bool,
 }
 
 pub fn parse_grammar(source: &str) -> ParseResult {
-    let lexed = Lexer::new(source).lex();
-    Parser {
-        tokens: lexed.tokens,
-        line_starts: lexed.line_starts,
-        diagnostics: lexed.diagnostics,
-        current: 0,
+    Lexer {
+        remaining: source,
+        offset: 0,
+        line: 1,
+        line_start: 0,
     }
+    .lex()
     .parse()
+}
+
+impl Lexer<'_> {
+    // All public offsets index JS strings. Track UTF-16 while consuming UTF-8 once.
+    fn advance(&mut self) -> Option<char> {
+        let c = self.remaining.chars().next()?;
+        self.remaining = &self.remaining[c.len_utf8()..];
+        self.offset += c.len_utf16();
+        if c == '\n' || (c == '\r' && !self.remaining.starts_with('\n')) {
+            self.line += 1;
+            self.line_start = self.offset;
+        }
+        Some(c)
+    }
+
+    fn lex(mut self) -> Parser {
+        let mut tokens = Vec::new();
+        let mut diagnostics = Vec::new();
+        loop {
+            let start = SourceSpan {
+                start: self.offset,
+                end: self.offset,
+                line: self.line,
+                column: self.offset - self.line_start + 1,
+            };
+            let rest = self.remaining;
+            let Some(c) = self.advance() else {
+                tokens.push(Token {
+                    kind: TokenKind::Eof,
+                    text: "<eof>".into(),
+                    span: start,
+                });
+                break;
+            };
+            if matches!(c, ' ' | '\t' | '\r' | '\n') {
+                continue;
+            }
+            if c == '#' || (c == '/' && self.remaining.starts_with('/')) {
+                while !self.remaining.is_empty() && !self.remaining.starts_with(['\r', '\n']) {
+                    self.advance();
+                }
+                continue;
+            }
+            let mut error = None;
+            let (kind, text) = match c {
+                '-' if self.remaining.starts_with('>') => {
+                    self.advance();
+                    (TokenKind::Arrow, "->".into())
+                }
+                '"' => {
+                    let mut value = String::new();
+                    loop {
+                        match self.advance() {
+                            Some('"') => break,
+                            Some('\\') if !self.remaining.is_empty() => {
+                                value.push(self.advance().unwrap())
+                            }
+                            Some(ch) => value.push(ch),
+                            None => {
+                                error = Some("Unterminated string literal.");
+                                break;
+                            }
+                        }
+                    }
+                    (TokenKind::Literal, value)
+                }
+                '/' => {
+                    let pattern = self.remaining;
+                    let mut escaped = false;
+                    let mut in_class = false;
+                    while !self.remaining.is_empty() && !self.remaining.starts_with(['\n', '\r']) {
+                        if !escaped && !in_class && self.remaining.starts_with('/') {
+                            break;
+                        }
+                        let ch = self.advance().unwrap();
+                        if escaped {
+                            escaped = false;
+                        } else {
+                            match ch {
+                                '\\' => escaped = true,
+                                '[' => in_class = true,
+                                ']' => in_class = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let value = pattern[..pattern.len() - self.remaining.len()].to_owned();
+                    if self.remaining.starts_with('/') {
+                        self.advance();
+                    } else {
+                        error = Some("Unterminated regex literal.");
+                    }
+                    (TokenKind::Regex, value)
+                }
+                'a'..='z' | 'A'..='Z' | '_' | '0'..='9' => {
+                    let numeric = c.is_ascii_digit();
+                    while let Some(&next) = self.remaining.as_bytes().first() {
+                        if !next.is_ascii_digit()
+                            && (numeric || !(next.is_ascii_alphabetic() || next == b'_'))
+                        {
+                            break;
+                        }
+                        self.remaining = &self.remaining[1..];
+                        self.offset += 1;
+                    }
+                    let kind = if numeric {
+                        TokenKind::Number
+                    } else {
+                        TokenKind::Identifier
+                    };
+                    (kind, rest[..rest.len() - self.remaining.len()].to_owned())
+                }
+                '=' | ';' | '|' | '{' | '}' | '[' | ']' | '(' | ')' | '?' | '*' | '+' | '%'
+                | ':' | ',' | '.' => (TokenKind::Symbol, c.to_string()),
+                _ => {
+                    diagnostics.push(Diagnostic {
+                        code: "GRAMMAR_PARSE_ERROR",
+                        message: format!("Unexpected character '{}'.", c),
+                        span: start.through(self.offset),
+                    });
+                    continue;
+                }
+            };
+            let span = start.through(self.offset);
+            tokens.push(Token { kind, text, span });
+            if let Some(message) = error {
+                diagnostics.push(Diagnostic {
+                    code: "GRAMMAR_PARSE_ERROR",
+                    message: message.into(),
+                    span,
+                });
+            }
+        }
+        Parser {
+            tokens,
+            diagnostics,
+            current: 0,
+            group_depth: 0,
+            postfix_depth: 0,
+            nesting_error: false,
+        }
+    }
 }
 
 #[no_mangle]
@@ -282,274 +437,9 @@ pub unsafe extern "C" fn grammar_parser_free_result(ptr: *mut u8, len: usize) {
     drop(Box::from_raw(slice));
 }
 
-struct LexerResult {
-    tokens: Vec<Token>,
-    diagnostics: Vec<Diagnostic>,
-    line_starts: Vec<usize>,
-}
-
-impl<'a> Lexer<'a> {
-    fn new(source: &'a str) -> Self {
-        Self {
-            source,
-            line_starts: create_line_starts(source),
-            tokens: Vec::new(),
-            diagnostics: Vec::new(),
-            index: 0,
-        }
-    }
-
-    fn lex(mut self) -> LexerResult {
-        while self.index < self.source.len() {
-            let current = self.byte_at(self.index);
-            if is_whitespace(current) {
-                self.index += 1;
-                continue;
-            }
-
-            if current == b'#' {
-                self.skip_line_comment(1);
-                continue;
-            }
-
-            if current == b'/' && self.byte_at_optional(self.index + 1) == Some(b'/') {
-                self.skip_line_comment(2);
-                continue;
-            }
-
-            let start = self.index;
-            if current == b'-' && self.byte_at_optional(self.index + 1) == Some(b'>') {
-                self.index += 2;
-                self.push_token(TokenKind::Arrow, "->".to_string(), start, self.index);
-                continue;
-            }
-
-            if current == b'"' {
-                self.read_string(start);
-                continue;
-            }
-
-            if current == b'/' {
-                self.read_regex(start);
-                continue;
-            }
-
-            if is_ident_start(current) {
-                self.index += 1;
-                while self.index < self.source.len() && is_ident_part(self.byte_at(self.index)) {
-                    self.index += 1;
-                }
-                self.push_token(
-                    TokenKind::Identifier,
-                    self.source[start..self.index].to_string(),
-                    start,
-                    self.index,
-                );
-                continue;
-            }
-
-            if current.is_ascii_digit() {
-                self.index += 1;
-                while self.index < self.source.len() && self.byte_at(self.index).is_ascii_digit() {
-                    self.index += 1;
-                }
-                self.push_token(
-                    TokenKind::Number,
-                    self.source[start..self.index].to_string(),
-                    start,
-                    self.index,
-                );
-                continue;
-            }
-
-            if is_symbol(current) {
-                self.index += 1;
-                self.push_token(
-                    TokenKind::Symbol,
-                    self.source[start..self.index].to_string(),
-                    start,
-                    self.index,
-                );
-                continue;
-            }
-
-            self.diagnostics.push(Diagnostic {
-                code: "GRAMMAR_PARSE_ERROR",
-                message: format!("Unexpected character '{}'.", current as char),
-                span: span_at(&self.line_starts, start, start + 1),
-            });
-            self.index += 1;
-        }
-
-        let eof = self.source.len();
-        self.push_token(TokenKind::Eof, "<eof>".to_string(), eof, eof);
-        LexerResult {
-            tokens: self.tokens,
-            diagnostics: self.diagnostics,
-            line_starts: self.line_starts,
-        }
-    }
-
-    fn read_string(&mut self, start: usize) {
-        self.index += 1;
-        let mut value = String::new();
-        while self.index < self.source.len() && self.byte_at(self.index) != b'"' {
-            if self.byte_at(self.index) == b'\\' {
-                self.index += 1;
-                if self.index >= self.source.len() {
-                    break;
-                }
-            }
-            let character = self.char_at(self.index);
-            value.push(character);
-            self.index += character.len_utf8();
-        }
-        if self.index >= self.source.len() {
-            let span = span_at(&self.line_starts, start, self.index);
-            self.tokens.push(Token {
-                kind: TokenKind::Literal,
-                text: value,
-                span,
-            });
-            self.diagnostics.push(Diagnostic {
-                code: "GRAMMAR_PARSE_ERROR",
-                message: "Unterminated string literal.".to_string(),
-                span,
-            });
-            return;
-        }
-        self.index += 1;
-        self.tokens.push(Token {
-            kind: TokenKind::Literal,
-            text: value,
-            span: span_at(&self.line_starts, start, self.index),
-        });
-    }
-
-    fn read_regex(&mut self, start: usize) {
-        self.index += 1;
-        let mut pattern = String::new();
-        let mut escaped = false;
-        let mut in_class = false;
-        while self.index < self.source.len() {
-            let current = self.byte_at(self.index);
-            if current == b'\n' || current == b'\r' {
-                let span = span_at(&self.line_starts, start, self.index);
-                self.tokens.push(Token {
-                    kind: TokenKind::Regex,
-                    text: pattern,
-                    span,
-                });
-                self.diagnostics.push(Diagnostic {
-                    code: "GRAMMAR_PARSE_ERROR",
-                    message: "Unterminated regex literal.".to_string(),
-                    span,
-                });
-                return;
-            }
-            if escaped {
-                let character = self.char_at(self.index);
-                pattern.push(character);
-                escaped = false;
-                self.index += character.len_utf8();
-                continue;
-            }
-            if current == b'\\' {
-                pattern.push(current as char);
-                escaped = true;
-                self.index += 1;
-                continue;
-            }
-            if current == b'[' {
-                in_class = true;
-                pattern.push(current as char);
-                self.index += 1;
-                continue;
-            }
-            if current == b']' {
-                in_class = false;
-                pattern.push(current as char);
-                self.index += 1;
-                continue;
-            }
-            if current == b'/' && !in_class {
-                self.index += 1;
-                self.tokens.push(Token {
-                    kind: TokenKind::Regex,
-                    text: pattern,
-                    span: span_at(&self.line_starts, start, self.index),
-                });
-                return;
-            }
-            let character = self.char_at(self.index);
-            pattern.push(character);
-            self.index += character.len_utf8();
-        }
-
-        let span = span_at(&self.line_starts, start, self.index);
-        self.tokens.push(Token {
-            kind: TokenKind::Regex,
-            text: pattern,
-            span,
-        });
-        self.diagnostics.push(Diagnostic {
-            code: "GRAMMAR_PARSE_ERROR",
-            message: "Unterminated regex literal.".to_string(),
-            span,
-        });
-    }
-
-    fn skip_line_comment(&mut self, prefix_len: usize) {
-        self.index += prefix_len;
-        while self.index < self.source.len() && self.byte_at(self.index) != b'\n' {
-            self.index += 1;
-        }
-    }
-
-    fn push_token(&mut self, kind: TokenKind, text: String, start: usize, end: usize) {
-        self.tokens.push(Token {
-            kind,
-            text,
-            span: span_at(&self.line_starts, start, end),
-        });
-    }
-
-    fn byte_at(&self, index: usize) -> u8 {
-        self.source.as_bytes()[index]
-    }
-
-    /// Reads the whole UTF-8 character starting at `index`.
-    ///
-    /// The scanner navigates by byte offset, which is correct for the ASCII
-    /// delimiters it looks for: every byte of a multi-byte UTF-8 sequence is
-    /// >= 0x80, so it can never be mistaken for `/`, `[`, `]`, `\` or a
-    /// newline. Token *text* is a different matter. Pushing `byte as char`
-    /// widens each byte to the code point of its own numeric value, so `À`
-    /// (U+00C0, encoded `C3 80`) becomes the two code points U+00C3 and
-    /// U+0080. Callers must push whole characters and advance by
-    /// `len_utf8()`.
-    ///
-    /// `index` is always on a character boundary because every caller advances
-    /// by a whole character or past a single ASCII byte.
-    fn char_at(&self, index: usize) -> char {
-        let mut characters = self.source[index..].chars();
-        match characters.next() {
-            Some(character) => character,
-            None => panic!("char_at called at or past the end of the source"),
-        }
-    }
-
-    fn byte_at_optional(&self, index: usize) -> Option<u8> {
-        if index < self.source.len() {
-            return Some(self.source.as_bytes()[index]);
-        }
-        None
-    }
-}
-
 impl Parser {
     fn parse(mut self) -> ParseResult {
-        let start = self.peek().span.start;
+        let start = self.peek().span;
         let mut name = None;
         if self.match_text("grammar") {
             if let Some(token) = self.expect_kind(TokenKind::Identifier, "Expected grammar name.") {
@@ -573,7 +463,7 @@ impl Parser {
             grammar: Some(GrammarDocument {
                 name,
                 declarations,
-                span: self.span(start, end),
+                span: start.through(end),
             }),
             diagnostics: self.diagnostics,
         }
@@ -621,9 +511,9 @@ impl Parser {
         if self.match_text("priority") {
             let priority_token = self.expect_kind(TokenKind::Number, "Expected priority value.");
             if let Some(token) = priority_token {
-                let parsed = parse_u32(&token.text);
+                let parsed = token.text.parse::<u32>().ok();
                 if parsed.is_none() {
-                    self.report_at(&token, "Invalid priority value.");
+                    self.report_at(token.span, "Invalid priority value.");
                 }
                 priority = parsed;
             }
@@ -649,7 +539,7 @@ impl Parser {
             transition = self.parse_mode_transition();
         }
 
-        if !self.expect_text("=").is_some() {
+        if self.expect_text("=").is_none() {
             self.synchronize_top_level();
             return None;
         }
@@ -679,7 +569,7 @@ impl Parser {
             channel,
             mode: local_mode_name,
             transition,
-            span: self.span(kind_token.span.start, semicolon.span.end),
+            span: kind_token.span.through(semicolon.span.end),
         })
     }
 
@@ -715,7 +605,7 @@ impl Parser {
         Some(ModeDeclaration {
             name,
             declarations,
-            span: self.span(mode_token.span.start, close.unwrap().span.end),
+            span: mode_token.span.through(close.unwrap().span.end),
         })
     }
 
@@ -726,7 +616,7 @@ impl Parser {
             self.synchronize_top_level();
             return None;
         }
-        if !self.expect_text("=").is_some() {
+        if self.expect_text("=").is_none() {
             self.synchronize_top_level();
             return None;
         }
@@ -739,7 +629,7 @@ impl Parser {
         Some(LayoutDeclaration {
             name: name_token.unwrap().text,
             expression: expression.unwrap(),
-            span: self.span(layout_token.span.start, semicolon.unwrap().span.end),
+            span: layout_token.span.through(semicolon.unwrap().span.end),
         })
     }
 
@@ -753,34 +643,31 @@ impl Parser {
         let name = name.unwrap();
         Some(NamedDeclaration {
             name: name.text,
-            span: self.span(export_token.span.start, name.span.end),
+            span: export_token.span.through(name.span.end),
         })
     }
 
     fn parse_import_declaration(&mut self) -> Option<ImportDeclaration> {
         let import_token = self.advance();
         let mut source = None;
-        let mut source_span = None;
         if self.check_kind(TokenKind::Literal) {
             let token = self.advance();
             source = Some(token.text);
-            source_span = Some(token.span);
         } else if self.check_kind(TokenKind::Identifier) {
             if let Some(name) = self.parse_qualified_name("Expected imported module name.") {
                 source = Some(name.text);
-                source_span = Some(name.span);
             }
         } else {
             self.report_here("Expected imported module name.");
         }
         let semicolon = self.expect_text(";");
-        if source.is_none() || source_span.is_none() || semicolon.is_none() {
+        if source.is_none() || semicolon.is_none() {
             self.synchronize_top_level();
             return None;
         }
         Some(ImportDeclaration {
             source: source.unwrap(),
-            span: self.span(import_token.span.start, semicolon.unwrap().span.end),
+            span: import_token.span.through(semicolon.unwrap().span.end),
         })
     }
 
@@ -794,7 +681,7 @@ impl Parser {
         let name = name.unwrap();
         Some(NamedDeclaration {
             name: name.text,
-            span: self.span(module_token.span.start, name.span.end),
+            span: module_token.span.through(name.span.end),
         })
     }
 
@@ -805,7 +692,7 @@ impl Parser {
             self.synchronize_top_level();
             return None;
         }
-        if !self.expect_text("=").is_some() {
+        if self.expect_text("=").is_none() {
             self.synchronize_top_level();
             return None;
         }
@@ -819,7 +706,7 @@ impl Parser {
         Some(ExtensionDeclaration {
             target: target.text,
             expression: expression.unwrap(),
-            span: self.span(extend_token.span.start, semicolon.unwrap().span.end),
+            span: extend_token.span.through(semicolon.unwrap().span.end),
         })
     }
 
@@ -831,12 +718,9 @@ impl Parser {
             });
         }
         if transition_token.text == "push" || transition_token.text == "mode" {
-            let mode_token = self.expect_kind(TokenKind::Identifier, "Expected lexer mode name.");
-            if mode_token.is_none() {
-                return None;
-            }
-            let mode_token = mode_token.unwrap();
-            let span = self.span(transition_token.span.start, mode_token.span.end);
+            let mode_token =
+                self.expect_kind(TokenKind::Identifier, "Expected lexer mode name.")?;
+            let span = transition_token.span.through(mode_token.span.end);
             if transition_token.text == "push" {
                 return Some(ModeTransition::Push {
                     mode: mode_token.text,
@@ -848,40 +732,32 @@ impl Parser {
                 span,
             });
         }
-        self.report_at(&transition_token, "Expected lexer mode transition.");
+        self.report_at(transition_token.span, "Expected lexer mode transition.");
         None
     }
 
     fn parse_qualified_name(&mut self, message: &str) -> Option<QualifiedName> {
-        let first = self.expect_kind(TokenKind::Identifier, message);
-        if first.is_none() {
-            return None;
-        }
-        let first = first.unwrap();
+        let first = self.expect_kind(TokenKind::Identifier, message)?;
         let mut text = first.text;
         let mut end = first.span.end;
         while self.match_text(".") {
-            let part = self.expect_kind(TokenKind::Identifier, "Expected name after '.'.");
-            if part.is_none() {
-                return None;
-            }
-            let part = part.unwrap();
+            let part = self.expect_kind(TokenKind::Identifier, "Expected name after '.'.")?;
             text.push('.');
             text.push_str(&part.text);
             end = part.span.end;
         }
         Some(QualifiedName {
             text,
-            span: self.span(first.span.start, end),
+            span: first.span.through(end),
         })
     }
 
     fn parse_rule(&mut self) -> Option<RuleDeclaration> {
         let name_token = self.advance();
         let mut annotations = Vec::new();
-        if self.match_text("sync") {
-            let sync_token = self.previous();
-            if !self.expect_text("=").is_some() {
+        if self.check_text("sync") {
+            let sync_token = self.advance();
+            if self.expect_text("=").is_none() {
                 self.synchronize_top_level();
                 return None;
             }
@@ -898,9 +774,13 @@ impl Parser {
             let semicolon = semicolon.unwrap();
             annotations.push(RuleAnnotation::Sync {
                 expression: expression.unwrap(),
-                span: self.span(sync_token.span.start, semicolon.span.end),
+                span: sync_token.span.through(semicolon.span.end),
             });
-            let empty_span = self.span(name_token.span.end, name_token.span.end);
+            let empty_span = SourceSpan {
+                start: name_token.span.end,
+                column: name_token.span.column + name_token.span.end - name_token.span.start,
+                ..name_token.span
+            };
             return Some(RuleDeclaration {
                 name: name_token.text,
                 annotations,
@@ -908,11 +788,11 @@ impl Parser {
                     items: Vec::new(),
                     span: empty_span,
                 },
-                span: self.span(name_token.span.start, semicolon.span.end),
+                span: name_token.span.through(semicolon.span.end),
             });
         }
 
-        if !self.expect_text("=").is_some() {
+        if self.expect_text("=").is_none() {
             self.synchronize_top_level();
             return None;
         }
@@ -938,23 +818,16 @@ impl Parser {
             name: name_token.text,
             annotations,
             expression,
-            span: self.span(name_token.span.start, end),
+            span: name_token.span.through(end),
         })
     }
 
     fn parse_rule_expression(&mut self) -> Option<Expression> {
         if self.rule_starts_expression_island() {
-            let atom = self.parse_constructed_field();
-            if atom.is_none() {
-                return None;
-            }
-            return self.parse_expression_island(atom.unwrap());
+            let atom = self.parse_field()?;
+            return self.parse_expression_island(atom);
         }
-        let first = self.parse_choice();
-        if first.is_none() {
-            return None;
-        }
-        let first = first.unwrap();
+        let first = self.parse_choice()?;
         if self.check_text("{") && self.next_starts_expression_operator() {
             return self.parse_expression_island(first);
         }
@@ -971,11 +844,8 @@ impl Parser {
                 self.advance();
             }
         }
-        let close = self.expect_text("}");
-        if close.is_none() {
-            return None;
-        }
-        let span = self.span(expression_span(&atom).start, close.unwrap().span.end);
+        let close = self.expect_text("}")?;
+        let span = expression_span(&atom).through(close.span.end);
         Some(Expression::ExpressionIsland {
             atom: Box::new(atom),
             operators,
@@ -987,19 +857,11 @@ impl Parser {
         let kind_token = self.expect_one_of_text(
             &["infix", "prefix", "postfix"],
             "Expected expression operator kind.",
-        );
-        if kind_token.is_none() {
-            return None;
-        }
-        let kind_token = kind_token.unwrap();
+        )?;
         let mut associativity = None;
         if kind_token.text == "infix" {
             let assoc_token =
-                self.expect_one_of_text(&["left", "right", "none"], "Expected associativity.");
-            if assoc_token.is_none() {
-                return None;
-            }
-            let assoc_token = assoc_token.unwrap();
+                self.expect_one_of_text(&["left", "right", "none"], "Expected associativity.")?;
             associativity = Some(if assoc_token.text == "left" {
                 Associativity::Left
             } else if assoc_token.text == "right" {
@@ -1010,16 +872,12 @@ impl Parser {
         }
         let precedence_token = self.expect_kind(TokenKind::Number, "Expected precedence.");
         let token = self.parse_terminal_pattern("Expected expression operator token.");
-        if precedence_token.is_none() || token.is_none() {
+        let precedence_token = precedence_token?;
+        let token = token?;
+        let Ok(precedence) = precedence_token.text.parse::<u32>() else {
+            self.report_at(precedence_token.span, "Invalid expression precedence.");
             return None;
-        }
-        let precedence_token = precedence_token.unwrap();
-        let precedence = parse_u32(&precedence_token.text);
-        if precedence.is_none() {
-            self.report_at(&precedence_token, "Invalid expression precedence.");
-            return None;
-        }
-        let token = token.unwrap();
+        };
         let kind = if kind_token.text == "infix" {
             ExpressionOperatorKind::Infix
         } else if kind_token.text == "prefix" {
@@ -1027,22 +885,22 @@ impl Parser {
         } else {
             ExpressionOperatorKind::Postfix
         };
-        let span = self.span(kind_token.span.start, terminal_pattern_span(&token).end);
+        let span = kind_token.span.through(terminal_pattern_span(&token).end);
         Some(ExpressionOperator {
             kind,
             associativity,
-            precedence: precedence.unwrap(),
+            precedence,
             token,
             span,
         })
     }
 
     fn parse_choice(&mut self) -> Option<Expression> {
-        let first = self.parse_sequence();
-        if first.is_none() {
-            return None;
+        let first = self.parse_sequence()?;
+        if !self.check_text("|") {
+            return Some(first);
         }
-        let mut options = vec![first.unwrap()];
+        let mut options = vec![first];
         while self.match_text("|") {
             if let Some(next) = self.parse_sequence() {
                 options.push(next);
@@ -1053,14 +911,14 @@ impl Parser {
         if options.len() == 1 {
             return Some(options.remove(0));
         }
-        let span = expression_span_between(&options[0], &options[options.len() - 1], self);
+        let span = expression_span_between(&options[0], &options[options.len() - 1]);
         Some(Expression::Choice { options, span })
     }
 
     fn parse_sequence(&mut self) -> Option<Expression> {
         let mut items = Vec::new();
         while self.is_expression_start() {
-            if let Some(expression) = self.parse_constructed_field() {
+            if let Some(expression) = self.parse_field() {
                 items.push(expression);
             } else {
                 break;
@@ -1070,35 +928,32 @@ impl Parser {
             self.report_here("Expected expression.");
             return None;
         }
-        let mut expression = if items.len() == 1 {
+        let expression = if items.len() == 1 {
             items.remove(0)
         } else {
-            let span = expression_span_between(&items[0], &items[items.len() - 1], self);
+            let span = expression_span_between(&items[0], &items[items.len() - 1]);
             Expression::Sequence { items, span }
         };
-        if self.match_kind(TokenKind::Arrow) {
-            let arrow = self.previous();
-            if let Some(constructor) = self.parse_constructor(expression.clone(), arrow) {
-                expression = constructor;
+        if self.check_kind(TokenKind::Arrow) {
+            let arrow = self.advance();
+            if let Some((name, arguments, span)) = self.parse_constructor(arrow.span) {
+                return Some(Expression::Constructor {
+                    expression: Box::new(expression),
+                    name,
+                    arguments,
+                    span,
+                });
             }
         }
         Some(expression)
-    }
-
-    fn parse_constructed_field(&mut self) -> Option<Expression> {
-        self.parse_field()
     }
 
     fn parse_field(&mut self) -> Option<Expression> {
         if self.check_kind(TokenKind::Identifier) && self.check_next_text(":") {
             let name = self.advance();
             self.expect_text(":");
-            let expression = self.parse_separator();
-            if expression.is_none() {
-                return None;
-            }
-            let expression = expression.unwrap();
-            let span = self.span(name.span.start, expression_span(&expression).end);
+            let expression = self.parse_separator()?;
+            let span = name.span.through(expression_span(&expression).end);
             return Some(Expression::Field {
                 name: name.text,
                 expression: Box::new(expression),
@@ -1109,166 +964,123 @@ impl Parser {
     }
 
     fn parse_separator(&mut self) -> Option<Expression> {
-        let mut expression = self.parse_postfix();
-        if expression.is_none() {
-            return None;
+        let item = self.parse_postfix()?;
+        if !self.match_text("%") {
+            return Some(item);
         }
-        if self.match_text("%") {
-            let separator = self.parse_postfix();
-            if separator.is_none() {
-                return None;
-            }
-            let item = expression.unwrap();
-            let separator = separator.unwrap();
-            let span = expression_span_between(&item, &separator, self);
-            expression = Some(Expression::Separated {
-                item: Box::new(item),
-                separator: Box::new(separator),
-                span,
-            });
-        }
-        expression
+        let separator = self.parse_postfix()?;
+        let span = expression_span_between(&item, &separator);
+        Some(Expression::Separated {
+            item: Box::new(item),
+            separator: Box::new(separator),
+            span,
+        })
     }
 
     fn parse_postfix(&mut self) -> Option<Expression> {
-        let mut expression = self.parse_primary();
-        if expression.is_none() {
-            return None;
+        // Siblings are independent. Postfix operators outside a group wrap its
+        // deepest branch and must count against the same nesting limit.
+        let sibling_depth = std::mem::take(&mut self.postfix_depth);
+        let mut inner = self.parse_primary()?;
+        while self.check_text("?") || self.check_text("*") || self.check_text("+") {
+            self.postfix_depth += 1;
+            if self.postfix_depth > 1024 {
+                self.reject_nesting("Grammar postfix nesting exceeds 1024 levels.");
+                return None;
+            }
+            let op = self.advance();
+            let span = expression_span(&inner).through(op.span.end);
+            let expression = Box::new(inner);
+            inner = match op.text.as_str() {
+                "?" => Expression::Optional { expression, span },
+                "*" => Expression::Repeat { expression, span },
+                "+" => Expression::Repeat1 { expression, span },
+                _ => unreachable!(),
+            };
         }
-        loop {
-            if self.match_text("?") {
-                let operator = self.previous();
-                let inner = expression.unwrap();
-                expression = Some(Expression::Optional {
-                    span: self.span(expression_span(&inner).start, operator.span.end),
-                    expression: Box::new(inner),
-                });
-                continue;
-            }
-            if self.match_text("*") {
-                let operator = self.previous();
-                let inner = expression.unwrap();
-                expression = Some(Expression::Repeat {
-                    span: self.span(expression_span(&inner).start, operator.span.end),
-                    expression: Box::new(inner),
-                });
-                continue;
-            }
-            if self.match_text("+") {
-                let operator = self.previous();
-                let inner = expression.unwrap();
-                expression = Some(Expression::Repeat1 {
-                    span: self.span(expression_span(&inner).start, operator.span.end),
-                    expression: Box::new(inner),
-                });
-                continue;
-            }
-            return expression;
-        }
+        self.postfix_depth = self.postfix_depth.max(sibling_depth);
+        Some(inner)
     }
 
     fn parse_primary(&mut self) -> Option<Expression> {
-        if self.match_kind(TokenKind::Identifier) {
-            let token = self.previous();
+        if self.check_kind(TokenKind::Identifier) {
+            let token = self.advance();
             return Some(Expression::Ref {
                 name: token.text,
                 span: token.span,
             });
         }
-        if self.match_kind(TokenKind::Literal) {
-            let token = self.previous();
+        if self.check_kind(TokenKind::Literal) {
+            let token = self.advance();
             return Some(Expression::Literal {
                 value: token.text,
                 span: token.span,
             });
         }
-        if self.match_text("(") {
-            return self.parse_delimited_expression(")");
+        let close = if self.check_text("(") {
+            ")"
+        } else if self.check_text("[") {
+            "]"
+        } else if self.check_text("{") {
+            "}"
+        } else {
+            self.report_here("Expected expression.");
+            return None;
+        };
+        if self.group_depth >= 256 {
+            self.reject_nesting("Grammar group nesting exceeds 256 levels.");
+            return None;
         }
-        if self.match_text("[") {
-            let start = self.previous().span.start;
-            let expression = self.parse_choice();
-            let close = self.expect_text("]");
-            if expression.is_none() || close.is_none() {
-                return None;
-            }
-            return Some(Expression::Optional {
-                expression: Box::new(expression.unwrap()),
-                span: self.span(start, close.unwrap().span.end),
-            });
-        }
-        if self.match_text("{") {
-            let start = self.previous().span.start;
-            let expression = self.parse_choice();
-            let close = self.expect_text("}");
-            if expression.is_none() || close.is_none() {
-                return None;
-            }
-            return Some(Expression::Repeat {
-                expression: Box::new(expression.unwrap()),
-                span: self.span(start, close.unwrap().span.end),
-            });
-        }
-        self.report_here("Expected expression.");
-        None
-    }
-
-    fn parse_delimited_expression(&mut self, close_text: &str) -> Option<Expression> {
-        let start = self.previous().span.start;
+        let start = self.advance().span;
+        self.group_depth += 1;
         let expression = self.parse_choice();
-        let close = self.expect_text(close_text);
-        if expression.is_none() || close.is_none() {
-            return None;
-        }
-        Some(with_expression_span(
-            expression.unwrap(),
-            self.span(start, close.unwrap().span.end),
-        ))
+        self.group_depth -= 1;
+        let span = start.through(self.expect_text(close)?.span.end);
+        let expression = expression?;
+        Some(match close {
+            "]" => Expression::Optional {
+                expression: Box::new(expression),
+                span,
+            },
+            "}" => Expression::Repeat {
+                expression: Box::new(expression),
+                span,
+            },
+            _ => with_expression_span(expression, span),
+        })
     }
 
-    fn parse_constructor(&mut self, expression: Expression, arrow: Token) -> Option<Expression> {
-        let name = self.expect_kind(TokenKind::Identifier, "Expected constructor name.");
-        if name.is_none() {
-            return None;
-        }
-        if !self.expect_text("(").is_some() {
-            return None;
-        }
+    fn parse_constructor(
+        &mut self,
+        arrow: SourceSpan,
+    ) -> Option<(String, Vec<String>, SourceSpan)> {
+        let name = self.expect_kind(TokenKind::Identifier, "Expected constructor name.")?;
+        self.expect_text("(")?;
         let mut arguments = Vec::new();
         if !self.check_text(")") {
             while !self.check_kind(TokenKind::Eof) {
-                let arg = self.expect_kind(TokenKind::Identifier, "Expected constructor argument.");
-                if arg.is_none() {
-                    return None;
-                }
-                arguments.push(arg.unwrap().text);
+                let arg =
+                    self.expect_kind(TokenKind::Identifier, "Expected constructor argument.")?;
+                arguments.push(arg.text);
                 if !self.match_text(",") {
                     break;
                 }
             }
         }
-        let close = self.expect_text(")");
-        if close.is_none() {
-            return None;
-        }
-        Some(Expression::Constructor {
-            expression: Box::new(expression),
-            name: name.unwrap().text,
-            arguments,
-            span: self.span(arrow.span.start, close.unwrap().span.end),
-        })
+        let close = self.expect_text(")")?;
+        Some((name.text, arguments, arrow.through(close.span.end)))
     }
 
     fn parse_terminal_pattern(&mut self, message: &str) -> Option<TerminalPattern> {
-        if self.match_kind(TokenKind::Regex) {
-            let token = self.previous();
+        if self.check_kind(TokenKind::Regex) {
+            let token = self.advance();
             return Some(TerminalPattern::Regex {
                 pattern: token.text,
                 span: token.span,
             });
         }
-        if self.match_kind(TokenKind::Literal) {
-            let token = self.previous();
+        if self.check_kind(TokenKind::Literal) {
+            let token = self.advance();
             return Some(TerminalPattern::Literal {
                 value: token.text,
                 span: token.span,
@@ -1281,7 +1093,7 @@ impl Parser {
     fn next_starts_expression_operator(&self) -> bool {
         let next = self.tokens.get(self.current + 1);
         if let Some(token) = next {
-            return token.text == "infix" || token.text == "prefix" || token.text == "postfix";
+            return token.is("infix") || token.is("prefix") || token.is("postfix");
         }
         false
     }
@@ -1299,7 +1111,7 @@ impl Parser {
         if name.is_none() || open.is_none() {
             return false;
         }
-        name.unwrap().kind == TokenKind::Identifier && open.unwrap().text == "{"
+        name.unwrap().kind == TokenKind::Identifier && open.unwrap().is("{")
     }
 
     fn rule_starts_expression_island(&self) -> bool {
@@ -1313,11 +1125,11 @@ impl Parser {
                 return false;
             }
             let token = token.unwrap();
-            if token.text == "?" || token.text == "*" || token.text == "+" {
+            if token.is("?") || token.is("*") || token.is("+") {
                 offset += 1;
                 continue;
             }
-            if token.text != "{" {
+            if !token.is("{") {
                 return false;
             }
             let operator = self.tokens.get(self.current + offset + 1);
@@ -1325,9 +1137,7 @@ impl Parser {
                 return false;
             }
             let operator = operator.unwrap();
-            return operator.text == "infix"
-                || operator.text == "prefix"
-                || operator.text == "postfix";
+            return operator.is("infix") || operator.is("prefix") || operator.is("postfix");
         }
     }
 
@@ -1405,19 +1215,11 @@ impl Parser {
         None
     }
 
-    fn match_kind(&mut self, kind: TokenKind) -> bool {
-        if !self.check_kind(kind) {
-            return false;
-        }
-        self.advance();
-        true
-    }
-
     fn match_text(&mut self, text: &str) -> bool {
         if !self.check_text(text) {
             return false;
         }
-        self.advance();
+        self.current += 1;
         true
     }
 
@@ -1426,47 +1228,51 @@ impl Parser {
     }
 
     fn check_text(&self, text: &str) -> bool {
-        self.peek().text == text
+        self.peek().is(text)
     }
 
     fn check_next_text(&self, text: &str) -> bool {
         if let Some(next) = self.tokens.get(self.current + 1) {
-            return next.text == text;
+            return next.is(text);
         }
         false
     }
 
     fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
-        if !self.check_kind(TokenKind::Eof) {
+        let token = &mut self.tokens[self.current];
+        if token.kind != TokenKind::Eof {
             self.current += 1;
         }
-        token
-    }
-
-    fn previous(&self) -> Token {
-        self.tokens[self.current - 1].clone()
+        Token {
+            kind: token.kind,
+            text: std::mem::take(&mut token.text),
+            span: token.span,
+        }
     }
 
     fn peek(&self) -> &Token {
         &self.tokens[self.current]
     }
 
-    fn report_here(&mut self, message: &str) {
-        let token = self.peek().clone();
-        self.report_at(&token, message);
+    fn reject_nesting(&mut self, message: &str) {
+        self.report_here(message);
+        self.nesting_error = true;
+        self.current = self.tokens.len() - 1;
     }
 
-    fn report_at(&mut self, token: &Token, message: &str) {
+    fn report_here(&mut self, message: &str) {
+        self.report_at(self.peek().span, message);
+    }
+
+    fn report_at(&mut self, span: SourceSpan, message: &str) {
+        if self.nesting_error {
+            return;
+        }
         self.diagnostics.push(Diagnostic {
             code: "GRAMMAR_PARSE_ERROR",
             message: message.to_string(),
-            span: token.span,
+            span,
         });
-    }
-
-    fn span(&self, start: usize, end: usize) -> SourceSpan {
-        span_at(&self.line_starts, start, end)
     }
 }
 
@@ -1476,52 +1282,25 @@ struct QualifiedName {
     span: SourceSpan,
 }
 
-fn with_expression_span(expression: Expression, span: SourceSpan) -> Expression {
-    match expression {
-        Expression::Field {
-            name, expression, ..
-        } => Expression::Field {
-            name,
-            expression,
-            span,
-        },
-        Expression::Ref { name, .. } => Expression::Ref { name, span },
-        Expression::Literal { value, .. } => Expression::Literal { value, span },
-        Expression::Sequence { items, .. } => Expression::Sequence { items, span },
-        Expression::Choice { options, .. } => Expression::Choice { options, span },
-        Expression::Optional { expression, .. } => Expression::Optional { expression, span },
-        Expression::Repeat { expression, .. } => Expression::Repeat { expression, span },
-        Expression::Repeat1 { expression, .. } => Expression::Repeat1 { expression, span },
-        Expression::Separated {
-            item, separator, ..
-        } => Expression::Separated {
-            item,
-            separator,
-            span,
-        },
-        Expression::Constructor {
-            expression,
-            name,
-            arguments,
-            ..
-        } => Expression::Constructor {
-            expression,
-            name,
-            arguments,
-            span,
-        },
-        Expression::ExpressionIsland {
-            atom, operators, ..
-        } => Expression::ExpressionIsland {
-            atom,
-            operators,
-            span,
-        },
+fn with_expression_span(mut expression: Expression, outer: SourceSpan) -> Expression {
+    match &mut expression {
+        Expression::Field { span, .. }
+        | Expression::Ref { span, .. }
+        | Expression::Literal { span, .. }
+        | Expression::Sequence { span, .. }
+        | Expression::Choice { span, .. }
+        | Expression::Optional { span, .. }
+        | Expression::Repeat { span, .. }
+        | Expression::Repeat1 { span, .. }
+        | Expression::Separated { span, .. }
+        | Expression::Constructor { span, .. }
+        | Expression::ExpressionIsland { span, .. } => *span = outer,
     }
+    expression
 }
 
-fn expression_span_between(left: &Expression, right: &Expression, parser: &Parser) -> SourceSpan {
-    parser.span(expression_span(left).start, expression_span(right).end)
+fn expression_span_between(left: &Expression, right: &Expression) -> SourceSpan {
+    expression_span(left).through(expression_span(right).end)
 }
 
 fn expression_span(expression: &Expression) -> SourceSpan {
@@ -1545,84 +1324,6 @@ fn terminal_pattern_span(pattern: &TerminalPattern) -> SourceSpan {
         TerminalPattern::Regex { span, .. } => *span,
         TerminalPattern::Literal { span, .. } => *span,
     }
-}
-
-fn create_line_starts(source: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    for (index, byte) in source.as_bytes().iter().enumerate() {
-        if *byte == b'\n' {
-            starts.push(index + 1);
-        }
-    }
-    starts
-}
-
-fn span_at(line_starts: &[usize], start: usize, end: usize) -> SourceSpan {
-    let mut line_index = 0;
-    for (index, line_start) in line_starts.iter().enumerate() {
-        if *line_start > start {
-            break;
-        }
-        line_index = index;
-    }
-    SourceSpan {
-        start,
-        end,
-        line: line_index + 1,
-        column: start - line_starts[line_index] + 1,
-    }
-}
-
-fn parse_u32(text: &str) -> Option<u32> {
-    let mut value: u32 = 0;
-    for byte in text.as_bytes() {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        let digit = (*byte - b'0') as u32;
-        if let Some(next) = value
-            .checked_mul(10)
-            .and_then(|base| base.checked_add(digit))
-        {
-            value = next;
-        } else {
-            return None;
-        }
-    }
-    Some(value)
-}
-
-fn is_whitespace(byte: u8) -> bool {
-    byte == b' ' || byte == b'\t' || byte == b'\r' || byte == b'\n'
-}
-
-fn is_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_ident_part(byte: u8) -> bool {
-    is_ident_start(byte) || byte.is_ascii_digit()
-}
-
-fn is_symbol(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'=' | b';'
-            | b'|'
-            | b'{'
-            | b'}'
-            | b'['
-            | b']'
-            | b'('
-            | b')'
-            | b'?'
-            | b'*'
-            | b'+'
-            | b'%'
-            | b':'
-            | b','
-            | b'.'
-    )
 }
 
 trait JsonSerializable {

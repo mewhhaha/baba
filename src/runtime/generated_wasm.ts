@@ -490,7 +490,10 @@ interface ExternalParserWasmExports {
   result_lifetime_model(): number;
 }
 
-interface ExternalWasmSourceCache {
+// Documents share the parser's lifetime without keeping a registry of every
+// document. Dropping the exports releases the arena and invalidates all users.
+interface ExternalWasmSession {
+  wasm: ExternalParserWasmExports | undefined;
   source: string | ExternalSourceSnapshot | undefined;
 }
 
@@ -538,20 +541,33 @@ export function createParser<Root extends RuleCursor = RuleCursor>(
   if (options === undefined || options === null) {
     throw new Error("Wasm parser creation requires an options object.");
   }
-  if (options.plan === undefined) {
+  const { bytes, module, plan } = options;
+  if (plan === undefined) {
     throw new Error("Wasm parser creation requires parser plan bytes.");
   }
-  const hasBytes = options.bytes !== undefined;
-  const hasModule = options.module !== undefined;
+  const hasBytes = bytes !== undefined;
+  const hasModule = module !== undefined;
   if (hasBytes === hasModule) {
     throw new Error(
       `Wasm parser creation requires exactly one of bytes or module; received bytes=${hasBytes}, module=${hasModule}.`,
     );
   }
-  const planBytes = new Uint8Array(options.plan);
+  const planBytes = new Uint8Array(plan);
   const validated = validateCombinedWasmParserPlan(planBytes);
-  const module = externalWasmModule(options);
-  const instance = new WebAssembly.Instance(module, {});
+  let compiled: WebAssembly.Module;
+  if (module !== undefined) {
+    compiled = module;
+  } else {
+    // WebAssembly.Module copies its input. Only shared memory needs staging.
+    if (bytes.buffer instanceof ArrayBuffer) {
+      compiled = new WebAssembly.Module(
+        new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      );
+    } else {
+      compiled = new WebAssembly.Module(new Uint8Array(bytes));
+    }
+  }
+  const instance = new WebAssembly.Instance(compiled, {});
   const wasm = instance.exports as unknown as ExternalParserWasmExports;
   validateStaticExternalWasmAbi(wasm);
   const planPtr = loadExternalWasmPlan(
@@ -579,66 +595,74 @@ export async function createParserAsync<Root extends RuleCursor = RuleCursor>(
   if (options === undefined || options === null) {
     throw new Error("Wasm parser async creation requires an options object.");
   }
-  const hasBytes = options.bytes !== undefined;
-  const hasModule = options.module !== undefined;
-  const hasUrl = options.url !== undefined;
+  const { bytes, module, url, plan, planUrl } = options;
+  const hasBytes = bytes !== undefined;
+  const hasModule = module !== undefined;
+  const hasUrl = url !== undefined;
   const wasmSourceCount = Number(hasBytes) + Number(hasModule) + Number(hasUrl);
   if (wasmSourceCount !== 1) {
     throw new Error(
       `Wasm parser async creation requires exactly one of bytes, module, or url; received bytes=${hasBytes}, module=${hasModule}, url=${hasUrl}.`,
     );
   }
-  const hasPlan = options.plan !== undefined;
-  const hasPlanUrl = options.planUrl !== undefined;
+  const hasPlan = plan !== undefined;
+  const hasPlanUrl = planUrl !== undefined;
   if (hasPlan === hasPlanUrl) {
     throw new Error(
       `Wasm parser async creation requires exactly one of plan or planUrl; received plan=${hasPlan}, planUrl=${hasPlanUrl}.`,
     );
   }
-  let plan: Uint8Array;
-  if (options.plan !== undefined) {
-    plan = options.plan;
-  } else {
-    const planUrl = options.planUrl;
-    if (planUrl === undefined) {
-      throw new Error("Wasm parser async plan source disappeared.");
+  if (url !== undefined && planUrl !== undefined) {
+    const controller = new AbortController();
+    try {
+      const [bytes, plan] = await Promise.all([
+        fetchParserAsset(url, "module", controller.signal),
+        fetchParserAsset(planUrl, "plan", controller.signal),
+      ]);
+      return createParser<Root>({ bytes, plan });
+    } catch (error) {
+      controller.abort();
+      throw error;
     }
-    const planResponse = await fetch(planUrl);
-    if (!planResponse.ok) {
-      throw new Error(
-        `Failed to load Wasm parser plan from ${planUrl.href}: HTTP ${planResponse.status}.`,
-      );
-    }
-    plan = new Uint8Array(await planResponse.arrayBuffer());
   }
-  if (options.bytes !== undefined) {
-    return createParser<Root>({ bytes: options.bytes, plan });
+  let loadedPlan = plan;
+  if (planUrl !== undefined) {
+    loadedPlan = await fetchParserAsset(planUrl, "plan");
   }
-  if (options.module !== undefined) {
-    return createParser<Root>({ module: options.module, plan });
+  if (loadedPlan === undefined) {
+    throw new Error("Wasm parser async plan source disappeared.");
   }
-  const url = options.url;
-  if (url === undefined) {
-    throw new Error("Wasm parser async module source disappeared.");
+  if (module !== undefined) {
+    return createParser<Root>({ module, plan: loadedPlan });
   }
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(
-      `Failed to load Wasm parser module from ${url.href}: HTTP ${response.status}.`,
-    );
+  if (bytes !== undefined) {
+    return createParser<Root>({ bytes, plan: loadedPlan });
   }
   return createParser<Root>({
-    bytes: new Uint8Array(await response.arrayBuffer()),
-    plan,
+    bytes: await fetchParserAsset(url, "module"),
+    plan: loadedPlan,
   });
+}
+
+async function fetchParserAsset(
+  url: URL,
+  asset: "module" | "plan",
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(
+      `Failed to load Wasm parser ${asset} from ${url.href}: HTTP ${response.status}.`,
+    );
+  }
+  return new Uint8Array(await response.arrayBuffer());
 }
 
 class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
   implements ParserInstance<Root> {
-  #disposed = false;
-  readonly #documents = new Set<ExternalIncrementalDocument<Root>>();
   #metadata: ExternalRuntimeMetadata | undefined;
-  readonly #sourceCache: ExternalWasmSourceCache = { source: undefined };
+  readonly #session: ExternalWasmSession;
   #islandLoaded = false;
   #islandProgram: StrictIslandParserProgram | undefined;
   #islandUnavailableReason: string | undefined;
@@ -648,18 +672,19 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
   constructor(
     private readonly planBytes: Uint8Array,
     private readonly validatedPlan: ValidatedWasmParserPlan,
-    private readonly wasm: ExternalParserWasmExports,
+    wasm: ExternalParserWasmExports,
     private readonly inputBase: number,
   ) {
+    this.#session = { wasm, source: undefined };
     this.parse = ((source: string, options?: ParseOptions) => {
-      this.#assertLive();
+      const wasm = this.#requireWasm();
       const { metadata, islandProgram } = this.#loadMetadataAndIsland();
       return parseExternalIsland<Root>(
         metadata,
         islandProgram,
-        this.wasm,
+        wasm,
         this.inputBase,
-        this.#sourceCache,
+        this.#session,
         source,
         options,
       );
@@ -667,26 +692,26 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
   }
 
   lex(source: string, options?: LexOptions): LexTapeResult {
-    this.#assertLive();
+    const wasm = this.#requireWasm();
     return lexExternalWasmTape(
       this.#loadMetadata(),
-      this.wasm,
+      wasm,
       this.inputBase,
-      this.#sourceCache,
+      this.#session,
       source,
       options,
     );
   }
 
   validate(source: string, options?: ParseOptions): ValidateParseResult {
-    this.#assertLive();
+    const wasm = this.#requireWasm();
     const { metadata, islandProgram } = this.#loadMetadataAndIsland();
     return validateExternalIsland(
       metadata,
       islandProgram,
-      this.wasm,
+      wasm,
       this.inputBase,
-      this.#sourceCache,
+      this.#session,
       source,
       options,
     );
@@ -714,18 +739,16 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     | IncrementalLexDocument
     | IncrementalValidateDocument
     | IncrementalParseDocument<Root> {
-    this.#assertLive();
+    const wasm = this.#requireWasm();
     const document = new ExternalIncrementalDocument<Root>(
       this.#loadMetadata(),
       () => this.#loadIslandProgram(),
-      this.wasm,
+      wasm,
       this.inputBase,
-      this.#sourceCache,
+      this.#session,
       source,
       options,
-      () => this.#documents.delete(document),
     );
-    this.#documents.add(document);
     if (document.goal === "lex") {
       return document as unknown as IncrementalLexDocument;
     }
@@ -740,7 +763,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     records: Int32Array,
     options?: ParseOptions,
   ): CursorParseResult<Root> {
-    this.#assertLive();
+    const wasm = this.#requireWasm();
     const metadata = this.#loadMetadata();
     if (!(records instanceof Int32Array)) {
       throw new TypeError(
@@ -811,41 +834,47 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
       );
     }
     let ownedRecords = records;
-    if (records.buffer === this.wasm.memory.buffer) {
+    if (records.buffer === wasm.memory.buffer) {
       // Source writes can overlap the caller's records, and memory growth can
       // detach them before upload. Other host-owned buffers need no staging.
       ownedRecords = records.slice();
     }
-    return parseExternalIslandRecords(
+    return parseExternalIsland<Root>(
       metadata,
       this.#requireIslandProgram(),
-      this.wasm,
+      wasm,
       this.inputBase,
-      this.#sourceCache,
+      this.#session,
       source,
       options,
       ownedRecords,
-    ) as CursorParseResult<Root>;
+    );
   }
 
   reset(): void {
-    this.#assertLive();
-    this.#sourceCache.source = undefined;
-    this.wasm.reset();
+    const wasm = this.#requireWasm();
+    this.#session.source = undefined;
+    wasm.reset();
   }
 
   dispose(): void {
-    for (const document of this.#documents) {
-      document.dispose();
-    }
-    this.#documents.clear();
-    this.#disposed = true;
+    this.#session.wasm = undefined;
+    this.#session.source = undefined;
+    this.#metadata = undefined;
+    this.#islandProgram = undefined;
   }
 
-  #assertLive(): void {
-    if (this.#disposed) {
+  // The benchmark needs the page count, without exposing mutable Wasm exports.
+  get memoryPages(): number {
+    return this.#requireWasm().memory.buffer.byteLength / WASM_PAGE_BYTES;
+  }
+
+  #requireWasm(): ExternalParserWasmExports {
+    const wasm = this.#session.wasm;
+    if (wasm === undefined) {
       throw new Error("Wasm parser instance is disposed.");
     }
+    return wasm;
   }
 
   #loadMetadataAndIsland(): {
@@ -1271,21 +1300,6 @@ interface ExternalTokenRecord {
   readonly acceptingState: number;
 }
 
-/**
- * Raw lexer output: `count` records of `WASM_TOKEN_RECORD_I32_COUNT` i32 each,
- * already copied out of Wasm linear memory.
- */
-type ExternalLexRecordTape =
-  | {
-    readonly ok: true;
-    readonly records: Int32Array;
-    readonly count: number;
-  }
-  | {
-    readonly ok: false;
-    readonly requiredBytes: number;
-  };
-
 interface ExternalLexDiagnostic {
   readonly code: "LEX_UNEXPECTED_CHARACTER" | "PARSER_INPUT_TOO_LARGE";
   readonly message: string;
@@ -1356,7 +1370,7 @@ class ExternalSourceSnapshot implements SourceSnapshot {
 
   static initial(
     source: string,
-    sourceCache: ExternalWasmSourceCache,
+    sourceCache: ExternalWasmSession,
   ): ExternalSourceSnapshot {
     const pieces: SourcePiece[] = [];
     if (source.length > 0) {
@@ -1506,7 +1520,7 @@ class ExternalSourceSnapshot implements SourceSnapshot {
   static writeResidentSource(
     memory: WebAssembly.Memory,
     sourcePtr: number,
-    cache: ExternalWasmSourceCache,
+    cache: ExternalWasmSession,
     source: string | ExternalSourceSnapshot,
     update?: ExternalWasmSourceUpdate,
   ): DataView {
@@ -1626,10 +1640,51 @@ class ExternalSourceSnapshot implements SourceSnapshot {
   } {
     const pieces: SourcePiece[] = [];
     const changes: SourceChange[] = [];
+    // Edits are sorted. Walk the old pieces once and share every intact piece.
+    const input = this.pieces;
+    let pieceIndex = 0;
+    let offset = 0;
+    function appendRange(start: number, end: number): void {
+      if (start >= end) return;
+      while (offset < end) {
+        const piece = input[pieceIndex];
+        if (piece === undefined) {
+          throw new Error("Source snapshot edit has a missing piece.");
+        }
+        const pieceEnd = offset + piece.end - piece.start;
+        if (start < pieceEnd) {
+          let fragment = piece;
+          if (start > offset || end < pieceEnd) {
+            fragment = {
+              source: piece.source,
+              start: piece.start + Math.max(0, start - offset),
+              end: piece.end - Math.max(0, pieceEnd - end),
+            };
+          }
+          const last = pieces[pieces.length - 1];
+          if (
+            last !== undefined && last.end === fragment.start &&
+            last.source === fragment.source
+          ) {
+            pieces[pieces.length - 1] = {
+              source: last.source,
+              start: last.start,
+              end: fragment.end,
+            };
+          } else {
+            pieces.push(fragment);
+          }
+        }
+        if (pieceEnd > end) break;
+        offset = pieceEnd;
+        pieceIndex++;
+      }
+    }
+
     let oldOffset = 0;
     let lengthDelta = 0;
     for (const edit of edits) {
-      this.appendRange(pieces, oldOffset, edit.start);
+      appendRange(oldOffset, edit.start);
       if (edit.newText.length > 0) {
         pieces.push({
           source: edit.newText,
@@ -1646,45 +1701,15 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       lengthDelta += edit.newText.length - (edit.oldEnd - edit.start);
       oldOffset = edit.oldEnd;
     }
-    this.appendRange(pieces, oldOffset, this.length);
+    appendRange(oldOffset, this.length);
     return {
       snapshot: new ExternalSourceSnapshot(
         this.version + 1,
-        externalMergeSourcePieces(pieces),
+        pieces,
         this.length + lengthDelta,
       ),
       changes,
     };
-  }
-
-  private appendRange(
-    output: SourcePiece[],
-    start: number,
-    end: number,
-  ): void {
-    if (end <= start) {
-      return;
-    }
-    let offset = 0;
-    for (const piece of this.pieces) {
-      const pieceLength = piece.end - piece.start;
-      const pieceEnd = offset + pieceLength;
-      if (pieceEnd <= start) {
-        offset = pieceEnd;
-        continue;
-      }
-      if (offset >= end) {
-        break;
-      }
-      const localStart = Math.max(0, start - offset);
-      const localEnd = Math.min(pieceLength, end - offset);
-      output.push({
-        source: piece.source,
-        start: piece.start + localStart,
-        end: piece.start + localEnd,
-      });
-      offset = pieceEnd;
-    }
   }
 }
 
@@ -1701,31 +1726,6 @@ function externalSnapshotOffset(
     );
   }
   return value;
-}
-
-function externalMergeSourcePieces(
-  pieces: readonly SourcePiece[],
-): readonly SourcePiece[] {
-  const merged: SourcePiece[] = [];
-  for (const piece of pieces) {
-    if (piece.end <= piece.start) {
-      continue;
-    }
-    const previous = merged[merged.length - 1];
-    if (
-      previous !== undefined && previous.source === piece.source &&
-      previous.end === piece.start
-    ) {
-      merged[merged.length - 1] = {
-        source: previous.source,
-        start: previous.start,
-        end: piece.end,
-      };
-      continue;
-    }
-    merged.push(piece);
-  }
-  return merged;
 }
 
 function externalParseTextEdits(
@@ -2392,22 +2392,18 @@ function externalIncrementalTerminalsMatch(
 function externalIncrementalRelex(
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   previous: ExternalIncrementalLexState,
   previousSource: ExternalSourceSnapshot,
   source: ExternalSourceSnapshot,
   edits: readonly TextEdit[],
-  searchFloorOffset: number,
-  searchFloorToken: number,
+  minimumDependencyEnd: number,
+  firstTokenToCheck: number,
 ): ExternalIncrementalRelexResult {
   const oldSourceLength = previousSource.length;
   let earliestToken = previous.count;
-  let firstTokenToCheck = 0;
-  const firstEdit = edits[0];
-  // Tokens before the prior floor were proven independent of that offset.
-  if (firstEdit !== undefined && firstEdit.start >= searchFloorOffset) {
-    firstTokenToCheck = Math.min(searchFloorToken, previous.count);
-  }
+  // Records cover the entire input in order. A token before the first edit
+  // cannot depend on a later edit without also reaching the first one.
   const chunks = previous.chunks;
   let startChunkIndex = 0;
   if (firstTokenToCheck > 0 && chunks.length > 1) {
@@ -2431,31 +2427,19 @@ function externalIncrementalRelex(
     // Lookahead dependency ends need not be monotonic. The maximum proves
     // that every token in a chunk is independent of all later edits.
     if (
-      firstEdit !== undefined &&
       chunk.records.length <=
         MAX_INCREMENTAL_CHUNK_TOKENS *
           WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT &&
-      chunk.maxDependencyEnd + chunk.offsetDelta < firstEdit.start
+      chunk.maxDependencyEnd + chunk.offsetDelta < minimumDependencyEnd
     ) continue;
     let tokenIndex = Math.max(firstTokenToCheck, chunk.tokenStart);
     for (; tokenIndex < chunk.tokenStart + chunkCount; tokenIndex++) {
       const base = (tokenIndex - chunk.tokenStart) *
         WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      const tokenStart = chunk.records[base + 1] + chunk.offsetDelta;
-      const dependencyEnd = chunk.records[base + 4] + chunk.offsetDelta;
-      for (const edit of edits) {
-        let intersectsDependency = tokenStart < edit.oldEnd &&
-          dependencyEnd > edit.start;
-        if (edit.start === edit.oldEnd) {
-          intersectsDependency = tokenStart <= edit.start &&
-            dependencyEnd >= edit.start;
-        }
-        if (intersectsDependency) {
-          earliestToken = tokenIndex;
-          break;
-        }
+      if (chunk.records[base + 4] + chunk.offsetDelta >= minimumDependencyEnd) {
+        earliestToken = tokenIndex;
+        break;
       }
-      if (earliestToken !== previous.count) break;
     }
     if (earliestToken !== previous.count) break;
   }
@@ -2479,23 +2463,9 @@ function externalIncrementalRelex(
 
   const finalEdit = edits[edits.length - 1];
   if (finalEdit === undefined) {
-    return {
-      state: previous,
-      work: {
-        relexedRange: { start: 0, end: 0 },
-        scannedCodeUnits: 0,
-        createdTokens: 0,
-        reusedTokens: previous.count,
-      },
-      oldPrefixTokenCount: previous.count,
-      oldSuffixTokenStart: previous.count,
-      newSuffixTokenStart: previous.count,
-    };
+    throw new Error("Incremental relex requires at least one edit.");
   }
-  let lengthDelta = 0;
-  for (const edit of edits) {
-    lengthDelta += edit.newText.length - (edit.oldEnd - edit.start);
-  }
+  const lengthDelta = source.length - oldSourceLength;
   const oldSuffixStart = finalEdit.oldEnd;
   const newSuffixStart = oldSuffixStart + lengthDelta;
   const createdParts: ExternalIncrementalLexState[] = [];
@@ -2821,15 +2791,14 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   constructor(
     private readonly metadata: ExternalRuntimeMetadata,
     loadIslandProgram: () => StrictIslandParserProgram | undefined,
-    private readonly wasm: ExternalParserWasmExports,
+    wasm: ExternalParserWasmExports,
     private readonly planByteLength: number,
-    private readonly sourceCache: ExternalWasmSourceCache,
+    private readonly sourceCache: ExternalWasmSession,
     source: string,
     options:
       | LexDocumentOptions
       | ValidateDocumentOptions
       | ParseDocumentOptions,
-    private readonly onDispose: () => void,
   ) {
     if (typeof source !== "string") {
       throw new TypeError(
@@ -2877,27 +2846,12 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       );
     }
     this.#preserveTrivia = preserveTrivia;
-    let maxParserActions = 1_000_000;
+    let limit: number | undefined;
     if (goal !== "lex") {
-      const selectedLimit = (
-        options as { readonly maxParserActions?: unknown }
-      ).maxParserActions;
-      if (selectedLimit !== undefined) {
-        if (
-          typeof selectedLimit !== "number" ||
-          !Number.isSafeInteger(selectedLimit) ||
-          selectedLimit < 1
-        ) {
-          throw new RangeError(
-            `maxParserActions must be a positive safe integer, got '${
-              String(selectedLimit)
-            }'.`,
-          );
-        }
-        maxParserActions = selectedLimit;
-      }
+      limit = (options as ValidateDocumentOptions | ParseDocumentOptions)
+        .maxParserActions;
     }
-    this.#maxParserActions = maxParserActions;
+    this.#maxParserActions = externalMaxParserActions(limit);
     this.#snapshot = ExternalSourceSnapshot.initial(source, sourceCache);
     this.#lexState = lexExternalIncrementalRecords(
       wasm,
@@ -2914,7 +2868,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       this.#lexState,
       this.#preserveTrivia,
     );
-    this.#refreshParserResults();
+    this.#refreshParserResults(wasm);
   }
 
   get version(): number {
@@ -2955,7 +2909,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   applyEdits(
     edits: readonly TextEdit[],
   ): IncrementalLexUpdate | IncrementalValidateUpdate | IncrementalParseUpdate {
-    this.#assertLive();
+    const wasm = this.#assertLive();
     if (!Array.isArray(edits)) {
       throw new TypeError("Incremental document edits must be an array.");
     }
@@ -2973,20 +2927,38 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     const previousSnapshot = this.#snapshot;
     const previousLexState = this.#lexState;
     const applied = previousSnapshot.apply(parsedEdits);
+    // Inserting at a dependency boundary can extend a token. Replacing or
+    // deleting text can also complete an unpaired UTF-16 high surrogate.
+    let minimumDependencyEnd = firstEdit.start;
+    if (firstEdit.start !== firstEdit.oldEnd) {
+      let leading = firstEdit.newText;
+      if (leading.length === 0 && firstEdit.start < applied.snapshot.length) {
+        leading = applied.snapshot.sliceUnchecked(
+          firstEdit.start,
+          firstEdit.start + 1,
+        );
+      }
+      const unit = leading.charCodeAt(0);
+      if (!(unit >= 0xdc00 && unit <= 0xdfff)) minimumDependencyEnd++;
+    }
+    let firstToken = 0;
+    if (minimumDependencyEnd >= this.#lexSearchFloorOffset) {
+      firstToken = this.#lexSearchFloorToken;
+    }
     const relexed = externalIncrementalRelex(
-      this.wasm,
+      wasm,
       this.planByteLength,
       this.sourceCache,
       previousLexState,
       previousSnapshot,
       applied.snapshot,
       parsedEdits,
-      this.#lexSearchFloorOffset,
-      this.#lexSearchFloorToken,
+      minimumDependencyEnd,
+      firstToken,
     );
     this.#snapshot = applied.snapshot;
     this.#lexState = relexed.state;
-    this.#lexSearchFloorOffset = firstEdit.start;
+    this.#lexSearchFloorOffset = minimumDependencyEnd;
     this.#lexSearchFloorToken = relexed.oldPrefixTokenCount;
     this.#lexResult = externalIncrementalLexResult(
       this.metadata,
@@ -3033,6 +3005,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
         }
       }
       this.#refreshParserResults(
+        wasm,
         reusedCounts,
         reuseCursorStructure,
         reuseCursorCoordinates,
@@ -3082,11 +3055,10 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   }
 
   dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
     this.#disposed = true;
-    this.onDispose();
+    if (this.sourceCache.source === this.#snapshot) {
+      this.sourceCache.source = undefined;
+    }
   }
 
   #emptyUpdate():
@@ -3133,6 +3105,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
   }
 
   #refreshParserResults(
+    wasm: ExternalParserWasmExports,
     reusedCounts?: ExternalIslandAnalysisCounts,
     reuseCursorStructure = false,
     reuseCursorCoordinates = false,
@@ -3182,7 +3155,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     const analysis = analyzeExternalIslandInRust(
       this.metadata,
       islandProgram,
-      this.wasm,
+      wasm,
       this.planByteLength,
       this.sourceCache,
       this.#snapshot,
@@ -3206,9 +3179,9 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       const parsed = parseExternalIslandAnalysis<Root>(
         this.metadata,
         islandProgram,
-        this.wasm,
+        wasm,
         this.#snapshot.text(),
-        { preserveTrivia: this.#preserveTrivia },
+        this.#preserveTrivia,
         analysis,
       );
       this.#parseResult = externalIncrementalParseResult(
@@ -3218,10 +3191,12 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     }
   }
 
-  #assertLive(): void {
-    if (this.#disposed) {
+  #assertLive(): ExternalParserWasmExports {
+    const wasm = this.sourceCache.wasm;
+    if (this.#disposed || wasm === undefined) {
       throw new Error("Incremental document is disposed.");
     }
+    return wasm;
   }
 }
 
@@ -3331,22 +3306,17 @@ function lexExternalWasmTape(
   metadata: ExternalRuntimeMetadata,
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   source: string,
-  options: LexOptions = {},
+  options: LexOptions | undefined,
 ): LexTapeResult {
-  let preserveTrivia = metadata.defaultPreserveTrivia;
-  if (options.preserveTrivia !== undefined) {
-    if (typeof options.preserveTrivia !== "boolean") {
-      throw new TypeError(
-        `preserveTrivia must be a boolean, got '${
-          String(options.preserveTrivia)
-        }'.`,
-      );
-    }
-    preserveTrivia = options.preserveTrivia;
-  }
-  const lexed = lexExternalRecords(wasm, planByteLength, sourceCache, source);
+  const preserveTrivia = externalPreserveTrivia(metadata, options);
+  const lexed = prepareExternalWasmRecords(
+    wasm,
+    planByteLength,
+    sourceCache,
+    source,
+  );
   if (!lexed.ok) {
     // The token arena for this source cannot fit in the wasm32 address space.
     // `parse` and `validate` report that as a diagnostic, so `lex` does too
@@ -3365,17 +3335,19 @@ function lexExternalWasmTape(
       ],
     };
   }
-  const records = lexed.records;
-  const recordCount = lexed.count;
+  // Own the records before another call reuses or grows Wasm memory.
+  const recordCount = lexed.records.rawTokenCount;
+  const records = copyI32Tape(
+    new DataView(wasm.memory.buffer),
+    lexed.records.tokenPtr,
+    recordCount * WASM_TOKEN_RECORD_I32_COUNT,
+  );
   const specIsTrivia = metadata.specIsTrivia;
   const specCount = metadata.specs.length;
   const diagnostics: ExternalLexDiagnostic[] = [];
   let dropTrivia = false;
   if (!preserveTrivia && metadata.hasTriviaSpecs) {
     dropTrivia = true;
-  }
-  if (records.length < recordCount * WASM_TOKEN_RECORD_I32_COUNT) {
-    throw new Error("Wasm lexer token record is incomplete.");
   }
   if (!dropTrivia) {
     // Nothing can be filtered out, so the tape indexes the records directly
@@ -3443,81 +3415,10 @@ function lexExternalWasmTape(
   };
 }
 
-function lexExternalRecords(
-  wasm: ExternalParserWasmExports,
-  planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
-  source: string,
-): ExternalLexRecordTape {
-  let maxRecords = source.length;
-  if (maxRecords < 1) {
-    maxRecords = 1;
-  }
-  const sourcePtr = align(planByteLength, 8);
-  const sourceByteLength = source.length * WASM_UTF16_UNIT_BYTES;
-  const tokenPtr = align(sourcePtr + sourceByteLength, WASM_I32_BYTES);
-  const recordBytes = WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES;
-  const memoPtr = align(tokenPtr + maxRecords * recordBytes, WASM_I32_BYTES);
-  let memoCapacity = 0;
-  let requiredBytes = memoPtr;
-  if (!externalWasmCapacityFits(requiredBytes)) {
-    return { ok: false, requiredBytes };
-  }
-  ensureExternalWasmCapacity(wasm.memory, requiredBytes);
-  let view = ExternalSourceSnapshot.writeResidentSource(
-    wasm.memory,
-    sourcePtr,
-    sourceCache,
-    source,
-  );
-  let count = wasm.lex_all(
-    sourcePtr,
-    source.length,
-    0,
-    tokenPtr,
-    maxRecords,
-    memoPtr,
-    memoCapacity,
-  );
-  if (count === -2) {
-    memoCapacity = externalLexMemoCapacity(wasm, source.length);
-    requiredBytes = memoPtr + memoCapacity * WASM_I32_BYTES;
-    if (!externalWasmCapacityFits(requiredBytes)) {
-      return { ok: false, requiredBytes };
-    }
-    ensureExternalWasmCapacity(wasm.memory, requiredBytes);
-    count = wasm.lex_all(
-      sourcePtr,
-      source.length,
-      0,
-      tokenPtr,
-      maxRecords,
-      memoPtr,
-      memoCapacity,
-    );
-    view = new DataView(wasm.memory.buffer);
-  }
-  if (count < 0 || count > maxRecords) {
-    throw new Error("Wasm lexer returned an invalid token count.");
-  }
-  // `copyI32Tape` slices the records out of Wasm linear memory. A zero-copy
-  // view must not escape here: the next `lex`/`parse` call reuses this region
-  // and `memory.grow` detaches every view onto the old buffer.
-  return {
-    ok: true,
-    records: copyI32Tape(
-      view,
-      tokenPtr,
-      count * WASM_TOKEN_RECORD_I32_COUNT,
-    ),
-    count,
-  };
-}
-
 function lexExternalIncrementalRecords(
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   sourceUpdate: ExternalWasmSourceUpdate | undefined,
   source: ExternalSourceSnapshot,
   start: number,
@@ -3638,15 +3539,11 @@ function validateExternalIsland(
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   source: string,
   options: ParseOptions | undefined,
 ): ValidateParseResult {
-  const maxParserActions = externalPositiveLimit(
-    options,
-    "maxParserActions",
-    1_000_000,
-  );
+  const maxParserActions = externalMaxParserActions(options?.maxParserActions);
   const analysis = analyzeExternalIslandInRust(
     metadata,
     program,
@@ -3667,49 +3564,14 @@ function parseExternalIsland<Root extends RuleCursor>(
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   source: string,
   options: ParseOptions | undefined,
+  records?: Int32Array,
 ): CursorParseResult<Root> {
-  const maxParserActions = externalPositiveLimit(
-    options,
-    "maxParserActions",
-    1_000_000,
-  );
-  const analysis = analyzeExternalIslandInRust(
-    metadata,
-    program,
-    wasm,
-    planByteLength,
-    sourceCache,
-    source,
-    maxParserActions,
-  );
-  return parseExternalIslandAnalysis(
-    metadata,
-    program,
-    wasm,
-    source,
-    options,
-    analysis,
-  );
-}
-
-function parseExternalIslandRecords<Root extends RuleCursor>(
-  metadata: ExternalRuntimeMetadata,
-  program: StrictIslandParserProgram,
-  wasm: ExternalParserWasmExports,
-  planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
-  source: string,
-  options: ParseOptions | undefined,
-  records: Int32Array,
-): CursorParseResult<Root> {
-  const maxParserActions = externalPositiveLimit(
-    options,
-    "maxParserActions",
-    1_000_000,
-  );
+  // Read user options before Wasm writes any results to its shared arena.
+  const preserveTrivia = externalPreserveTrivia(metadata, options);
+  const maxParserActions = externalMaxParserActions(options?.maxParserActions);
   const analysis = analyzeExternalIslandInRust(
     metadata,
     program,
@@ -3725,7 +3587,7 @@ function parseExternalIslandRecords<Root extends RuleCursor>(
     program,
     wasm,
     source,
-    options,
+    preserveTrivia,
     analysis,
   );
 }
@@ -3735,7 +3597,7 @@ function parseExternalIslandAnalysis<Root extends RuleCursor>(
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
   source: string,
-  options: ParseOptions | undefined,
+  preserveTrivia: boolean,
   analysis: ExternalRustIslandAnalysis,
 ): CursorParseResult<Root> {
   if (!analysis.ok) {
@@ -3745,17 +3607,6 @@ function parseExternalIslandAnalysis<Root extends RuleCursor>(
       cursor: null,
       diagnostics: analysis.diagnostics,
     };
-  }
-  let preserveTrivia = metadata.defaultPreserveTrivia;
-  if (options !== undefined && options.preserveTrivia !== undefined) {
-    if (typeof options.preserveTrivia !== "boolean") {
-      throw new TypeError(
-        `preserveTrivia must be a boolean, got '${
-          String(options.preserveTrivia)
-        }'.`,
-      );
-    }
-    preserveTrivia = options.preserveTrivia;
   }
   try {
     const cursor = materializeExternalIslandCursorInRust(
@@ -3799,13 +3650,13 @@ function analyzeExternalIslandInRust(
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   source: string | ExternalSourceSnapshot,
   maxParserActions: number,
   externalRecords?: Int32Array | ExternalIncrementalLexState,
   reusedCounts?: ExternalIslandAnalysisCounts,
 ): ExternalRustIslandAnalysis {
-  const prepared = prepareExternalWasmIslandRecords(
+  const prepared = prepareExternalWasmRecords(
     wasm,
     planByteLength,
     sourceCache,
@@ -3896,12 +3747,12 @@ function analyzeExternalIslandInRust(
   };
 }
 
-function prepareExternalWasmIslandRecords(
+function prepareExternalWasmRecords(
   wasm: ExternalParserWasmExports,
   planByteLength: number,
-  sourceCache: ExternalWasmSourceCache,
+  sourceCache: ExternalWasmSession,
   source: string | ExternalSourceSnapshot,
-  externalRecords: Int32Array | ExternalIncrementalLexState | undefined,
+  externalRecords?: Int32Array | ExternalIncrementalLexState,
 ): ExternalWasmIslandRecordPreparation {
   const sourcePtr = align(planByteLength, 8);
   const sourceByteLength = source.length * WASM_UTF16_UNIT_BYTES;
@@ -3989,7 +3840,7 @@ function prepareExternalWasmIslandRecords(
   }
   if (rawTokenCount < 0 || rawTokenCount > rawTokenCapacity) {
     throw new Error(
-      `Wasm lexer returned token count ${rawTokenCount} for island capacity ${rawTokenCapacity}.`,
+      `Wasm lexer returned token count ${rawTokenCount} for capacity ${rawTokenCapacity}.`,
     );
   }
   return {
@@ -5190,22 +5041,32 @@ function externalEofToken(offset: number): Token {
   };
 }
 
-function externalPositiveLimit(
-  options: ParseOptions | undefined,
-  key: "maxParserActions",
-  fallback: number,
-): number {
-  if (options === undefined) return fallback;
-  const value = options[key];
-  if (value === undefined) {
-    return fallback;
-  }
-  if (!Number.isSafeInteger(value) || value < 1) {
-    throw new RangeError(
-      `${key} must be a positive safe integer, got '${String(value)}'.`,
+function externalPreserveTrivia(
+  metadata: ExternalRuntimeMetadata,
+  options: LexOptions | undefined,
+): boolean {
+  const value = options?.preserveTrivia;
+  if (value === undefined) return metadata.defaultPreserveTrivia;
+  if (typeof value !== "boolean") {
+    throw new TypeError(
+      `preserveTrivia must be a boolean, got '${String(value)}'.`,
     );
   }
   return value;
+}
+
+function externalMaxParserActions(value: number | undefined): number {
+  if (value === undefined) return 1_000_000;
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new RangeError(
+      `maxParserActions must be a positive safe integer, got '${
+        String(value)
+      }'.`,
+    );
+  }
+  // An arena cannot hold more than i32::MAX records. Larger JS limits
+  // would otherwise wrap to zero, a small positive value or a negative i32.
+  return Math.min(value, 0x7fff_ffff);
 }
 
 function externalLexMemoCapacity(
@@ -5224,20 +5085,6 @@ function externalLexMemoCapacity(
 
 function align(value: number, alignment: number): number {
   return Math.ceil(value / alignment) * alignment;
-}
-
-function externalWasmModule(
-  options: ParserInstanceOptions,
-): WebAssembly.Module {
-  if (options.module !== undefined) {
-    return options.module;
-  }
-  if (options.bytes === undefined) {
-    throw new Error("Wasm parser creation requires bytes or module.");
-  }
-  const copy = new Uint8Array(options.bytes.byteLength);
-  copy.set(options.bytes);
-  return new WebAssembly.Module(copy);
 }
 
 function validateStaticExternalWasmAbi(wasm: ExternalParserWasmExports): void {

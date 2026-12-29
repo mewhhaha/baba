@@ -1,8 +1,8 @@
 {
-  "publishPayloadBytes": 1635000,
+  "publishPayloadBytes": 1500000,
   "publishGeneratedExampleBytes": 0,
   "largestPublishFileBytes": 260000,
-  "generatedWasmLoaderSourceBytes": 161000,
+  "generatedWasmLoaderSourceBytes": 159000,
   "runtimeBudgets": {
     "island-statements": {
       "wasmBytesMax": {

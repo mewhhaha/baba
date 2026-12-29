@@ -10,10 +10,7 @@ import type {
   AnalyzedRule,
   RuleId,
 } from "./ir.ts";
-import {
-  computeNullableRules,
-  isExpressionNullable,
-} from "./analyzed_grammar.ts";
+import { isExpressionNullable } from "./analyzed_grammar.ts";
 import type { LexerPlan } from "../targets/runtime/lexer_plan.ts";
 
 import {
@@ -439,7 +436,7 @@ export function compileGpuFrontendPlan(
   const fieldIds = new Map(
     compilerPlan.symbols.fields.map((field) => [field.name, field.id]),
   );
-  const nullableRules = computeNullableRules(analyzed);
+  const { nullableRules } = analyzed;
   const terminalByLiteralId = new Map<number, TerminalPlan>();
   const terminalByTokenId = new Map<number, TerminalPlan>();
   for (const terminal of compilerPlan.symbols.terminals) {

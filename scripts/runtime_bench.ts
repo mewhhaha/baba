@@ -6,6 +6,10 @@ import {
   type GeneratedFile,
   parseMetadata,
 } from "../src/mod.ts";
+import type {
+  ParserInstance,
+  TextEdit,
+} from "../src/runtime/generated_wasm.ts";
 import { inspectCombinedWasmParserPlan } from "../src/runtime/wasm_plan.ts";
 
 export interface RuntimeBenchReport {
@@ -263,136 +267,86 @@ async function benchWasmTarget(
   const tempDir = await Deno.makeTempDir({
     prefix: "baba-runtime-bench-wasm-",
   });
-  const write = await timeAsync(() => applyBundle(bundle, { root: tempDir }));
-  const imported = await timeAsync(() =>
-    import(pathToFileUrl(`${tempDir}/wasm/mod.ts`).href)
-  );
-  let wasmBytes = await Deno.readFile(`${tempDir}/wasm/parser.wasm`);
-  if (wasmCorePath !== undefined) {
-    wasmBytes = await Deno.readFile(wasmCorePath);
+  let created: ParserInstance | undefined;
+  try {
+    const write = await timeAsync(() => applyBundle(bundle, { root: tempDir }));
+    const imported = await timeAsync(() =>
+      import(pathToFileUrl(`${tempDir}/wasm/mod.ts`).href)
+    );
+    let modulePath = `${tempDir}/wasm/parser.wasm`;
+    if (wasmCorePath !== undefined) {
+      modulePath = wasmCorePath;
+    }
+    const wasmBytes = await Deno.readFile(modulePath);
+    const planBytes = await Deno.readFile(`${tempDir}/wasm/parser.plan`);
+    const compileModule = time(() => new WebAssembly.Module(wasmBytes));
+    const create = time(() =>
+      imported.value.createParser({
+        module: compileModule.value,
+        plan: planBytes,
+      })
+    );
+    const parser: ParserInstance & { readonly memoryPages: number } =
+      create.value;
+    created = parser;
+    const afterCreate = parser.memoryPages;
+    if (typeof afterCreate !== "number") {
+      throw new Error(
+        "Runtime benchmark could not inspect Wasm linear memory.",
+      );
+    }
+
+    const coldLex = time(() => parser.lex(smallInput));
+    const afterLex = parser.memoryPages;
+    const coldValidate = time(() => parser.validate(smallInput));
+    const afterValidate = parser.memoryPages;
+    const coldParse = time(() => parser.parse(smallInput));
+    const coldParseMedium = time(() => parser.parse(mediumInput));
+    const coldParseLarge = time(() => parser.parse(largeInput));
+
+    assertValidTimedInput(name, "small", parser, smallInput);
+    assertValidTimedInput(name, "medium", parser, mediumInput);
+    assertValidTimedInput(name, "large", parser, largeInput);
+
+    const hotSource = repeatSource(smallInput, hotSourceMinimumCodeUnits);
+    assertValidTimedInput(name, "hot", parser, hotSource);
+    const hot = benchmarkHotPaths(parser, hotSource);
+    const afterParse = parser.memoryPages;
+    return {
+      generatedBytes: generatedBytes(bundle.files),
+      wasmBytes: wasmBytes.byteLength,
+      compileGrammarMs,
+      writeBundleMs: write.ms,
+      importMs: imported.ms,
+      createParserMs: create.ms,
+      compileModuleMs: compileModule.ms,
+      instantiateMs: create.ms,
+      cold: {
+        lexSmallMs: coldLex.ms,
+        validateSmallMs: coldValidate.ms,
+        parseSmallMs: coldParse.ms,
+        parseMediumMs: coldParseMedium.ms,
+        parseLargeMs: coldParseLarge.ms,
+      },
+      hot,
+      memoryPages: {
+        afterCreate,
+        afterLex,
+        afterValidate,
+        afterParse,
+        highWater: Math.max(afterCreate, afterLex, afterValidate, afterParse),
+      },
+    };
+  } finally {
+    created?.dispose();
+    await Deno.remove(tempDir, { recursive: true });
   }
-  const planBytes = await Deno.readFile(`${tempDir}/wasm/parser.plan`);
-  const compileModule = time(() =>
-    new WebAssembly.Module(
-      arrayBufferFor(wasmBytes),
-    )
-  );
-  const create = time(() =>
-    imported.value.createParser({
-      module: compileModule.value,
-      plan: planBytes,
-    })
-  );
-  const parser = create.value as {
-    lex(source: string): RuntimeLexTapeLike;
-    parse(
-      source: string,
-    ): RuntimeCursorParseLike;
-    validate(source: string): RuntimeParseLike;
-    createDocument(
-      source: string,
-      options: { readonly goal: "validate" },
-    ): RuntimeIncrementalDocumentLike;
-    dispose(): void;
-  };
-  const afterCreate = runtimeMemoryPages(parser);
-  assertValidTimedInput(name, "small", parser, smallInput);
-  assertValidTimedInput(name, "medium", parser, mediumInput);
-  assertValidTimedInput(name, "large", parser, largeInput);
-
-  const coldLex = time(() => parser.lex(smallInput));
-  const afterLex = runtimeMemoryPages(parser);
-  const coldValidate = time(() => parser.validate(smallInput));
-  const afterValidate = runtimeMemoryPages(parser);
-  const coldParse = time(() => parser.parse(smallInput));
-  const coldParseMedium = time(() => parser.parse(mediumInput));
-  const coldParseLarge = time(() => parser.parse(largeInput));
-
-  const hotSource = repeatSource(smallInput, hotSourceMinimumCodeUnits);
-  assertValidTimedInput(name, "hot", parser, hotSource);
-  const hot = benchmarkHotPaths(parser, hotSource);
-  const afterParse = runtimeMemoryPages(parser);
-  const timing: WasmTargetTiming = {
-    generatedBytes: generatedBytes(bundle.files),
-    wasmBytes: wasmBytes.byteLength,
-    compileGrammarMs,
-    writeBundleMs: write.ms,
-    importMs: imported.ms,
-    createParserMs: create.ms,
-    compileModuleMs: compileModule.ms,
-    instantiateMs: create.ms,
-    cold: {
-      lexSmallMs: coldLex.ms,
-      validateSmallMs: coldValidate.ms,
-      parseSmallMs: coldParse.ms,
-      parseMediumMs: coldParseMedium.ms,
-      parseLargeMs: coldParseLarge.ms,
-    },
-    hot,
-    memoryPages: {
-      afterCreate,
-      afterLex,
-      afterValidate,
-      afterParse,
-      highWater: Math.max(afterCreate, afterLex, afterValidate, afterParse),
-    },
-  };
-  parser.dispose();
-  await Deno.remove(tempDir, { recursive: true });
-  return timing;
-}
-
-interface RuntimeLexTapeLike {
-  readonly tokenTape: { readonly length: number };
-  readonly diagnostics: readonly unknown[];
-}
-
-interface RuntimeCursorParseLike {
-  readonly ok?: boolean;
-  readonly cursor?: unknown;
-  readonly diagnostics?: readonly unknown[];
-}
-
-interface RuntimeParseLike {
-  readonly ok?: boolean;
-  readonly diagnostics?: readonly unknown[];
-}
-
-interface RuntimeParserLike {
-  lex(source: string): RuntimeLexTapeLike;
-  parse(source: string): RuntimeCursorParseLike;
-  validate(source: string): RuntimeParseLike;
-  createDocument(
-    source: string,
-    options: { readonly goal: "validate" },
-  ): RuntimeIncrementalDocumentLike;
-}
-
-interface RuntimeIncrementalDocumentLike {
-  validate(): RuntimeParseLike;
-  applyEdits(
-    edits: readonly {
-      readonly start: number;
-      readonly oldEnd: number;
-      readonly newText: string;
-    }[],
-  ): {
-    readonly lexer: {
-      readonly scannedCodeUnits: number;
-      readonly reusedTokens: number;
-    };
-    readonly parser: {
-      readonly parserActions: number;
-      readonly reusedCheckpoints: number;
-    };
-  };
-  dispose(): void;
 }
 
 function assertValidTimedInput(
   fixture: string,
   inputName: string,
-  parser: RuntimeParserLike,
+  parser: ParserInstance,
   source: string,
 ): void {
   const lexed = parser.lex(source);
@@ -431,7 +385,7 @@ function repeatSource(source: string, minimumCodeUnits: number): string {
 }
 
 function benchmarkHotPaths(
-  parser: RuntimeParserLike,
+  parser: ParserInstance,
   source: string,
 ): TargetTiming["hot"] {
   const earlyError = `\u0000${source}`;
@@ -493,7 +447,7 @@ function benchmarkHotPaths(
 }
 
 function benchmarkIncrementalValidation(
-  parser: RuntimeParserLike,
+  parser: ParserInstance,
   source: string,
 ): {
   readonly distribution: SampleDistribution;
@@ -503,11 +457,7 @@ function benchmarkIncrementalValidation(
   const offset = Math.floor(source.length / 2);
   let inserted = false;
   const applyEdit = () => {
-    let edit: readonly {
-      readonly start: number;
-      readonly oldEnd: number;
-      readonly newText: string;
-    }[];
+    let edit: readonly TextEdit[];
     if (inserted) {
       edit = [{ start: offset, oldEnd: offset + 1, newText: "" }];
     } else {
@@ -572,17 +522,6 @@ function sampleDistribution(
     throw new Error("Runtime benchmark distribution is empty.");
   }
   return { p25Ms: p25, medianMs: median };
-}
-
-function runtimeMemoryPages(parser: object): number {
-  const runtime = parser as {
-    readonly wasm?: { readonly memory?: WebAssembly.Memory };
-  };
-  const memory = runtime.wasm?.memory;
-  if (memory === undefined) {
-    throw new Error("Runtime benchmark could not inspect Wasm linear memory.");
-  }
-  return memory.buffer.byteLength / 65_536;
 }
 
 function assertPinnedEngine(): void {
@@ -1045,13 +984,6 @@ function fileBytes(file: GeneratedFile): number {
 
 function byteLength(value: string): number {
   return textEncoder.encode(value).byteLength;
-}
-
-function arrayBufferFor(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength,
-  ) as ArrayBuffer;
 }
 
 function time<T>(fn: () => T): { value: T; ms: number } {

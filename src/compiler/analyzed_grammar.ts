@@ -1,4 +1,6 @@
+import { isError } from "../errors.ts";
 import type { Diagnostic } from "../ast.ts";
+import { matchingRules } from "./grammar_analysis.ts";
 import type {
   AnalyzedExpression,
   AnalyzedGrammar,
@@ -15,15 +17,24 @@ import { parsePortableRegex } from "./regex/parser.ts";
 
 export const DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT = 1_024;
 
-export function collectGrammarHardeningDiagnostics(
+export function analyzeRuntimeRules(
   rules: readonly AnalyzedRule[],
+  dependents: readonly (readonly RuleId[])[],
   reachableRules: ReadonlySet<RuleId>,
   rootRule: RuleId,
-): Diagnostic[] {
-  const productiveRules = computeProductiveRules(rules);
-  const nullableRules = computeNullableRuleSet(rules);
-  const nonemptyRules = computeNonemptyRuleSet(rules);
-  const diagnostics: Diagnostic[] = [];
+  diagnostics: Diagnostic[],
+) {
+  const { members: productiveRules, iterations: productiveIterations } =
+    matchingRules(rules, dependents, isExpressionProductive);
+  const { members: nullableRules, iterations: nullableIterations } =
+    matchingRules(rules, dependents, isExpressionNullable);
+  const facts = { nullableRules, productiveIterations, nullableIterations };
+  if (diagnostics.some(isError)) return facts;
+  const { members: nonemptyRules } = matchingRules(
+    rules,
+    dependents,
+    canExpressionDeriveNonempty,
+  );
   for (const rule of rules) {
     if (!reachableRules.has(rule.id)) {
       continue;
@@ -63,7 +74,7 @@ export function collectGrammarHardeningDiagnostics(
       nullableRules,
     ),
   );
-  return diagnostics;
+  return facts;
 }
 
 export function parseTokenRegex(
@@ -144,43 +155,16 @@ export function visitAnalyzedExpression(
   }
 }
 
-export function computeNullableRules(
-  analyzed: AnalyzedGrammar,
-): ReadonlySet<RuleId> {
-  return computeNullableRuleSet(analyzed.rules);
-}
-
-export interface GrammarAnalysisStatistics {
-  readonly stronglyConnectedComponents: number;
-  readonly productiveIterations: number;
-  readonly nullableIterations: number;
-}
-
-export function grammarAnalysisStatistics(
-  rules: readonly AnalyzedRule[],
-  reachableRules: ReadonlySet<RuleId>,
-): GrammarAnalysisStatistics {
-  const graph = new Map<RuleId, Set<RuleId>>();
-  for (const rule of rules) {
-    if (!reachableRules.has(rule.id)) {
-      continue;
-    }
-    const edges = new Set<RuleId>();
-    visitAnalyzedExpression(rule.expression, (expression) => {
-      if (
-        expression.kind === "ref" &&
-        expression.reference.kind === "rule" &&
-        reachableRules.has(expression.reference.ruleId)
-      ) {
-        edges.add(expression.reference.ruleId);
-      }
-    });
-    graph.set(rule.id, edges);
-  }
+export function grammarAnalysisStatistics({
+  rules,
+  reachableRules,
+  productiveIterations,
+  nullableIterations,
+}: AnalyzedGrammar) {
   return {
-    stronglyConnectedComponents: stronglyConnectedComponents(graph).length,
-    productiveIterations: countProductiveIterations(rules),
-    nullableIterations: countNullableIterations(rules),
+    stronglyConnectedComponents: ruleComponents(rules, reachableRules).length,
+    productiveIterations,
+    nullableIterations,
   };
 }
 
@@ -214,26 +198,6 @@ export function isExpressionNullable(
   }
 }
 
-function computeProductiveRules(
-  rules: readonly AnalyzedRule[],
-): ReadonlySet<RuleId> {
-  const productive = new Set<RuleId>();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const rule of rules) {
-      if (productive.has(rule.id)) {
-        continue;
-      }
-      if (isExpressionProductive(rule.expression, productive)) {
-        productive.add(rule.id);
-        changed = true;
-      }
-    }
-  }
-  return productive;
-}
-
 function isExpressionProductive(
   expression: AnalyzedExpression,
   productiveRules: ReadonlySet<RuleId>,
@@ -265,46 +229,6 @@ function isExpressionProductive(
     case "separated":
       return isExpressionProductive(expression.item, productiveRules);
   }
-}
-
-function computeNullableRuleSet(
-  rules: readonly AnalyzedRule[],
-): ReadonlySet<RuleId> {
-  const nullable = new Set<RuleId>();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const rule of rules) {
-      if (nullable.has(rule.id)) {
-        continue;
-      }
-      if (isExpressionNullable(rule.expression, nullable)) {
-        nullable.add(rule.id);
-        changed = true;
-      }
-    }
-  }
-  return nullable;
-}
-
-function computeNonemptyRuleSet(
-  rules: readonly AnalyzedRule[],
-): ReadonlySet<RuleId> {
-  const nonempty = new Set<RuleId>();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const rule of rules) {
-      if (nonempty.has(rule.id)) {
-        continue;
-      }
-      if (canExpressionDeriveNonempty(rule.expression, nonempty)) {
-        nonempty.add(rule.id);
-        changed = true;
-      }
-    }
-  }
-  return nonempty;
 }
 
 function canExpressionDeriveNonempty(
@@ -345,31 +269,12 @@ function collectNullableRecursiveCycleDiagnostics(
   reachableRules: ReadonlySet<RuleId>,
   nullableRules: ReadonlySet<RuleId>,
 ): readonly Diagnostic[] {
-  const graph = new Map<RuleId, Set<RuleId>>();
-  for (const rule of rules) {
-    if (!reachableRules.has(rule.id) || !nullableRules.has(rule.id)) {
-      continue;
-    }
-    const edges = new Set<RuleId>();
-    visitAnalyzedExpression(rule.expression, (expression) => {
-      if (
-        expression.kind === "ref" &&
-        expression.reference.kind === "rule" &&
-        nullableRules.has(expression.reference.ruleId)
-      ) {
-        edges.add(expression.reference.ruleId);
-      }
-    });
-    graph.set(rule.id, edges);
-  }
-
+  if (nullableRules.size === 0) return [];
   const diagnostics: Diagnostic[] = [];
-  for (const component of stronglyConnectedComponents(graph)) {
+  for (
+    const component of ruleComponents(rules, reachableRules, nullableRules)
+  ) {
     const firstRuleId = component[0];
-    const firstEdges = graph.get(firstRuleId);
-    if (component.length === 1 && !firstEdges?.has(firstRuleId)) {
-      continue;
-    }
     const names = component.map((ruleId) => rules[ruleId].name).sort();
     diagnostics.push({
       code: "NULLABLE_RECURSIVE_CYCLE",
@@ -388,115 +293,66 @@ function collectNullableRecursiveCycleDiagnostics(
   return diagnostics;
 }
 
-function stronglyConnectedComponents(
-  graph: ReadonlyMap<RuleId, ReadonlySet<RuleId>>,
-): readonly (readonly RuleId[])[] {
+/**
+ * Iterative Tarjan traversal. Grammar reference chains can be much longer
+ * than the host call stack. With a nullable filter, emit only actual cycles.
+ */
+function ruleComponents(
+  rules: readonly AnalyzedRule[],
+  reachable: ReadonlySet<RuleId>,
+  nullable?: ReadonlySet<RuleId>,
+): RuleId[][] {
   const components: RuleId[][] = [];
-  const indexByRule = new Map<RuleId, number>();
-  const lowlinkByRule = new Map<RuleId, number>();
+  const index = new Uint32Array(rules.length);
+  const low = new Uint32Array(rules.length);
+  const active = new Uint8Array(rules.length);
   const stack: RuleId[] = [];
-  const onStack = new Set<RuleId>();
-  let nextIndex = 0;
+  const frames: { id: RuleId; edges: RuleId[]; next: number }[] = [];
+  let serial = 0;
 
-  const visit = (ruleId: RuleId): void => {
-    indexByRule.set(ruleId, nextIndex);
-    lowlinkByRule.set(ruleId, nextIndex);
-    nextIndex++;
-    stack.push(ruleId);
-    onStack.add(ruleId);
+  function enter(id: RuleId) {
+    const edges: RuleId[] = [];
+    visitAnalyzedExpression(rules[id].expression, (expression) => {
+      if (expression.kind !== "ref" || expression.reference.kind !== "rule") {
+        return;
+      }
+      const target = expression.reference.ruleId;
+      if (!nullable || nullable.has(target)) edges.push(target);
+    });
+    index[id] = low[id] = ++serial;
+    active[id] = 1;
+    stack.push(id);
+    frames.push({ id, edges, next: 0 });
+  }
 
-    const targets = graph.get(ruleId);
-    if (targets === undefined) {
-      throw new Error(`Missing nullable-rule graph entry for rule ${ruleId}.`);
-    }
-    for (const target of targets) {
-      if (!graph.has(target)) {
+  for (const rule of rules) {
+    if (
+      index[rule.id] || !reachable.has(rule.id) ||
+      (nullable && !nullable.has(rule.id))
+    ) continue;
+    enter(rule.id);
+    while (frames.length) {
+      const frame = frames[frames.length - 1];
+      const { id, edges } = frame;
+      if (frame.next < edges.length) {
+        const target = edges[frame.next++];
+        if (!index[target]) enter(target);
+        else if (active[target]) low[id] = Math.min(low[id], index[target]);
         continue;
       }
-      if (!indexByRule.has(target)) {
-        visit(target);
-        const ruleLowlink = lowlinkByRule.get(ruleId);
-        const targetLowlink = lowlinkByRule.get(target);
-        if (ruleLowlink === undefined || targetLowlink === undefined) {
-          throw new Error(
-            `Missing nullable-rule lowlink for edge ${ruleId} -> ${target}.`,
-          );
-        }
-        lowlinkByRule.set(ruleId, Math.min(ruleLowlink, targetLowlink));
-      } else if (onStack.has(target)) {
-        const ruleLowlink = lowlinkByRule.get(ruleId);
-        const targetIndex = indexByRule.get(target);
-        if (ruleLowlink === undefined || targetIndex === undefined) {
-          throw new Error(
-            `Missing nullable-rule index for edge ${ruleId} -> ${target}.`,
-          );
-        }
-        lowlinkByRule.set(ruleId, Math.min(ruleLowlink, targetIndex));
-      }
-    }
 
-    if (lowlinkByRule.get(ruleId) !== indexByRule.get(ruleId)) {
-      return;
-    }
-    const component: RuleId[] = [];
-    while (stack.length > 0) {
-      const member = stack.pop();
-      if (member === undefined) {
-        throw new Error(`Missing nullable-rule stack member for ${ruleId}.`);
+      frames.pop();
+      if (frames.length) {
+        const parent = frames[frames.length - 1].id;
+        low[parent] = Math.min(low[parent], low[id]);
       }
-      onStack.delete(member);
-      component.push(member);
-      if (member === ruleId) {
-        break;
+      if (low[id] !== index[id]) continue;
+      const component = stack.splice(stack.lastIndexOf(id)).reverse();
+      for (const member of component) active[member] = 0;
+      if (!nullable || component.length > 1 || edges.includes(id)) {
+        components.push(component);
       }
-    }
-    components.push(component);
-  };
-
-  for (const ruleId of graph.keys()) {
-    if (!indexByRule.has(ruleId)) {
-      visit(ruleId);
     }
   }
   return components;
-}
-
-function countProductiveIterations(rules: readonly AnalyzedRule[]): number {
-  const productive = new Set<RuleId>();
-  let iterations = 0;
-  let changed = true;
-  while (changed) {
-    iterations++;
-    changed = false;
-    for (const rule of rules) {
-      if (productive.has(rule.id)) {
-        continue;
-      }
-      if (isExpressionProductive(rule.expression, productive)) {
-        productive.add(rule.id);
-        changed = true;
-      }
-    }
-  }
-  return iterations;
-}
-
-function countNullableIterations(rules: readonly AnalyzedRule[]): number {
-  const nullable = new Set<RuleId>();
-  let iterations = 0;
-  let changed = true;
-  while (changed) {
-    iterations++;
-    changed = false;
-    for (const rule of rules) {
-      if (nullable.has(rule.id)) {
-        continue;
-      }
-      if (isExpressionNullable(rule.expression, nullable)) {
-        nullable.add(rule.id);
-        changed = true;
-      }
-    }
-  }
-  return iterations;
 }

@@ -64,7 +64,7 @@ plan. Its current version is `3` with deterministic-only `baba-portable-v3`
 semantics.
 
 Generated `parser.plan` files currently use runtime metadata subsection version
-`6` and Wasm island plan version `4`. The loader accepts only this current
+`6` and Wasm island plan version `5`. The loader accepts only this current
 contract; regenerate plans produced by earlier Baba releases.
 
 These numbers version independent contracts, not concurrently supported parser
@@ -73,8 +73,8 @@ generations. Baba emits and accepts one combination:
 | Contract                         | Current version |
 | -------------------------------- | --------------: |
 | Portable reference parser plan   |               3 |
-| Wasm island parser plan          |               4 |
-| Wasm core table encoding         |               8 |
+| Wasm island parser plan          |               5 |
+| Wasm core table encoding         |               9 |
 | Wasm runtime metadata subsection |               6 |
 | Compact metadata container       |               1 |
 | Optional GPU frontend section    |               3 |
@@ -84,7 +84,7 @@ compiler always emits the versions above, and each loader rejects a different
 version at its input boundary.
 
 The binary core table section that `load_plan` reads carries its own format
-version, currently `8`. It is an internal encoding inside the Wasm island plan;
+version, currently `9`. It is an internal encoding inside the Wasm island plan;
 hosts are expected to validate a plan through `wasm/abi.json` and `load_plan`
 rather than to decode the tables themselves. Adding, removing, or reordering a
 header slot or a section changes that version, and the loader rejects any other

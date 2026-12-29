@@ -42,11 +42,12 @@ does not invoke Cargo.
 ## Generation
 
 ```sh
-baba grammar.baba --out generated
+baba grammar.baba --metadata baba.json --out generated
 ```
 
-This writes `parser.wasm` and `parser.plan` separately. Callers pass module
-bytes plus plan bytes, or a compiled `WebAssembly.Module` plus plan bytes:
+Use the [Quick Start](../README.md#quick-start) grammar and strict metadata for
+the example below. Pass the generated plan with either the Wasm bytes or a
+compiled `WebAssembly.Module`.
 
 ```ts
 import { createParser } from "./generated/wasm/mod.ts";
@@ -54,6 +55,7 @@ import { createParser } from "./generated/wasm/mod.ts";
 const bytes = await Deno.readFile("generated/wasm/parser.wasm");
 const plan = await Deno.readFile("generated/wasm/parser.plan");
 const parser = createParser({ bytes, plan });
+const source = "let answer = 42;";
 const result = parser.parse(source);
 const firstToken = parser.lex(source).tokenTape.token(0);
 parser.dispose();

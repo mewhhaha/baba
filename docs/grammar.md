@@ -2,17 +2,16 @@
 
 Status: current public grammar guide.
 
-Baba grammars use the current source syntax. The generated Wasm target accepts
-the deterministic grammar subset that lowers to tokens, skips, literals, rules,
-groups, alternatives, optionals, repetitions, fields, and separated lists.
-Semantic analysis, type checking, formatting, editor projects, and
-language-specific scanner behavior stay outside the generated parser plan.
+Baba compiles tokens, skips, literals and rules into a Wasm lexer and typed
+cursor definitions. Wasm parsing and validation require a
+[strict island profile](wasm.md#api) with a repeated, terminated rule. Semantic
+analysis, type checking and formatting belong to the caller.
 
 The grammar syntax also includes contextual tokens, lexer modes, layout rules,
 module imports/extensions, sync recovery annotations, AST constructors, and
-Pratt expression islands. Contextual tokens are supported by the Wasm target;
-the remaining features report structured diagnostics when they cannot be encoded
-by the shared runtime plan. AST constructors are accepted with a warning because
+Pratt expression islands. The Wasm lexer supports contextual tokens. The
+remaining features report structured diagnostics when they cannot be encoded by
+the shared runtime plan. AST constructors are accepted with a warning because
 generated Wasm bundles still expose cursor-shaped parse results.
 
 ## Tokens And Skips
@@ -47,10 +46,10 @@ the grammar and metadata make the choice deterministic.
 
 ## Contextual Tokens
 
-Declare syntax-sensitive tokens with `contextual`. A contextual token remains an
-LR terminal, but standalone `lex()` prefers an overlapping ordinary token or
-skip. During `parse()`, the runtime promotes the contextual candidate only when
-the current parser state accepts it.
+Declare syntax-sensitive tokens with `contextual`. Standalone `lex()` prefers an
+overlapping ordinary token or skip. The island frontend rejects contextual
+terminals with `GPU_FRONTEND_CONTEXTUAL_TERMINAL`. Only the portable reference
+parser uses LR states for contextual promotion.
 
 Contextual regexes may end with one positive lookahead and one negative
 lookahead. These assertions inspect the source after the token without consuming
@@ -72,12 +71,12 @@ Lookahead is supported only at the end of a contextual regex. It does not enable
 callbacks, mutable scanner state, or arbitrary JavaScript regular-expression
 features.
 
-The Wasm target encodes these guards in its portable parser plan. The
-Tree-sitter target emits unguarded contextual tokens as named lexical rules.
-When a contextual token has non-nullable positive lookahead that does not
-overlap a longer match of the consumed token, the target emits a named external
-token and a table-driven `src/scanner.c`. Negative regex and excluded-word
-guards on that same token are evaluated by the generated scanner.
+The Wasm target encodes these guards in its lexer tables. The Tree-sitter target
+emits unguarded contextual tokens as named lexical rules. When a contextual
+token has non-nullable positive lookahead that does not overlap a longer match
+of the consumed token, the target emits a named external token and a
+table-driven `src/scanner.c`. Negative regex and excluded-word guards on that
+same token are evaluated by the generated scanner.
 
 Tree-sitter's scanner API is forward-only, so it cannot preserve every guarded
 longest-match fallback. Negative-only guards, nullable positive guards, and
@@ -97,7 +96,7 @@ expression = integer | ident ;
 
 String literals become literal terminals. Rule references name other rules.
 Groups, alternatives, optionals, repetitions, repeat-one, and separated lists
-are lowered into the portable parser plan before target-specific packaging.
+are checked against the selected target and metadata.
 
 Field bindings use `name:expression`. Generated cursor types include typed
 accessors for these fields so TypeScript consumers can read parsed structure

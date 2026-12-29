@@ -13,14 +13,16 @@ planning limits, output packaging, and generated-size checks. Target-neutral
 planning diagnostics use portable codes. Target-specific packaging diagnostics
 remain owned by their target.
 
-Examples include:
+Common compiler codes include `GRAMMAR_PARSE_ERROR`,
+`PORTABLE_REGEX_NESTING_LIMIT`, `WASM_LEXER_TOKEN_OVERLAP`,
+`WASM_LEXER_STATE_LIMIT`, `WASM_REGEX_OVERLAP_WORK_LIMIT`,
+`TREE_SITTER_UNSUPPORTED_CONTEXTUAL_GUARD` and `WASM_GENERATED_BYTE_LIMIT`.
 
-- `PORTABLE_LEXER_TOKEN_OVERLAP`;
-- `PORTABLE_LEXER_STATE_LIMIT`;
-- `PORTABLE_PARSER_STATE_LIMIT`;
-- `PORTABLE_PARSER_TABLE_ENTRY_LIMIT`;
-- `TREE_SITTER_UNSUPPORTED_CONTEXTUAL_GUARD`;
-- `WASM_GENERATED_BYTE_LIMIT`.
+Use `--diagnostic-format json` for one JSON array on stderr when diagnostics are
+present. The CLI exits with status 1 on errors, including `CLI_BAD_ARGS`,
+`CLI_READ_ERROR`, `CLI_WRITE_ERROR` and `OUTPUT_REFUSED`. File lists and
+`--explain-targets` reports go to stdout. The latter reports each target
+independently, including unsupported ones.
 
 ## Runtime Diagnostics
 

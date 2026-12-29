@@ -1,3 +1,4 @@
+import { isError } from "../../errors.ts";
 import type {
   BabaMetadata,
   Diagnostic,
@@ -6,10 +7,9 @@ import type {
 } from "../../ast.ts";
 import type { AnalyzedGrammar } from "../../compiler/ir.ts";
 import type { Dfa } from "../../compiler/regex/dfa.ts";
-import {
-  collectRuleFieldSchemas,
-  type RuleFieldSchema,
-} from "../runtime/field_schema.ts";
+import type { RuleFieldSchema } from "../runtime/field_schema.ts";
+import { grammarAnalysisStatistics } from "../../compiler/analyzed_grammar.ts";
+import { isSafeOutputPath } from "../../output.ts";
 import {
   PARSER_DIAGNOSTIC_CODES,
   PARSER_DIAGNOSTIC_DETAIL_KINDS,
@@ -45,11 +45,7 @@ import {
   WASM_UTF16_UNIT_BYTES,
 } from "../runtime/wasm_abi.ts";
 import { emitSyntax } from "../../compiler/runtime_plan/syntax_emit.ts";
-import {
-  planWasmLexerRuntime,
-  type RuntimeLexerPlan,
-  type RuntimeLexerPlanningOptions,
-} from "../runtime/plan.ts";
+import { planRuntimeLexer, type RuntimeLexerPlan } from "../runtime/plan.ts";
 import { generatedSourceBanner } from "../runtime/provenance.ts";
 import {
   emitWasmModule,
@@ -132,25 +128,22 @@ export function planWasmTarget(
   analyzed: AnalyzedGrammar,
   options: WasmTargetOptions = {},
   metadata: BabaMetadata = {},
-  runtimePlanInput?: RuntimeLexerPlan | { diagnostics: readonly Diagnostic[] },
+  { runtimePlan, validateOnly }: {
+    runtimePlan?: RuntimeLexerPlan;
+    validateOnly?: boolean;
+  } = {},
 ): WasmPlan | { diagnostics: readonly Diagnostic[] } {
-  const diagnostics = [...wasmOptionsDiagnostics(options)];
-  let runtimePlan = runtimePlanInput;
-  if (runtimePlan === undefined) {
-    runtimePlan = planWasmLexerRuntime(
-      analyzed,
-      runtimePlanningOptions(options),
-    );
-    diagnostics.push(...runtimePlan.diagnostics);
+  const diagnostics = wasmOptionsDiagnostics(options);
+  if (diagnostics.some(isError)) return { diagnostics };
+  if (!runtimePlan) {
+    const result = planRuntimeLexer(analyzed, options);
+    if (!("lexer" in result)) return result;
+    runtimePlan = result;
   }
-  if (hasErrors(diagnostics) || !isRuntimePlan(runtimePlan)) {
-    return { diagnostics };
-  }
+  diagnostics.push(...runtimePlan.diagnostics);
+  if (diagnostics.some(isError)) return { diagnostics };
   const runtimeDfa = runtimePlan.dfa;
-  let preserveTrivia = true;
-  if (options.preserveTrivia !== undefined) {
-    preserveTrivia = options.preserveTrivia;
-  }
+  const { preserveTrivia = true } = options;
   let gpuFrontend: GpuFrontendPlan | undefined;
   if (metadata.gpuFrontend !== undefined) {
     const compiledGpuFrontend = compileGpuFrontendPlan(
@@ -158,7 +151,7 @@ export function planWasmTarget(
       {
         lexer: runtimePlan.lexer,
         symbols: {
-          terminals: runtimePlan.bnf.terminals,
+          terminals: runtimePlan.terminals,
           fields: runtimePlan.fields,
         },
       },
@@ -225,7 +218,14 @@ export function planWasmTarget(
       }
     }
   }
-  if (hasErrors(diagnostics)) {
+  if (diagnostics.some(isError)) {
+    return { diagnostics };
+  }
+  // Pure validation does not need to serialize the plan or emit TypeScript.
+  if (
+    validateOnly && options.generatedByteLimit === undefined &&
+    !options.reportStats
+  ) {
     return { diagnostics };
   }
   const runtimeMetadata = createWasmRuntimeMetadata(
@@ -271,7 +271,7 @@ export function planWasmTarget(
         `The Wasm target generated ${generatedBytes.total} bytes, exceeding the configured limit (${options.generatedByteLimit}).`,
     });
   }
-  if (hasErrors(diagnostics)) return { diagnostics };
+  if (diagnostics.some(isError)) return { diagnostics };
   if (options.reportStats) {
     diagnostics.push(
       wasmStatsDiagnostic(analyzed, runtimePlan, gpuFrontend, generatedBytes),
@@ -294,10 +294,8 @@ export function planWasmTarget(
 
 export function emitWasmTarget(
   plan: WasmPlan,
-  options: WasmTargetOptions = {},
 ): GeneratedFile[] {
   const dir = plan.directory;
-  void options;
   const files: GeneratedFile[] = [
     {
       path: `${dir}/abi.json`,
@@ -840,7 +838,7 @@ function createWasmRuntimeMetadata(
     lexerSpecs.push({ type: "literal", literalId: literal.id });
   }
   const terminals: WasmRuntimeTerminal[] = [];
-  for (const terminal of runtime.bnf.terminals) {
+  for (const terminal of runtime.terminals) {
     if (terminal.kind === "eof") {
       terminals.push({
         id: terminal.id,
@@ -923,7 +921,7 @@ function createWasmRuntimeMetadata(
     acceptCandidates,
     terminals,
     fieldNames,
-    fields: collectRuleFieldSchemas(analyzed),
+    fields: runtime.schemas,
     gpuFrontend,
   };
 }
@@ -1182,30 +1180,10 @@ function strictWasmCoreIslandPlan(
   };
 }
 
-function runtimePlanningOptions(
-  options: WasmTargetOptions,
-): RuntimeLexerPlanningOptions {
-  return {
-    lexerStateLimit: options.lexerStateLimit,
-    regexSourceLengthLimit: options.regexSourceLengthLimit,
-    regexNestingLimit: options.regexNestingLimit,
-    regexAstNodeLimit: options.regexAstNodeLimit,
-    regexBoundedRepeatLimit: options.regexBoundedRepeatLimit,
-    regexNfaStateLimit: options.regexNfaStateLimit,
-    regexDfaStateLimit: options.regexDfaStateLimit,
-    regexOverlapStateLimit: options.regexOverlapStateLimit,
-    regexOverlapPairLimit: options.regexOverlapPairLimit,
-    grammarExpressionDepthLimit: options.grammarExpressionDepthLimit,
-    diagnosticLimit: options.diagnosticLimit,
-  };
-}
-
-export { runtimePlanningOptions as wasmRuntimePlanningOptions };
-
 function wasmOptionsDiagnostics(options: WasmTargetOptions): Diagnostic[] {
   const directory = wasmOutputDirectory(options);
   const diagnostics: Diagnostic[] = [];
-  if (!isSafeRelativeDirectory(directory)) {
+  if (!isSafeOutputPath(directory)) {
     diagnostics.push({
       code: "WASM_INVALID_OUTPUT_DIRECTORY",
       severity: "error",
@@ -1216,7 +1194,7 @@ function wasmOptionsDiagnostics(options: WasmTargetOptions): Diagnostic[] {
   }
   if (
     options.generatedByteLimit !== undefined &&
-    (!Number.isInteger(options.generatedByteLimit) ||
+    (!Number.isSafeInteger(options.generatedByteLimit) ||
       options.generatedByteLimit < 1)
   ) {
     diagnostics.push({
@@ -1261,6 +1239,7 @@ function wasmStatsDiagnostic(
   gpuFrontend: GpuFrontendPlan | undefined,
   generatedBytes: WasmGeneratedByteLengths,
 ): Diagnostic {
+  const grammar = grammarAnalysisStatistics(analyzed);
   let lexerAcceptCandidates = 0;
   let lexerMaxAcceptCandidates = 0;
   let lexerAmbiguousAcceptStates = 0;
@@ -1306,9 +1285,9 @@ function wasmStatsDiagnostic(
       `overlap token pairs compared: ${runtimePlan.analysisStats.tokenOverlapPairsCompared}`,
       `overlap literal pairs compared: ${runtimePlan.analysisStats.literalOverlapPairsCompared}`,
       `shadowing analyses: ${runtimePlan.analysisStats.shadowingAnalyses}`,
-      `grammar SCCs: ${runtimePlan.analysisStats.grammar.stronglyConnectedComponents}`,
-      `nullable iterations: ${runtimePlan.analysisStats.grammar.nullableIterations}`,
-      `productive iterations: ${runtimePlan.analysisStats.grammar.productiveIterations}`,
+      `grammar SCCs: ${grammar.stronglyConnectedComponents}`,
+      `nullable iterations: ${grammar.nullableIterations}`,
+      `productive iterations: ${grammar.productiveIterations}`,
       `diagnostics emitted: ${runtimePlan.analysisStats.diagnosticsEmitted}`,
       `diagnostics suppressed: ${runtimePlan.analysisStats.diagnosticsSuppressed}`,
       `generated bytes: ${generatedBytes.total}`,
@@ -1350,31 +1329,4 @@ function byteLength(source: string): number {
 function wasmOutputDirectory(options: WasmTargetOptions): string {
   if (options.directory !== undefined) return options.directory;
   return "wasm";
-}
-
-function isSafeRelativeDirectory(directory: string): boolean {
-  if (
-    directory.length === 0 ||
-    directory.includes("\0") ||
-    directory.includes("\\") ||
-    directory.startsWith("/") ||
-    /^[A-Za-z]:/.test(directory)
-  ) {
-    return false;
-  }
-  return directory.split("/").every((component) =>
-    component !== "" && component !== "." && component !== ".."
-  );
-}
-
-function isRuntimePlan(
-  value: RuntimeLexerPlan | { diagnostics: readonly Diagnostic[] },
-): value is RuntimeLexerPlan {
-  return "lexer" in value;
-}
-
-function hasErrors(diagnostics: readonly Diagnostic[]): boolean {
-  return diagnostics.some((diagnostic) =>
-    (diagnostic.severity ?? "error") === "error"
-  );
 }

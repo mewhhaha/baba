@@ -401,21 +401,29 @@ export function buildDfa(
     return id;
   };
 
-  // Seed start state from epsilon closure of nfa.start.
-  ensureEpsClosure(nfa.start);
-  const startEpsStart = epsStart[nfa.start];
-  const startEpsEnd = epsEnd[nfa.start];
-  for (let p = startEpsStart; p < startEpsEnd; p++) {
-    const s = epsData[p];
-    const w = s >>> 5;
-    const prev = workBits[w];
-    if (prev === 0) {
-      touchedWords[touchedWordCount] = w;
-      touchedWordCount++;
+  const addClosure = (root: number): void => {
+    ensureEpsClosure(root);
+    const end = epsEnd[root];
+    for (let p = epsStart[root]; p < end; p++) {
+      const state = epsData[p];
+      const word = state >>> 5;
+      const previous = workBits[word];
+      if (previous === 0) touchedWords[touchedWordCount++] = word;
+      workBits[word] = previous | (1 << (state & 31));
     }
-    workBits[w] = prev | (1 << (s & 31));
-  }
-  const start = addStateFromTouchedWords();
+  };
+
+  const singleTarget = (root: number): number => {
+    let target = singleTargetDfaCache[root];
+    if (target < 0) {
+      addClosure(root);
+      target = addStateFromTouchedWords();
+      singleTargetDfaCache[root] = target;
+    }
+    return target;
+  };
+
+  const start = singleTarget(nfa.start);
 
   // Reusable per-state sparse segment edge lists.
   const segHead = new Int32Array(segmentCount);
@@ -463,25 +471,7 @@ export function buildDfa(
           previousEnd = range.end;
         }
         if (ordered) {
-          const singleNfaTarget = nfaTransition.target;
-          let target = singleTargetDfaCache[singleNfaTarget];
-          if (target < 0) {
-            ensureEpsClosure(singleNfaTarget);
-            const eStart = epsStart[singleNfaTarget];
-            const eEnd = epsEnd[singleNfaTarget];
-            for (let p = eStart; p < eEnd; p++) {
-              const s = epsData[p];
-              const w = s >>> 5;
-              const prev = workBits[w];
-              if (prev === 0) {
-                touchedWords[touchedWordCount] = w;
-                touchedWordCount++;
-              }
-              workBits[w] = prev | (1 << (s & 31));
-            }
-            target = addStateFromTouchedWords();
-            singleTargetDfaCache[singleNfaTarget] = target;
-          }
+          const target = singleTarget(nfaTransition.target);
           const transitions: DfaTransition[] = [];
           for (let r = 0; r < ranges.length; r++) {
             const range = ranges[r];
@@ -496,7 +486,7 @@ export function buildDfa(
               });
             }
           }
-          states[dfaState.id] = { ...dfaState, transitions };
+          dfaState.transitions = transitions;
           continue;
         }
       }
@@ -567,43 +557,10 @@ export function buildDfa(
       segHead[segmentIndex] = -1;
       let target: number;
       if (edgeNext[edge] < 0) {
-        const singleNfaTarget = edgeTarget[edge];
-        const cached = singleTargetDfaCache[singleNfaTarget];
-        if (cached >= 0) {
-          target = cached;
-        } else {
-          ensureEpsClosure(singleNfaTarget);
-          const eStart = epsStart[singleNfaTarget];
-          const eEnd = epsEnd[singleNfaTarget];
-          for (let p = eStart; p < eEnd; p++) {
-            const s = epsData[p];
-            const w = s >>> 5;
-            const prev = workBits[w];
-            if (prev === 0) {
-              touchedWords[touchedWordCount] = w;
-              touchedWordCount++;
-            }
-            workBits[w] = prev | (1 << (s & 31));
-          }
-          target = addStateFromTouchedWords();
-          singleTargetDfaCache[singleNfaTarget] = target;
-        }
+        target = singleTarget(edgeTarget[edge]);
       } else {
         while (edge >= 0) {
-          const nfaTarget = edgeTarget[edge];
-          ensureEpsClosure(nfaTarget);
-          const eStart = epsStart[nfaTarget];
-          const eEnd = epsEnd[nfaTarget];
-          for (let p = eStart; p < eEnd; p++) {
-            const s = epsData[p];
-            const w = s >>> 5;
-            const prev = workBits[w];
-            if (prev === 0) {
-              touchedWords[touchedWordCount] = w;
-              touchedWordCount++;
-            }
-            workBits[w] = prev | (1 << (s & 31));
-          }
+          addClosure(edgeTarget[edge]);
           edge = edgeNext[edge];
         }
         target = addStateFromTouchedWords();
@@ -619,10 +576,24 @@ export function buildDfa(
         transitions.push({ start: segment.start, end: segment.end, target });
       }
     }
-    states[dfaState.id] = { ...dfaState, transitions };
+    dfaState.transitions = transitions;
   }
 
-  return { start, states, alphabet: computeDfaAlphabet(states) };
+  return createDfa(start, states);
+}
+
+// Overlap checks need only the transition ranges. Build the alphabet once
+// a consumer actually asks to classify code points.
+function createDfa(start: number, states: readonly DfaState[]): Dfa {
+  let alphabet: DfaAlphabet | undefined;
+  return {
+    start,
+    states,
+    get alphabet() {
+      if (alphabet === undefined) alphabet = computeDfaAlphabet(states);
+      return alphabet;
+    },
+  };
 }
 
 /**
@@ -636,59 +607,6 @@ export function minimizeDfa(dfa: Dfa): Dfa {
   const stateCount = dfa.states.length;
   if (stateCount < 2) {
     return dfa;
-  }
-
-  const classCount = dfa.alphabet.classCount;
-  const representatives = alphabetRepresentatives(dfa.alphabet);
-  // Sort representative code points once so each state's ordered transitions
-  // are swept once instead of once per class.
-  const classOrder = new Int32Array(classCount);
-  for (let c = 0; c < classCount; c++) {
-    classOrder[c] = c;
-  }
-  classOrder.sort((left, right) =>
-    representatives[left] - representatives[right]
-  );
-  const sortedReps = new Int32Array(classCount);
-  for (let i = 0; i < classCount; i++) {
-    sortedReps[i] = representatives[classOrder[i]];
-  }
-
-  const transFlat = new Int32Array(stateCount * classCount);
-  transFlat.fill(-1);
-  for (let stateId = 0; stateId < stateCount; stateId++) {
-    const state = dfa.states[stateId];
-    const rowBase = stateId * classCount;
-    const transitions = state.transitions;
-    let ordered = true;
-    let previousEnd = -1;
-    for (let t = 0; t < transitions.length; t++) {
-      if (transitions[t].start <= previousEnd) {
-        ordered = false;
-        break;
-      }
-      previousEnd = transitions[t].end;
-    }
-    if (!ordered) {
-      for (let c = 0; c < classCount; c++) {
-        transFlat[rowBase + c] = transitionTargetAt(state, representatives[c]);
-      }
-      continue;
-    }
-    let tIndex = 0;
-    for (let i = 0; i < classCount; i++) {
-      const codePoint = sortedReps[i];
-      while (
-        tIndex < transitions.length && transitions[tIndex].end < codePoint
-      ) {
-        tIndex++;
-      }
-      if (
-        tIndex < transitions.length && transitions[tIndex].start <= codePoint
-      ) {
-        transFlat[rowBase + classOrder[i]] = transitions[tIndex].target;
-      }
-    }
   }
 
   // Initial partition by complete accepting signature.
@@ -708,6 +626,55 @@ export function minimizeDfa(dfa: Dfa): Dfa {
     partitionCounts[partition]++;
   }
 
+  if (partitionCount === stateCount) return dfa;
+
+  // Sparse lexers use range signatures, avoiding a state-by-class matrix.
+  // Unicode properties can span hundreds of ranges but only a few classes.
+  // Sample one point per class there so refinement only visits each once.
+  const rows = dfa.states.map(orderedTransitions);
+  let transitionCount = 0;
+  for (const row of rows) transitionCount += row.length;
+  if (
+    stateCount > 8 && transitionCount > stateCount * 16 &&
+    transitionCount > stateCount * dfa.alphabet.classCount
+  ) {
+    const { asciiClasses, aboveAsciiRanges } = dfa.alphabet;
+    const representatives = new Map<number, number>();
+    for (let cp = 0; cp < asciiClasses.length; cp++) {
+      if (!representatives.has(asciiClasses[cp])) {
+        representatives.set(asciiClasses[cp], cp);
+      }
+    }
+    for (const range of aboveAsciiRanges) {
+      if (!representatives.has(range.classId)) {
+        representatives.set(range.classId, range.start);
+      }
+    }
+    expect(
+      representatives.size === dfa.alphabet.classCount,
+      "DFA alphabet has missing classes.",
+    );
+    const points = [...representatives.values()];
+    transitionCount = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const reduced: DfaTransition[] = [];
+      let j = 0;
+      for (const cp of points) {
+        while (j < row.length && row[j].end < cp) j++;
+        if (j === row.length) break;
+        if (row[j].start <= cp) {
+          reduced.push({ start: cp, end: cp, target: row[j].target });
+        }
+      }
+      rows[i] = reduced;
+      transitionCount += reduced.length;
+    }
+  }
+  const signatures = new Int32Array(transitionCount * 3);
+  const repStart = new Int32Array(stateCount);
+  const repLength = new Int32Array(stateCount);
+
   // Refine using an integer hash table over (oldPartition, mappedTransitions).
   let nextPartitionByState = new Int32Array(stateCount);
   let nextPartitionCounts = new Int32Array(stateCount);
@@ -724,6 +691,7 @@ export function minimizeDfa(dfa: Dfa): Dfa {
   while (partitionCount < stateCount) {
     bucketHead.fill(-1);
     let nextCount = 0;
+    let used = 0;
     nextPartitionCounts.fill(0, 0, stateCount);
 
     for (let stateId = 0; stateId < stateCount; stateId++) {
@@ -734,15 +702,25 @@ export function minimizeDfa(dfa: Dfa): Dfa {
         nextCount++;
         continue;
       }
-      const rowBase = stateId * classCount;
-      let hash = Math.imul(oldPart ^ 2166136261, 16777619);
-      for (let c = 0; c < classCount; c++) {
-        const target = transFlat[rowBase + c];
-        let targetPart = -1;
-        if (target >= 0) {
-          targetPart = partitionByState[target];
+      // Adjacent ranges may lead to distinct states in the same partition.
+      // Merge them before comparing so equivalent rows get identical keys.
+      let end = used;
+      for (const transition of rows[stateId]) {
+        const part = partitionByState[transition.target];
+        if (
+          end > used && signatures[end - 1] === part &&
+          signatures[end - 2] + 1 === transition.start
+        ) {
+          signatures[end - 2] = transition.end;
+        } else {
+          signatures[end++] = transition.start;
+          signatures[end++] = transition.end;
+          signatures[end++] = part;
         }
-        hash = Math.imul(hash ^ (targetPart + 2), 16777619);
+      }
+      let hash = Math.imul(oldPart ^ 2166136261, 16777619);
+      for (let p = used; p < end; p++) {
+        hash = Math.imul(hash ^ signatures[p], 16777619);
       }
       const uhash = hash >>> 0;
       const bucket = uhash & bucketMask;
@@ -755,20 +733,11 @@ export function minimizeDfa(dfa: Dfa): Dfa {
         if (partitionByState[otherState] !== oldPart) {
           continue;
         }
-        const otherBase = otherState * classCount;
+        if (repLength[rep] !== end - used) continue;
+        const other = repStart[rep];
         let equal = true;
-        for (let c = 0; c < classCount; c++) {
-          const leftTarget = transFlat[rowBase + c];
-          const rightTarget = transFlat[otherBase + c];
-          let leftPart = -1;
-          if (leftTarget >= 0) {
-            leftPart = partitionByState[leftTarget];
-          }
-          let rightPart = -1;
-          if (rightTarget >= 0) {
-            rightPart = partitionByState[rightTarget];
-          }
-          if (leftPart !== rightPart) {
+        for (let p = 0; p < end - used; p++) {
+          if (signatures[used + p] !== signatures[other + p]) {
             equal = false;
             break;
           }
@@ -781,6 +750,9 @@ export function minimizeDfa(dfa: Dfa): Dfa {
       if (matched < 0) {
         matched = nextCount;
         nextCount++;
+        repStart[matched] = used;
+        repLength[matched] = end - used;
+        used = end;
         repState[matched] = stateId;
         repHash[matched] = uhash;
         repNext[matched] = bucketHead[bucket];
@@ -858,11 +830,7 @@ export function minimizeDfa(dfa: Dfa): Dfa {
     });
   }
 
-  return {
-    start: partitionByState[dfa.start],
-    states,
-    alphabet: computeDfaAlphabet(states),
-  };
+  return createDfa(partitionByState[dfa.start], states);
 }
 
 /**
@@ -880,50 +848,19 @@ export function computeDfaAlphabet(
   states: readonly DfaState[],
 ): DfaAlphabet {
   const stateCount = states.length;
-  let rawBoundaryCount = 3;
+  const rows = states.map(orderedTransitions);
   let totalTransitions = 0;
-  for (let s = 0; s < stateCount; s++) {
-    const len = states[s].transitions.length;
-    totalTransitions += len;
-    rawBoundaryCount += len * 2;
-  }
-  const rawBoundaries = new Int32Array(rawBoundaryCount);
+  for (const row of rows) totalTransitions += row.length;
+  const rawBoundaries = new Int32Array(totalTransitions * 2 + 3);
   rawBoundaries[0] = 0;
   rawBoundaries[1] = ASCII_CLASS_LIMIT;
   rawBoundaries[2] = MAX_CODE_POINT + 1;
   let boundaryCursor = 3;
-  const orderedTransitionsByState = new Uint8Array(stateCount);
-  let allOrdered = true;
-  for (let s = 0; s < stateCount; s++) {
-    const state = states[s];
-    const transitions = state.transitions;
-    let previousEnd = -1;
-    let ordered = 1;
-    for (let t = 0; t < transitions.length; t++) {
-      const transition = transitions[t];
-      if (transition.start < 0 || transition.end > MAX_CODE_POINT) {
-        throw new Error(
-          `DFA transition range [${transition.start}, ${transition.end}] is outside the code point space.`,
-        );
-      }
-      if (transition.start > transition.end) {
-        throw new Error(
-          `DFA transition range [${transition.start}, ${transition.end}] is inverted.`,
-        );
-      }
-      if (transition.start <= previousEnd) {
-        ordered = 0;
-        allOrdered = false;
-      }
-      previousEnd = transition.end;
-      rawBoundaries[boundaryCursor] = transition.start;
-      boundaryCursor++;
-      if (transition.end < MAX_CODE_POINT) {
-        rawBoundaries[boundaryCursor] = transition.end + 1;
-        boundaryCursor++;
-      }
+  for (const row of rows) {
+    for (const { start, end } of row) {
+      rawBoundaries[boundaryCursor++] = start;
+      if (end < MAX_CODE_POINT) rawBoundaries[boundaryCursor++] = end + 1;
     }
-    orderedTransitionsByState[s] = ordered;
   }
   const usedBoundaries = rawBoundaries.subarray(0, boundaryCursor);
   usedBoundaries.sort();
@@ -936,96 +873,120 @@ export function computeDfaAlphabet(
     }
   }
 
-  // The target vector across every state is the class identity. Segments are
-  // visited in ascending order, so class ids are assigned in order of first
-  // appearance and are therefore stable for a given DFA.
-  const maxSegments = Math.max(1, cutCount - 1);
-  const segStarts = new Int32Array(maxSegments);
-  const segEnds = new Int32Array(maxSegments);
-  const segClassIds = new Int32Array(maxSegments);
-  let segmentCount = 0;
-
-  let classCapacity = Math.min(maxSegments, 64);
-  if (classCapacity < 8) {
-    classCapacity = 8;
+  interface Candidate {
+    readonly id: number;
+    readonly representative: number;
+    readonly count: number;
+    readonly next: Candidate | undefined;
+    targets?: Int32Array;
   }
-  let classVectors = new Int32Array(classCapacity * stateCount);
-  let classHashes = new Uint32Array(classCapacity);
-  let classNonDead = new Int32Array(classCapacity);
-  let classNext = new Int32Array(classCapacity);
-  let bucketCount = 16;
-  while (bucketCount < classCapacity * 2) {
-    bucketCount *= 2;
-  }
-  let bucketMask = bucketCount - 1;
-  let bucketHead = new Int32Array(bucketCount);
-  bucketHead.fill(-1);
-  let classCount = 0;
-
   const targets = new Int32Array(stateCount);
+  const classes = new Map<number, Candidate>();
+  let classCount = 0;
+  let cacheBudget = totalTransitions;
+  const asciiClasses = new Array<number>(ASCII_CLASS_LIMIT);
+  const aboveAsciiRanges: DfaClassRange[] = [];
 
-  if (allOrdered && stateCount > 8) {
+  // Check every live target as well as the live count. Hash collisions must
+  // never merge classes. Cache repeated vectors only up to linear space.
+  function record(
+    start: number,
+    end: number,
+    hash: number,
+    count: number,
+  ): void {
+    const head = classes.get(hash);
+    let match = head;
+    while (match !== undefined) {
+      if (match.count === count) {
+        if (count === 0) break;
+        let equal = true;
+        for (let state = 0; state < stateCount; state++) {
+          if (targets[state] < 0) continue;
+          let expected: number;
+          if (match.targets !== undefined) expected = match.targets[state];
+          else expected = transitionTargetAt(rows[state], match.representative);
+          if (expected !== targets[state]) {
+            equal = false;
+            break;
+          }
+        }
+        if (equal) {
+          if (match.targets === undefined && stateCount <= cacheBudget) {
+            match.targets = targets.slice();
+            cacheBudget -= stateCount;
+          }
+          break;
+        }
+      }
+      match = match.next;
+    }
+    if (match === undefined) {
+      match = { id: classCount++, representative: start, count, next: head };
+      classes.set(hash, match);
+    }
+    const classId = match.id;
+    if (start < ASCII_CLASS_LIMIT) {
+      asciiClasses.fill(classId, start, end + 1);
+      return;
+    }
+    const previous = aboveAsciiRanges[aboveAsciiRanges.length - 1];
+    if (previous !== undefined && previous.classId === classId) {
+      previous.end = end;
+    } else {
+      aboveAsciiRanges.push({ start, end, classId });
+    }
+  }
+
+  if (stateCount > 8) {
     // Sweep-line delta update over cut boundaries: O(totalTransitions) updates
     // instead of O(cutCount * stateCount) full-state scans.
     const asciiCut = new Int32Array(ASCII_CLASS_LIMIT + 1);
     asciiCut.fill(-1);
+    const unicodeCut = new Map<number, number>();
     for (let i = 0; i < cutCount; i++) {
       const cp = usedBoundaries[i];
-      if (cp <= ASCII_CLASS_LIMIT) {
-        asciiCut[cp] = i;
-      } else {
-        break;
-      }
+      if (cp <= ASCII_CLASS_LIMIT) asciiCut[cp] = i;
+      else unicodeCut.set(cp, i);
     }
     const findCut = (cp: number): number => {
-      if (cp <= ASCII_CLASS_LIMIT) {
-        return asciiCut[cp];
-      }
-      let lo = 0;
-      let hi = cutCount - 1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >>> 1;
-        const v = usedBoundaries[mid];
-        if (v === cp) {
-          return mid;
-        }
-        if (v < cp) {
-          lo = mid + 1;
-        } else {
-          hi = mid - 1;
-        }
-      }
-      return -1;
+      let index: number | undefined;
+      if (cp <= ASCII_CLASS_LIMIT) index = asciiCut[cp];
+      else index = unicodeCut.get(cp);
+      expect(
+        index !== undefined && index >= 0,
+        "Missing DFA alphabet boundary.",
+      );
+      return index;
     };
 
     const startHead = new Int32Array(cutCount);
     startHead.fill(-1);
     const endHead = new Int32Array(cutCount);
     endHead.fill(-1);
-    const startState = new Int32Array(totalTransitions);
-    const startTarget = new Int32Array(totalTransitions);
+    const source = new Int32Array(totalTransitions);
+    const target = new Int32Array(totalTransitions);
+    const edgeHash = new Int32Array(totalTransitions);
     const startNext = new Int32Array(totalTransitions);
-    const endState = new Int32Array(totalTransitions);
     const endNext = new Int32Array(totalTransitions);
-    let sCursor = 0;
-    let eCursor = 0;
-    for (let s = 0; s < stateCount; s++) {
-      const transitions = states[s].transitions;
-      for (let t = 0; t < transitions.length; t++) {
-        const tr = transitions[t];
-        const sc = findCut(tr.start);
-        startState[sCursor] = s;
-        startTarget[sCursor] = tr.target;
-        startNext[sCursor] = startHead[sc];
-        startHead[sc] = sCursor;
-        sCursor++;
+    let edge = 0;
+    for (let state = 0; state < stateCount; state++) {
+      for (const tr of rows[state]) {
+        source[edge] = state;
+        target[edge] = tr.target;
+        edgeHash[edge] = Math.imul(
+          (state + 1) ^ Math.imul(tr.target + 2, 0x9e3779b1),
+          0x85ebca6b,
+        );
+        const first = findCut(tr.start);
+        startNext[edge] = startHead[first];
+        startHead[first] = edge;
         if (tr.end < MAX_CODE_POINT) {
-          const ec = findCut(tr.end + 1);
-          endState[eCursor] = s;
-          endNext[eCursor] = endHead[ec];
-          endHead[ec] = eCursor;
-          eCursor++;
+          const after = findCut(tr.end + 1);
+          endNext[edge] = endHead[after];
+          endHead[after] = edge;
         }
+        edge++;
       }
     }
 
@@ -1033,106 +994,24 @@ export function computeDfaAlphabet(
     let runningHash = 0;
     let nonDeadCount = 0;
     for (let index = 0; index + 1 < cutCount; index++) {
+      // Ranges are disjoint. End the previous edge before starting an
+      // adjacent one at the same boundary.
       for (let e = endHead[index]; e >= 0; e = endNext[e]) {
-        const s = endState[e];
-        const oldTarget = targets[s];
-        if (oldTarget >= 0) {
-          const oldMix = Math.imul(
-            (s + 1) ^ Math.imul(oldTarget + 2, 0x9e3779b1),
-            0x85ebca6b,
-          );
-          runningHash = (runningHash - oldMix) | 0;
-          targets[s] = -1;
-          nonDeadCount--;
-        }
+        runningHash = (runningHash - edgeHash[e]) | 0;
+        targets[source[e]] = -1;
+        nonDeadCount--;
       }
-      for (let st = startHead[index]; st >= 0; st = startNext[st]) {
-        const s = startState[st];
-        const newTarget = startTarget[st];
-        const oldTarget = targets[s];
-        if (oldTarget >= 0) {
-          const oldMix = Math.imul(
-            (s + 1) ^ Math.imul(oldTarget + 2, 0x9e3779b1),
-            0x85ebca6b,
-          );
-          runningHash = (runningHash - oldMix) | 0;
-        } else {
-          nonDeadCount++;
-        }
-        const newMix = Math.imul(
-          (s + 1) ^ Math.imul(newTarget + 2, 0x9e3779b1),
-          0x85ebca6b,
-        );
-        runningHash = (runningHash + newMix) | 0;
-        targets[s] = newTarget;
+      for (let e = startHead[index]; e >= 0; e = startNext[e]) {
+        runningHash = (runningHash + edgeHash[e]) | 0;
+        targets[source[e]] = target[e];
+        nonDeadCount++;
       }
 
       const start = usedBoundaries[index];
       const end = usedBoundaries[index + 1] - 1;
       if (start > end) continue;
       const uhash = (runningHash ^ Math.imul(nonDeadCount, 0x27d4eb2d)) >>> 0;
-      let bucket = uhash & bucketMask;
-      let matched = -1;
-      for (let cid = bucketHead[bucket]; cid >= 0; cid = classNext[cid]) {
-        if (
-          classHashes[cid] !== uhash || classNonDead[cid] !== nonDeadCount
-        ) {
-          continue;
-        }
-        const vecBase = cid * stateCount;
-        let equal = true;
-        for (let s = 0; s < stateCount; s++) {
-          if (classVectors[vecBase + s] !== targets[s]) {
-            equal = false;
-            break;
-          }
-        }
-        if (equal) {
-          matched = cid;
-          break;
-        }
-      }
-      if (matched < 0) {
-        matched = classCount;
-        if (matched >= classCapacity) {
-          const nextCapacity = classCapacity * 2;
-          const nextVectors = new Int32Array(nextCapacity * stateCount);
-          nextVectors.set(classVectors, 0);
-          classVectors = nextVectors;
-          const nextHashes = new Uint32Array(nextCapacity);
-          nextHashes.set(classHashes, 0);
-          classHashes = nextHashes;
-          const nextNonDead = new Int32Array(nextCapacity);
-          nextNonDead.set(classNonDead, 0);
-          classNonDead = nextNonDead;
-          const nextLinks = new Int32Array(nextCapacity);
-          nextLinks.set(classNext, 0);
-          classNext = nextLinks;
-          classCapacity = nextCapacity;
-          if (classCapacity > bucketCount) {
-            bucketCount *= 2;
-            bucketMask = bucketCount - 1;
-            bucketHead = new Int32Array(bucketCount);
-            bucketHead.fill(-1);
-            for (let c = 0; c < classCount; c++) {
-              const b = classHashes[c] & bucketMask;
-              classNext[c] = bucketHead[b];
-              bucketHead[b] = c;
-            }
-            bucket = uhash & bucketMask;
-          }
-        }
-        classVectors.set(targets, matched * stateCount);
-        classHashes[matched] = uhash;
-        classNonDead[matched] = nonDeadCount;
-        classNext[matched] = bucketHead[bucket];
-        bucketHead[bucket] = matched;
-        classCount++;
-      }
-      segStarts[segmentCount] = start;
-      segEnds[segmentCount] = end;
-      segClassIds[segmentCount] = matched;
-      segmentCount++;
+      record(start, end, uhash, nonDeadCount);
     }
   } else {
     const transitionIndexByState = new Uint32Array(stateCount);
@@ -1142,162 +1021,77 @@ export function computeDfaAlphabet(
       const end = usedBoundaries[index + 1] - 1;
       if (start > end) continue;
       let hash = 2166136261;
+      let nonDeadCount = 0;
       for (let stateIndex = 0; stateIndex < stateCount; stateIndex++) {
-        const state = states[stateIndex];
+        const transitions = rows[stateIndex];
+        let t = transitionIndexByState[stateIndex];
+        while (t < transitions.length && transitions[t].end < start) t++;
+        transitionIndexByState[stateIndex] = t;
         let target = -1;
-        if (orderedTransitionsByState[stateIndex] === 0) {
-          target = transitionTargetAt(state, start);
-        } else {
-          const transitions = state.transitions;
-          let transitionIndex = transitionIndexByState[stateIndex];
-          let transition = transitions[transitionIndex];
-          while (transition !== undefined && transition.end < start) {
-            transitionIndex++;
-            transition = transitions[transitionIndex];
-          }
-          transitionIndexByState[stateIndex] = transitionIndex;
-          if (transition !== undefined && transition.start <= start) {
-            target = transition.target;
-          }
+        if (t < transitions.length && transitions[t].start <= start) {
+          target = transitions[t].target;
+          nonDeadCount++;
         }
         targets[stateIndex] = target;
         hash = Math.imul(hash ^ (target + 2), 16777619);
       }
       const uhash = hash >>> 0;
-      let bucket = uhash & bucketMask;
-      let matched = -1;
-      for (let cid = bucketHead[bucket]; cid >= 0; cid = classNext[cid]) {
-        if (classHashes[cid] !== uhash) {
-          continue;
-        }
-        const vecBase = cid * stateCount;
-        let equal = true;
-        for (let s = 0; s < stateCount; s++) {
-          if (classVectors[vecBase + s] !== targets[s]) {
-            equal = false;
-            break;
-          }
-        }
-        if (equal) {
-          matched = cid;
-          break;
-        }
-      }
-      if (matched < 0) {
-        matched = classCount;
-        if (matched >= classCapacity) {
-          const nextCapacity = classCapacity * 2;
-          const nextVectors = new Int32Array(nextCapacity * stateCount);
-          nextVectors.set(classVectors, 0);
-          classVectors = nextVectors;
-          const nextHashes = new Uint32Array(nextCapacity);
-          nextHashes.set(classHashes, 0);
-          classHashes = nextHashes;
-          const nextLinks = new Int32Array(nextCapacity);
-          nextLinks.set(classNext, 0);
-          classNext = nextLinks;
-          classCapacity = nextCapacity;
-          if (classCapacity > bucketCount) {
-            bucketCount *= 2;
-            bucketMask = bucketCount - 1;
-            bucketHead = new Int32Array(bucketCount);
-            bucketHead.fill(-1);
-            for (let c = 0; c < classCount; c++) {
-              const b = classHashes[c] & bucketMask;
-              classNext[c] = bucketHead[b];
-              bucketHead[b] = c;
-            }
-            bucket = uhash & bucketMask;
-          }
-        }
-        classVectors.set(targets, matched * stateCount);
-        classHashes[matched] = uhash;
-        classNext[matched] = bucketHead[bucket];
-        bucketHead[bucket] = matched;
-        classCount++;
-      }
-      segStarts[segmentCount] = start;
-      segEnds[segmentCount] = end;
-      segClassIds[segmentCount] = matched;
-      segmentCount++;
+      record(start, end, uhash, nonDeadCount);
     }
-  }
-  if (classCount === 0) {
-    throw new Error("DFA alphabet partition produced zero classes.");
-  }
-
-  const asciiClasses = new Array<number>(ASCII_CLASS_LIMIT).fill(-1);
-  for (let index = 0; index < segmentCount; index++) {
-    const start = segStarts[index];
-    if (start >= ASCII_CLASS_LIMIT) break;
-    const end = Math.min(segEnds[index], ASCII_CLASS_LIMIT - 1);
-    const classId = segClassIds[index];
-    for (let codePoint = start; codePoint <= end; codePoint++) {
-      asciiClasses[codePoint] = classId;
-    }
-  }
-  for (let codePoint = 0; codePoint < ASCII_CLASS_LIMIT; codePoint++) {
-    if (asciiClasses[codePoint] < 0) {
-      throw new Error(
-        `DFA alphabet ASCII table has a hole at code point ${codePoint}.`,
-      );
-    }
-  }
-
-  const aboveAsciiRanges: DfaClassRange[] = [];
-  for (let index = 0; index < segmentCount; index++) {
-    const segEnd = segEnds[index];
-    if (segEnd < ASCII_CLASS_LIMIT) continue;
-    const start = Math.max(segStarts[index], ASCII_CLASS_LIMIT);
-    const classId = segClassIds[index];
-    const previous = aboveAsciiRanges[aboveAsciiRanges.length - 1];
-    if (
-      previous !== undefined && previous.classId === classId &&
-      previous.end + 1 === start
-    ) {
-      previous.end = segEnd;
-      continue;
-    }
-    aboveAsciiRanges.push({ start, end: segEnd, classId });
-  }
-  if (aboveAsciiRanges.length === 0) {
-    throw new Error("DFA alphabet range list above ASCII is empty.");
   }
   return { classCount, asciiClasses, aboveAsciiRanges };
 }
 
-function transitionTargetAt(state: DfaState, codePoint: number): number {
-  for (const transition of state.transitions) {
-    if (transition.start <= codePoint && codePoint <= transition.end) {
-      return transition.target;
-    }
+function transitionTargetAt(
+  row: readonly DfaTransition[],
+  codePoint: number,
+): number {
+  let lo = 0;
+  let hi = row.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (row[mid].end < codePoint) lo = mid + 1;
+    else hi = mid;
   }
-  return -1;
+  if (lo === row.length || row[lo].start > codePoint) return -1;
+  return row[lo].target;
 }
 
-function alphabetRepresentatives(alphabet: DfaAlphabet): number[] {
-  const representatives = new Array<number>(alphabet.classCount).fill(-1);
-  for (
-    let codePoint = 0;
-    codePoint < alphabet.asciiClasses.length;
-    codePoint += 1
-  ) {
-    const classId = alphabet.asciiClasses[codePoint];
-    if (representatives[classId] < 0) {
-      representatives[classId] = codePoint;
+function orderedTransitions(state: DfaState): readonly DfaTransition[] {
+  const row = state.transitions;
+  let alreadyOrdered = true;
+  let previousEnd = -1;
+  for (const { start, end } of row) {
+    if (start < 0 || end > MAX_CODE_POINT) {
+      throw new Error(
+        `DFA transition range [${start}, ${end}] is outside the code point space.`,
+      );
     }
-  }
-  for (const range of alphabet.aboveAsciiRanges) {
-    if (representatives[range.classId] < 0) {
-      representatives[range.classId] = range.start;
+    if (start > end) {
+      throw new Error(`DFA transition range [${start}, ${end}] is inverted.`);
     }
+    if (start <= previousEnd) alreadyOrdered = false;
+    previousEnd = end;
   }
-  for (let classId = 0; classId < representatives.length; classId += 1) {
-    if (representatives[classId] < 0) {
-      throw new Error(`DFA alphabet class ${classId} has no representative.`);
+  if (!alreadyOrdered) {
+    // Hand-built DFAs can have overlapping ranges. Preserve first-match
+    // semantics by looking up one representative per disjoint interval.
+    const cuts = row.flatMap(({ start, end }) => [start, end + 1]);
+    cuts.sort((a, b) => a - b);
+    const ordered: DfaTransition[] = [];
+    for (let j = 1; j < cuts.length; j++) {
+      const start = cuts[j - 1];
+      if (start === cuts[j]) continue;
+      const first = row.find((range) =>
+        range.start <= start && start <= range.end
+      );
+      if (first !== undefined) {
+        ordered.push({ start, end: cuts[j] - 1, target: first.target });
+      }
     }
+    return ordered;
   }
-  return representatives;
+  return row;
 }
 
 function acceptingSignature(state: DfaState): string {
@@ -1403,94 +1197,7 @@ export function buildLiteralDfa(
     transitions: [],
   };
 
-  // Every distinct code point in a literal has a unique transition vector,
-  // while all other code points share a single dead class. Assign class ids in
-  // ascending code point order to match computeDfaAlphabet identically.
-  const sortedCps = new Int32Array(count);
-  for (let i = 0; i < count; i++) {
-    sortedCps[i] = codePoints[i];
-  }
-  if (count > 1) {
-    if (count <= 24) {
-      for (let i = 1; i < count; i++) {
-        const key = sortedCps[i];
-        let j = i - 1;
-        while (j >= 0 && sortedCps[j] > key) {
-          sortedCps[j + 1] = sortedCps[j];
-          j--;
-        }
-        sortedCps[j + 1] = key;
-      }
-    } else {
-      sortedCps.sort();
-    }
-  }
-  let uniqueCount = 0;
-  for (let i = 0; i < count; i++) {
-    const cp = sortedCps[i];
-    if (uniqueCount === 0 || sortedCps[uniqueCount - 1] !== cp) {
-      sortedCps[uniqueCount] = cp;
-      uniqueCount++;
-    }
-  }
-  const uniqueClassIds = new Int32Array(uniqueCount);
-  let nextClassId = 0;
-  let deadClassId = -1;
-  let cursor = 0;
-  for (let i = 0; i < uniqueCount; i++) {
-    const cp = sortedCps[i];
-    if (cursor < cp && deadClassId < 0) {
-      deadClassId = nextClassId;
-      nextClassId++;
-    }
-    uniqueClassIds[i] = nextClassId;
-    nextClassId++;
-    cursor = cp + 1;
-  }
-  if (cursor <= MAX_CODE_POINT && deadClassId < 0) {
-    deadClassId = nextClassId;
-    nextClassId++;
-  }
-  const asciiClasses = new Array<number>(ASCII_CLASS_LIMIT).fill(deadClassId);
-  let firstAboveAscii = uniqueCount;
-  for (let i = 0; i < uniqueCount; i++) {
-    const cp = sortedCps[i];
-    if (cp >= ASCII_CLASS_LIMIT) {
-      firstAboveAscii = i;
-      break;
-    }
-    asciiClasses[cp] = uniqueClassIds[i];
-  }
-  const aboveAsciiRanges: DfaClassRange[] = [];
-  let rangeCursor = ASCII_CLASS_LIMIT;
-  for (let i = firstAboveAscii; i < uniqueCount; i++) {
-    const cp = sortedCps[i];
-    if (rangeCursor < cp) {
-      aboveAsciiRanges.push({
-        start: rangeCursor,
-        end: cp - 1,
-        classId: deadClassId,
-      });
-    }
-    aboveAsciiRanges.push({ start: cp, end: cp, classId: uniqueClassIds[i] });
-    rangeCursor = cp + 1;
-  }
-  if (rangeCursor <= MAX_CODE_POINT) {
-    aboveAsciiRanges.push({
-      start: rangeCursor,
-      end: MAX_CODE_POINT,
-      classId: deadClassId,
-    });
-  }
-  return {
-    start: 0,
-    states,
-    alphabet: {
-      classCount: nextClassId,
-      asciiClasses,
-      aboveAsciiRanges,
-    },
-  };
+  return createDfa(0, states);
 }
 
 function collectAlphabetSegments(nfa: Nfa): CharRange[] {

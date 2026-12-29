@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Speed up grammar parsing, lexer minimization, cursor type generation, rule
+  analysis and batched edits. Keep the portable LR reference planner out of the
+  package.
+- Preserve quoted grammar operators and UTF-16 spans. Report excessive nesting
+  before the grammar frontend runs out of stack.
+- Enforce compiler limits consistently. Keep errors visible when diagnostics are
+  capped and return structured CLI file errors.
+- Skip unchanged generated files and refuse unsafe paths or modified output.
+- Release unused incremental documents and preserve Unicode across edits.
+  Regenerate parser artifacts together to refresh the runtime identity.
+
 ## 9.0.8
 
 - Optimize performance across compiler, Wasm runtime, SIMD island parser, WebGPU

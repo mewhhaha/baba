@@ -39,7 +39,7 @@ export function parsePortableRegex(
   if (!parser.atEnd()) {
     throw parser.error(`Unexpected ${JSON.stringify(parser.peek())}`);
   }
-  enforceRegexAstNodeLimit(ast, limits);
+  if (limits.astNodeLimit !== undefined) enforceRegexAstNodeLimit(ast, limits);
   return ast;
 }
 

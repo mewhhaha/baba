@@ -855,3 +855,70 @@ function stripUnstable(value: unknown): unknown {
   }
   return value;
 }
+
+Deno.test("quoted grammar operators stay literal in sequences and fields", () => {
+  const { grammar, diagnostics } = parseGrammar(
+    'token ID = /[a-z]/; root = ID ":" "+" "*" "?" "%" "{" "infix" ";";',
+  );
+  assertEquals(diagnostics.length, 0);
+  const rule = grammar?.declarations[1];
+  assert(rule?.kind === "rule" && rule.expression.kind === "sequence");
+  const [id, ...rest] = rule.expression.items;
+  assert(id.kind === "ref" && id.name === "ID");
+  assertEquals(
+    rest.map((part) => {
+      assert(part.kind === "literal");
+      return part.value;
+    }).join(" "),
+    ": + * ? % { infix ;",
+  );
+});
+
+Deno.test("grammar spans count UTF-16 across comments, CRLF and non-BMP text", () => {
+  for (const newline of ["\n", "\r\n", "\r"]) {
+    const source = ["// 🧭", "token T = /[é🌟]/;", 'root = T "λ🧭" ; 🦆'].join(
+      newline,
+    );
+    const { grammar, diagnostics } = parseGrammar(source);
+    assert(grammar);
+    const rule = grammar.declarations[1];
+    assertEquals(
+      source.slice(rule.span.start, rule.span.end),
+      'root = T "λ🧭" ;',
+    );
+    assertEquals(grammar.span.end, source.length);
+    assertEquals(diagnostics.length, 1);
+    const { message, span, sourceLine } = diagnostics[0];
+    assert(span);
+    assertEquals(message, "Unexpected character '🦆'.");
+    assertEquals(span.line, 3);
+    assertEquals(span.column, 'root = T "λ🧭" ; '.length + 1);
+    assertEquals(source.slice(span.start, span.end), "🦆");
+    assertEquals(sourceLine, 'root = T "λ🧭" ; 🦆');
+  }
+});
+
+Deno.test("grammar grouping and postfix limits fail with syntax diagnostics", () => {
+  const nested = (depth: number) =>
+    "m = " + "(".repeat(depth) + '"x"' + ")".repeat(depth) + ";";
+  assertEquals(parseGrammar(nested(256)).diagnostics.length, 0);
+  const suffix = "?".repeat(512);
+  assertEquals(
+    parseGrammar(`m = "x"${suffix} "y"${suffix} "z"${suffix};`).diagnostics
+      .length,
+    0,
+  );
+  for (
+    const source of [
+      nested(257),
+      'm = "x"' + "?".repeat(1025) + ";",
+      `m = (("x"${suffix})${suffix})${suffix};`,
+    ]
+  ) {
+    const { diagnostics } = parseGrammar(source);
+    assertEquals(diagnostics.length, 1);
+    assertEquals(diagnostics[0].code, "GRAMMAR_PARSE_ERROR");
+    assertIncludes(diagnostics[0].message, "nesting");
+  }
+  assertEquals(parseGrammar('m = "x";').diagnostics.length, 0);
+});

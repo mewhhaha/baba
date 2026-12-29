@@ -189,19 +189,11 @@ Deno.test("lex_all stays within a linear cost envelope on the backtracking shape
   }
   const ordinary = toUnits(ordinaryText.slice(0, UNITS));
 
-  function medianLexMs(source: Uint16Array): number {
-    const samples: number[] = [];
-    for (let trial = 0; trial < 3; trial += 1) {
-      samples.push(lexer.lex(source).timings.lexAllMs);
-    }
-    samples.sort((left, right) => left - right);
-    return samples[1];
-  }
-
-  // Interleaved, ordinary first, so a cold instance cannot bias the ratio
-  // toward the pathological side.
-  const ordinaryMs = medianLexMs(ordinary);
-  const pathologicalMs = medianLexMs(pathological);
+  const [ordinaryMs, pathologicalMs] = pairedLexTimes(
+    lexer,
+    ordinary,
+    pathological,
+  );
   const ratio = pathologicalMs / ordinaryMs;
 
   assert(
@@ -358,18 +350,11 @@ Deno.test("lex_all stays within a linear cost envelope on repeated-group backtra
     const terminated = toUnits(shape.terminated(UNITS));
     const unterminated = toUnits(shape.unterminated(UNITS));
 
-    function medianLexMs(source: Uint16Array): number {
-      const samples: number[] = [];
-      for (let trial = 0; trial < 3; trial += 1) {
-        samples.push(lexer.lex(source).timings.lexAllMs);
-      }
-      samples.sort((left, right) => left - right);
-      return samples[1];
-    }
-
-    // Terminated first, so a cold instance cannot bias the ratio upward.
-    const terminatedMs = medianLexMs(terminated);
-    const unterminatedMs = medianLexMs(unterminated);
+    const [terminatedMs, unterminatedMs] = pairedLexTimes(
+      lexer,
+      terminated,
+      unterminated,
+    );
     const ratio = unterminatedMs / terminatedMs;
 
     assert(
@@ -384,3 +369,19 @@ Deno.test("lex_all stays within a linear cost envelope on repeated-group backtra
     );
   }
 });
+
+// Interleave inputs so JIT warmup and scheduler pauses affect both samples.
+// Keep the original bounds and use a seven-run median to reject isolated stalls.
+function pairedLexTimes(
+  lexer: CpuReferenceLexer,
+  ordinary: Uint16Array,
+  pathological: Uint16Array,
+) {
+  const control: number[] = [];
+  const stress: number[] = [];
+  for (let trial = 0; trial < 7; trial++) {
+    control.push(lexer.lex(ordinary).timings.lexAllMs);
+    stress.push(lexer.lex(pathological).timings.lexAllMs);
+  }
+  return [control, stress].map((times) => times.sort((a, b) => a - b)[3]);
+}

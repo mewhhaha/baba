@@ -41,10 +41,6 @@ import {
   CpuReferenceLexer,
   toUtf16,
 } from "../scripts/webgpu_lexer_cpu_reference.ts";
-import {
-  getPortableRuntimePlanInvocationCountForTesting,
-  resetPortableRuntimePlanInvocationCountForTesting,
-} from "../src/targets/runtime/plan.ts";
 
 const STATEMENT_GRAMMAR = `
   token IDENT = /[A-Za-z_][A-Za-z0-9_]*/ ;
@@ -90,15 +86,26 @@ const STRICT_ITEM_METADATA: BabaMetadata = {
   },
 };
 
-Deno.test("Wasm compilation does not construct the portable LR plan", () => {
-  resetPortableRuntimePlanInvocationCountForTesting();
+Deno.test("Wasm compilation does not load the reference parser", async () => {
   const result = compile(STATEMENT_GRAMMAR, {
     targets: ["wasm"],
     metadata: STRICT_STATEMENT_METADATA,
   });
 
   assert(result.bundle);
-  assertEquals(getPortableRuntimePlanInvocationCountForTesting(), 0);
+  const graph = await runCommand(Deno.execPath(), [
+    "info",
+    "--json",
+    "src/mod.ts",
+  ]);
+  assert(graph.success, graph.stderr);
+  const { modules } = JSON.parse(graph.stdout);
+  for (const { specifier } of modules) {
+    assert(
+      !/\/(bnf|lr1|portable_plan|portable_plan_shared)\.ts$/.test(specifier),
+      specifier,
+    );
+  }
 });
 
 interface TokenLike {
@@ -2246,12 +2253,10 @@ function wasmBundle(source: string, metadata?: BabaMetadata) {
   if (selectedMetadata === undefined && source === NO_TRIVIA_GRAMMAR) {
     selectedMetadata = STRICT_ITEM_METADATA;
   }
-  let result: ReturnType<typeof compile>;
-  if (selectedMetadata === undefined) {
-    result = compile(source, { targets: ["wasm"] });
-  } else {
-    result = compile(source, { targets: ["wasm"], metadata: selectedMetadata });
-  }
+  const result = compile(source, {
+    targets: ["wasm"],
+    metadata: selectedMetadata,
+  });
   assertEquals(result.diagnostics.length, 0);
   assert(result.bundle);
   return result.bundle;
@@ -2294,34 +2299,19 @@ async function runCommand(
   };
 }
 
-async function materialize(source: string): Promise<{
-  dir: string;
-  mod: GeneratedWasmModule;
-  bytes: Uint8Array;
-  plan: Uint8Array;
-}>;
-async function materialize(
-  source: string,
-  metadata: BabaMetadata,
-): Promise<{
-  dir: string;
-  mod: GeneratedWasmModule;
-  bytes: Uint8Array;
-  plan: Uint8Array;
-}>;
-async function materialize(
-  source: string,
-  metadata?: BabaMetadata,
-): Promise<{
-  dir: string;
-  mod: GeneratedWasmModule;
-  bytes: Uint8Array;
-  plan: Uint8Array;
-}> {
+// A fresh output directory for each test, one type check per distinct module.
+const checkedModules = new Set<string>();
+
+async function materialize(source: string, metadata?: BabaMetadata) {
   const bundle = wasmBundle(source, metadata);
   const dir = await Deno.makeTempDir();
   await applyBundle(bundle, { root: dir });
-  await denoCheck(`${dir}/wasm/mod.ts`);
+  const key = textFile(bundle, "wasm/mod.ts") + "\0" +
+    textFile(bundle, "wasm/syntax.ts");
+  if (!checkedModules.has(key)) {
+    await denoCheck(`${dir}/wasm/mod.ts`);
+    checkedModules.add(key);
+  }
   return {
     dir,
     mod: await import(`file://${dir}/wasm/mod.ts`) as GeneratedWasmModule,

@@ -13,6 +13,9 @@ export interface AnalyzedGrammar {
   tokens: readonly AnalyzedToken[];
   literals: readonly AnalyzedLiteral[];
   reachableRules: ReadonlySet<RuleId>;
+  nullableRules: ReadonlySet<RuleId>;
+  nullableIterations: number;
+  productiveIterations: number;
   reachableTokens: ReadonlySet<TokenId>;
   reachableLiterals: ReadonlySet<LiteralId>;
   diagnostics: readonly Diagnostic[];

@@ -1,6 +1,6 @@
 import type { AnalyzedGrammar } from "../../compiler/ir.ts";
 import type { Dfa } from "../../compiler/regex/dfa.ts";
-import type { BnfGrammar } from "../../compiler/runtime_plan/bnf.ts";
+import type { RuntimeTerminals } from "../../compiler/runtime_plan/terminals.ts";
 
 const RUNTIME_UNICODE_SEMANTICS = "unicode-code-point-v1";
 
@@ -59,71 +59,10 @@ export interface LexerTransitionPlan {
 
 export function createRuntimeLexerPlan(
   analyzed: AnalyzedGrammar,
-  bnf: BnfGrammar,
+  { byTokenId, byLiteralId }: RuntimeTerminals,
   dfa: Dfa,
-  trailingContextByTokenId: ReadonlyMap<
-    number,
-    ContextualTrailingContextPlan
-  > = new Map(),
+  trailingContextByTokenId: ReadonlyMap<number, ContextualTrailingContextPlan>,
 ): LexerPlan {
-  const states: LexerStatePlan[] = new Array<LexerStatePlan>(dfa.states.length);
-  for (let i = 0; i < dfa.states.length; i++) {
-    const state = dfa.states[i];
-    const sourceTransitions = state.transitions;
-    const transitions: LexerTransitionPlan[] = new Array<LexerTransitionPlan>(
-      sourceTransitions.length,
-    );
-    for (let t = 0; t < sourceTransitions.length; t++) {
-      const transition = sourceTransitions[t];
-      transitions[t] = {
-        start: transition.start,
-        end: transition.end,
-        target: transition.target,
-      };
-    }
-    states[i] = {
-      id: state.id,
-      transitions,
-      accepts: [...state.accepts],
-      selectedAccept: state.selectedAccept,
-    };
-  }
-  return {
-    unicodeSemantics: RUNTIME_UNICODE_SEMANTICS,
-    startState: dfa.start,
-    specifications: lexerSpecifications(
-      analyzed,
-      bnf,
-      trailingContextByTokenId,
-    ),
-    states,
-  };
-}
-
-function lexerSpecifications(
-  analyzed: AnalyzedGrammar,
-  bnf: BnfGrammar,
-  trailingContextByTokenId: ReadonlyMap<
-    number,
-    ContextualTrailingContextPlan
-  >,
-): LexerSpecificationPlan[] {
-  const tokenTerminalIds = new Map<number, number>();
-  const literalTerminalIds = new Map<number, number>();
-  for (let i = 0; i < bnf.terminals.length; i++) {
-    const terminal = bnf.terminals[i];
-    if (terminal.kind === "named" && terminal.tokenId !== undefined) {
-      if (!tokenTerminalIds.has(terminal.tokenId)) {
-        tokenTerminalIds.set(terminal.tokenId, terminal.id);
-      }
-    } else if (
-      terminal.kind === "literal" && terminal.literalId !== undefined
-    ) {
-      if (!literalTerminalIds.has(terminal.literalId)) {
-        literalTerminalIds.set(terminal.literalId, terminal.id);
-      }
-    }
-  }
   const specifications: LexerSpecificationPlan[] = [];
   for (const token of analyzed.tokens) {
     if (
@@ -144,10 +83,11 @@ function lexerSpecifications(
     let terminalId: number | null = null;
     let channel: "main" | "trivia" = "trivia";
     if (token.kind !== "skip") {
-      const found = tokenTerminalIds.get(token.id);
-      if (found !== undefined) {
-        terminalId = found;
+      const found = byTokenId.get(token.id);
+      if (found === undefined) {
+        throw new Error("Missing terminal for token " + token.name);
       }
+      terminalId = found;
       channel = "main";
     }
     specifications.push({
@@ -165,7 +105,7 @@ function lexerSpecifications(
   }
   for (const literal of analyzed.literals) {
     if (!analyzed.reachableLiterals.has(literal.id)) continue;
-    const terminalId = literalTerminalIds.get(literal.id);
+    const terminalId = byLiteralId.get(literal.id);
     if (terminalId === undefined) {
       throw new Error(`No terminal found for literal ${literal.id}.`);
     }
@@ -182,5 +122,16 @@ function lexerSpecifications(
       trailingContext: undefined,
     });
   }
-  return specifications;
+  return {
+    unicodeSemantics: RUNTIME_UNICODE_SEMANTICS,
+    startState: dfa.start,
+    specifications,
+    // Preserve the wire shape while sharing the read-only transition rows.
+    states: dfa.states.map(({ id, transitions, accepts, selectedAccept }) => ({
+      id,
+      transitions,
+      accepts,
+      selectedAccept,
+    })),
+  };
 }

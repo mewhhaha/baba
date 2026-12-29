@@ -1,26 +1,12 @@
 import type { Diagnostic } from "../../ast.ts";
-import {
-  computeNullableRules,
-  isExpressionNullable,
-  visitAnalyzedExpression,
-} from "../analyzed_grammar.ts";
+import type { RuntimeTerminals, TerminalInfo } from "./terminals.ts";
+export type { TerminalInfo, TerminalKind } from "./terminals.ts";
 import type {
   AnalyzedExpression,
   AnalyzedGrammar,
   AnalyzedRule,
   RuleId,
 } from "../ir.ts";
-
-export type TerminalKind = "eof" | "named" | "literal";
-
-export interface TerminalInfo {
-  id: number;
-  kind: TerminalKind;
-  key: string;
-  display: string;
-  tokenId?: number;
-  literalId?: number;
-}
 
 export interface NonterminalInfo {
   id: number;
@@ -78,52 +64,19 @@ export interface BnfGrammar {
 }
 
 interface LoweringState {
-  analyzed: AnalyzedGrammar;
-  terminals: TerminalInfo[];
   terminalByKey: Map<string, number>;
   nonterminals: NonterminalInfo[];
   productions: BnfProduction[];
   ruleNonterminals: Map<RuleId, number>;
   expressionNonterminals: Map<number, number>;
-  nullableRules: ReadonlySet<RuleId>;
 }
 
-export function lowerToBnf(analyzed: AnalyzedGrammar): BnfGrammar {
-  const terminals: TerminalInfo[] = [{
-    id: 0,
-    kind: "eof",
-    key: "eof",
-    display: "EOF",
-  }];
-  const terminalByKey = new Map<string, number>([["eof", 0]]);
-  const addTerminal = (terminal: Omit<TerminalInfo, "id">) => {
-    if (terminalByKey.has(terminal.key)) return;
-    const id = terminals.length;
-    terminalByKey.set(terminal.key, id);
-    terminals.push({ id, ...terminal });
-  };
-
-  for (const token of analyzed.tokens) {
-    if (token.kind === "skip" || !analyzed.reachableTokens.has(token.id)) {
-      continue;
-    }
-    addTerminal({
-      kind: "named",
-      key: `named:${token.id}`,
-      display: token.name,
-      tokenId: token.id,
-    });
-  }
-  for (const literal of analyzed.literals) {
-    if (!analyzed.reachableLiterals.has(literal.id)) continue;
-    addTerminal({
-      kind: "literal",
-      key: `literal:${literal.id}`,
-      display: JSON.stringify(literal.value),
-      literalId: literal.id,
-    });
-  }
-
+export function lowerToBnf(
+  analyzed: AnalyzedGrammar,
+  table: RuntimeTerminals,
+): BnfGrammar {
+  const { terminals, diagnostics } = table;
+  const terminalByKey = new Map(terminals.map(({ key, id }) => [key, id]));
   const nonterminals: NonterminalInfo[] = [{
     id: 0,
     name: "$start",
@@ -137,14 +90,11 @@ export function lowerToBnf(analyzed: AnalyzedGrammar): BnfGrammar {
   }
 
   const state: LoweringState = {
-    analyzed,
-    terminals,
     terminalByKey,
     nonterminals,
     productions: [],
     ruleNonterminals,
     expressionNonterminals: new Map(),
-    nullableRules: computeNullableRules(analyzed),
   };
 
   addProduction(
@@ -158,50 +108,8 @@ export function lowerToBnf(analyzed: AnalyzedGrammar): BnfGrammar {
     analyzed.rules[analyzed.rootRule]?.span,
   );
 
-  const diagnostics: Diagnostic[] = [];
   for (const rule of analyzed.rules) {
     if (!analyzed.reachableRules.has(rule.id)) continue;
-    visitAnalyzedExpression(rule.expression, (expression) => {
-      if (
-        (expression.kind === "repeat" || expression.kind === "repeat1") &&
-        isExpressionNullable(expression.expression, state.nullableRules)
-      ) {
-        diagnostics.push({
-          code: "RUNTIME_PARSER_NULLABLE_REPETITION",
-          severity: "error",
-          backend: "runtime",
-          message:
-            "The portable parser cannot lower repetition whose body is nullable.",
-          span: expression.span,
-        });
-      }
-      if (
-        expression.kind === "separated" &&
-        isExpressionNullable(expression.item, state.nullableRules)
-      ) {
-        diagnostics.push({
-          code: "RUNTIME_PARSER_NULLABLE_LIST_ITEM",
-          severity: "error",
-          backend: "runtime",
-          message:
-            "The portable parser cannot lower a separated list whose item is nullable.",
-          span: expression.item.span,
-        });
-      }
-      if (
-        expression.kind === "separated" &&
-        isExpressionNullable(expression.separator, state.nullableRules)
-      ) {
-        diagnostics.push({
-          code: "RUNTIME_PARSER_NULLABLE_LIST_SEPARATOR",
-          severity: "error",
-          backend: "runtime",
-          message:
-            "The portable parser cannot lower a separated list whose separator is nullable.",
-          span: expression.separator.span,
-        });
-      }
-    });
     const expression = lowerExpression(state, rule, rule.expression);
     addProduction(
       state,

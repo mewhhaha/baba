@@ -3,6 +3,7 @@ import {
   assertEquals,
   assertThrowsIncludes,
   compile,
+  examplePlan,
   parseMetadata,
 } from "./helpers.ts";
 import {
@@ -187,38 +188,14 @@ Deno.test("GPU frontend reports malformed delimiter syntax deterministically", (
 });
 
 Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", async () => {
-  const grammar = await Deno.readTextFile(
-    new URL("../examples/funcfuck/grammar.baba", import.meta.url),
-  );
-  const metadata = parseMetadata(
-    await Deno.readTextFile(
-      new URL("../examples/funcfuck/baba.json", import.meta.url),
-    ),
-  );
-  const built = compile(grammar, {
-    name: "funcfuck",
-    rootRule: "module",
-    metadata,
-    targets: ["wasm"],
-  });
-  assert(
-    built.bundle,
-    built.diagnostics.map((diagnostic) =>
-      `${diagnostic.code}: ${diagnostic.message}`
-    ).join("\n"),
-  );
-  const planFile = built.bundle.files.find((file) =>
-    file.path === "wasm/parser.plan"
-  );
-  assert(planFile);
-  assert(planFile.encoding === "binary");
-  const plan = decodeGpuFrontendPlan(planFile.content);
+  const bytes = await examplePlan("funcfuck");
+  const plan = decodeGpuFrontendPlan(bytes);
   assertEquals(plan.version, 3);
   assertEquals(
     plan.semanticRecipes.map((recipe) => recipe.opcode).join(","),
     "module,define,reference,repeat-limit",
   );
-  const inspection = inspectGpuFrontendPlan(planFile.content);
+  const inspection = inspectGpuFrontendPlan(bytes);
   assert(inspection);
   assertEquals(inspection.throughput, "general");
   assertEquals(inspection.rootLoopIsland, null);
@@ -230,7 +207,7 @@ Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", as
   assertEquals(inspection.contractionRounds, 33);
   assert(inspection.scratchExpansionFactors.candidates > 0);
 
-  const frontend = CpuFrontend.create(planFile.content);
+  const frontend = CpuFrontend.create(bytes);
   for (const programName of ["pipeline.ff", "fanout.ff", "window.ff"]) {
     const source = await Deno.readTextFile(
       new URL(`../examples/funcfuck/programs/${programName}`, import.meta.url),
@@ -592,12 +569,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       );
     }
 
-    const gpuDuckPlan = await Deno.readFile(
-      new URL(
-        "../examples/gpu-duck/generated/wasm/parser.plan",
-        import.meta.url,
-      ),
-    );
+    const gpuDuckPlan = await examplePlan("gpu-duck");
     const gpuDuckSource = await Deno.readTextFile(
       new URL("../examples/gpu-duck/programs/example.duck", import.meta.url),
     );
@@ -693,12 +665,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       cpuUnicode.program.edges.join(","),
     );
 
-    const funcfuckPlan = await Deno.readFile(
-      new URL(
-        "../examples/funcfuck/generated/wasm/parser.plan",
-        import.meta.url,
-      ),
-    );
+    const funcfuckPlan = await examplePlan("funcfuck");
     const cpuFuncfuckFrontend = CpuFrontend.create(funcfuckPlan);
     const gpuFuncfuckFrontend = await runtime.compileFrontend(funcfuckPlan);
     for (

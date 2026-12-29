@@ -19,7 +19,7 @@ prebuilt engine.
 
 ## Quick Start
 
-Create a grammar:
+Save this grammar as `grammar.baba`.
 
 ```baba
 grammar Tiny
@@ -32,20 +32,43 @@ module = statement* ;
 statement = "let" name:IDENT "=" value:INT ";" ;
 ```
 
-Generate the parser:
+Save the parser configuration as `baba.json`. This tells Baba that each
+statement ends at a semicolon. Without a strict profile the Wasm bundle supports
+lexing only.
 
-```sh
-deno run --allow-read --allow-write jsr:@mewhhaha/baba/cli grammar.baba \
-  --out generated
+```json
+{
+  "gpuFrontend": {
+    "version": 3,
+    "throughput": "strict",
+    "root": "module",
+    "islands": [
+      { "rule": "module", "boundary": { "kind": "root" } },
+      {
+        "rule": "statement",
+        "boundary": { "kind": "terminated", "terminal": ";" }
+      }
+    ],
+    "semantics": { "rules": {} }
+  }
+}
 ```
 
-The default output is:
+Add Baba to the project so the generated module can resolve its runtime. Run the
+CLI from the same package version.
+
+```sh
+deno add jsr:@mewhhaha/baba
+deno run --allow-read --allow-write @mewhhaha/baba/cli grammar.baba \
+  --metadata baba.json --out generated
+```
+
+Baba writes these files for this grammar.
 
 ```text
 generated/
   queries/
     generated-highlights.scm
-    generated-rainbows.scm
   wasm/
     abi.json
     manifest.json
@@ -60,7 +83,8 @@ Query files are emitted only when they have content. Metadata-driven query
 blocks such as locals, folds, tags, textobjects, and injections use the same
 `queries/generated-*.scm` naming convention.
 
-Use it from TypeScript:
+Save the following as `main.ts` and run `deno run --allow-read main.ts`. It
+prints `module` and `let` on separate lines.
 
 ```ts
 import { createParser } from "./generated/wasm/mod.ts";
@@ -87,11 +111,10 @@ parser.dispose();
 ```ts
 import {
   applyBundle,
-  compile,
   generate,
   parseGrammar,
   parseMetadata,
-} from "jsr:@mewhhaha/baba";
+} from "@mewhhaha/baba";
 
 const grammar = parseGrammar(await Deno.readTextFile("grammar.baba"));
 const metadata = parseMetadata(await Deno.readTextFile("baba.json"));
@@ -100,8 +123,9 @@ await applyBundle(bundle, { root: "generated" });
 ```
 
 `parseGrammar()` returns a grammar document. `compile()` accepts source text or
-that parsed document and returns diagnostics instead of throwing. `generate()`
-throws a `BabaError` when diagnostics contain an error.
+that parsed document and returns diagnostics instead of throwing.
+`validateGrammar()` accepts either input and returns only diagnostics.
+`generate()` throws a `BabaError` when diagnostics contain an error.
 
 ## Editor Queries
 
@@ -135,28 +159,9 @@ parser-target support constraints.
 
 ## Metadata
 
-Metadata is optional. Strict Wasm parsing uses the island frontend profile:
-
-```json
-{
-  "gpuFrontend": {
-    "version": 3,
-    "throughput": "strict",
-    "root": "module",
-    "islands": [
-      { "rule": "module", "boundary": { "kind": "root" } },
-      {
-        "rule": "statement",
-        "boundary": { "kind": "terminated", "terminal": ";" }
-      }
-    ],
-    "semantics": { "rules": {} }
-  }
-}
-```
-
-The Wasm parser accepts the strict island subset described below. Tree-sitter
-shaping and query metadata remain available independently.
+Metadata is optional for lexing. For Wasm parsing, use a strict island profile
+like the one in [Quick Start](#quick-start). See [metadata](docs/metadata.md)
+for Tree-sitter shaping and editor queries.
 
 ## CLI
 
@@ -175,8 +180,9 @@ Useful options:
 - `--wasm-dir parser` changes the output directory.
 - `--preserve-trivia` and `--discard-trivia` control skip token emission.
 - `--wasm-stats` emits lexer and island planning statistics.
-- Limit flags such as `--lexer-state-limit`, `--regex-nfa-state-limit`, and
-  `--regex-overlap-state-limit` cap Wasm planning work.
+- `--explain-targets` reports support for Wasm and Tree-sitter.
+- `--diagnostic-format json` writes machine-readable diagnostics to stderr.
+- [Planning limits](docs/limits.md) bound compiler work and diagnostic output.
 
 ## Runtime Shape
 

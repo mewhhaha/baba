@@ -6,13 +6,11 @@ import type {
   GrammarRule,
   GrammarRuleAnnotation,
   GrammarTerminalPattern,
-  SourceSpan,
 } from "../ast.ts";
 import {
-  collectGrammarHardeningDiagnostics,
+  analyzeRuntimeRules,
   DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT,
   parseTokenRegex,
-  visitAnalyzedExpression,
 } from "./analyzed_grammar.ts";
 import { analyzeGrammar } from "./grammar_analysis.ts";
 import type {
@@ -25,13 +23,10 @@ import type {
 import type {
   AnalyzedExpression,
   AnalyzedGrammar,
-  AnalyzedLiteral,
   AnalyzedRule,
   AnalyzedToken,
-  LiteralId,
   ResolvedReference,
   RuleId,
-  TokenId,
 } from "./ir.ts";
 import { parseContextualRegex } from "./regex/contextual.ts";
 import {
@@ -47,10 +42,7 @@ export interface AnalyzeGrammarDocumentForWasmOptions {
 }
 
 interface ConversionContext {
-  readonly source: AnalyzedSourceGrammar;
   readonly diagnostics: Diagnostic[];
-  readonly literals: AnalyzedLiteral[];
-  readonly literalIdsByValue: Map<string, LiteralId>;
   readonly regexLimits: RegexCompilerLimits | undefined;
   readonly expressionDepthLimit: number;
   expressionDepthLimitReported: boolean;
@@ -68,25 +60,11 @@ export function analyzeGrammarDocumentForWasm(
   diagnostics.push(...publicSourceDiagnostics(source.diagnostics));
   collectWasmSubsetDiagnostics(document, source, diagnostics);
 
-  const literals: AnalyzedLiteral[] = source.literals.map((literal) => ({
-    id: literal.id,
-    value: literal.value,
-    sourceOrder: literal.sourceOrder,
-    span: literal.span,
-  }));
-  const literalIdsByValue = new Map<string, LiteralId>();
-  for (const literal of literals) {
-    literalIdsByValue.set(literal.value, literal.id);
-  }
-
   const expressionDepthLimit = selectedExpressionDepthLimit(
     options.grammarExpressionDepthLimit,
   );
   const context: ConversionContext = {
-    source,
     diagnostics,
-    literals,
-    literalIdsByValue,
     regexLimits: options.regexLimits,
     expressionDepthLimit,
     expressionDepthLimitReported: false,
@@ -95,39 +73,23 @@ export function analyzeGrammarDocumentForWasm(
   const tokens = source.tokens.map((token) => convertToken(context, token));
   const rules = source.rules.map((rule) => convertRule(context, rule));
   const rootRule = selectedRootRule(source.rootRule, rules);
-  const reachableRules = collectReachableRules(rules, rootRule);
-  const reachableTokens = new Set<TokenId>();
-  const reachableLiterals = new Set<LiteralId>();
-  for (const rule of rules) {
-    if (!reachableRules.has(rule.id)) {
-      continue;
-    }
-    visitAnalyzedExpression(rule.expression, (expression) => {
-      if (expression.kind === "literal") {
-        reachableLiterals.add(expression.literalId);
-        return;
-      }
-      if (expression.kind !== "ref") {
-        return;
-      }
-      if (expression.reference.kind === "token") {
-        reachableTokens.add(expression.reference.tokenId);
-      }
-    });
-  }
-
-  if (!hasErrorDiagnostics(diagnostics) && rules.length > 0) {
-    diagnostics.push(
-      ...collectGrammarHardeningDiagnostics(rules, reachableRules, rootRule),
-    );
-  }
+  const { literals, reachableRules, reachableTokens, reachableLiterals } =
+    source;
+  const facts = analyzeRuntimeRules(
+    rules,
+    source.ruleDependents,
+    reachableRules,
+    rootRule,
+    diagnostics,
+  );
 
   return {
     name: selectedGrammarName(options.name, source.name),
     rootRule,
     rules,
     tokens,
-    literals: context.literals,
+    literals,
+    ...facts,
     reachableRules,
     reachableTokens,
     reachableLiterals,
@@ -185,16 +147,10 @@ function convertToken(
     );
   }
   context.diagnostics.push(...regex.diagnostics);
-  let kind: "token" | "skip" | "contextual" = "token";
-  if (token.kind === "skip") {
-    kind = "skip";
-  } else if (token.kind === "contextual") {
-    kind = "contextual";
-  }
   return {
     id: token.id,
     name: token.name,
-    kind,
+    kind: token.kind,
     patternSource,
     pattern: regex.pattern,
     nullable: regex.nullable,
@@ -236,9 +192,8 @@ function convertExpression(
     }
     return {
       id,
-      kind: "literal",
-      value: "",
-      literalId: literalIdFor(context, "", expression.span),
+      kind: "sequence",
+      items: [],
       span: expression.span,
     };
   }
@@ -261,15 +216,7 @@ function convertExpression(
       span: expression.span,
     };
   }
-  if (expression.kind === "literal") {
-    return {
-      id,
-      kind: "literal",
-      value: expression.value,
-      literalId: literalIdFor(context, expression.value, expression.span),
-      span: expression.span,
-    };
-  }
+  if (expression.kind === "literal") return expression;
   if (expression.kind === "sequence") {
     const items: AnalyzedExpression[] = [];
     for (const item of expression.items) {
@@ -294,26 +241,13 @@ function convertExpression(
       span: expression.span,
     };
   }
-  if (expression.kind === "optional") {
+  if (
+    expression.kind === "optional" || expression.kind === "repeat" ||
+    expression.kind === "repeat1"
+  ) {
     return {
       id,
-      kind: "optional",
-      expression: convertExpression(context, expression.expression, depth + 1),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "repeat") {
-    return {
-      id,
-      kind: "repeat",
-      expression: convertExpression(context, expression.expression, depth + 1),
-      span: expression.span,
-    };
-  }
-  if (expression.kind === "repeat1") {
-    return {
-      id,
-      kind: "repeat1",
+      kind: expression.kind,
       expression: convertExpression(context, expression.expression, depth + 1),
       span: expression.span,
     };
@@ -593,40 +527,6 @@ function selectedRootRule(
   return 0;
 }
 
-function collectReachableRules(
-  rules: readonly AnalyzedRule[],
-  rootRule: RuleId,
-): ReadonlySet<RuleId> {
-  const reachable = new Set<RuleId>();
-  if (rules[rootRule] === undefined) {
-    return reachable;
-  }
-  const queue: RuleId[] = [rootRule];
-  for (let index = 0; index < queue.length; index++) {
-    const ruleId = queue[index];
-    if (reachable.has(ruleId)) {
-      continue;
-    }
-    const rule = rules[ruleId];
-    if (rule === undefined) {
-      continue;
-    }
-    reachable.add(ruleId);
-    visitAnalyzedExpression(rule.expression, (expression) => {
-      if (expression.kind !== "ref") {
-        return;
-      }
-      if (expression.reference.kind !== "rule") {
-        return;
-      }
-      if (!reachable.has(expression.reference.ruleId)) {
-        queue.push(expression.reference.ruleId);
-      }
-    });
-  }
-  return reachable;
-}
-
 function terminalPatternSource(pattern: GrammarTerminalPattern): string {
   if (pattern.kind === "regex") {
     return pattern.pattern;
@@ -662,26 +562,6 @@ function isRegexSpecialChar(char: string): boolean {
     char === "]";
 }
 
-function literalIdFor(
-  context: ConversionContext,
-  value: string,
-  span: SourceSpan,
-): LiteralId {
-  const existing = context.literalIdsByValue.get(value);
-  if (existing !== undefined) {
-    return existing;
-  }
-  const id = context.literals.length;
-  context.literalIdsByValue.set(value, id);
-  context.literals.push({
-    id,
-    value,
-    sourceOrder: id,
-    span,
-  });
-  return id;
-}
-
 function selectedExpressionDepthLimit(limit: number | undefined): number {
   if (limit !== undefined) {
     return limit;
@@ -697,8 +577,4 @@ function selectedGrammarName(
     return optionName;
   }
   return analyzedName;
-}
-
-function hasErrorDiagnostics(diagnostics: readonly Diagnostic[]): boolean {
-  return diagnostics.some((diagnostic) => diagnostic.severity === "error");
 }

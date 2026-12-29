@@ -8,6 +8,7 @@ export class BabaError extends Error {
   readonly span?: SourceSpan;
   readonly path?: string;
   readonly sourceLine?: string;
+  readonly related?: Diagnostic["related"];
   override readonly cause?: unknown;
 
   constructor(diagnostic: Diagnostic, options: { cause?: unknown } = {}) {
@@ -19,6 +20,7 @@ export class BabaError extends Error {
     this.span = diagnostic.span;
     this.path = diagnostic.path;
     this.sourceLine = diagnostic.sourceLine;
+    this.related = diagnostic.related;
     this.cause = options.cause;
   }
 
@@ -32,19 +34,26 @@ export class BabaError extends Error {
       span: this.span,
       path: this.path,
       sourceLine: this.sourceLine,
+      related: this.related,
     };
   }
+}
+
+export function isError(diagnostic: Diagnostic): boolean {
+  return diagnostic.severity === undefined || diagnostic.severity === "error";
 }
 
 /** Formats a diagnostic or BabaError for CLI output. */
 export function formatDiagnostic(
   errorOrDiagnostic: BabaError | Diagnostic,
 ): string {
-  const diagnostic = errorOrDiagnostic instanceof BabaError
-    ? errorOrDiagnostic.toDiagnostic()
-    : errorOrDiagnostic;
+  let diagnostic: Diagnostic = errorOrDiagnostic;
+  if (errorOrDiagnostic instanceof BabaError) {
+    diagnostic = errorOrDiagnostic.toDiagnostic();
+  }
   const prefix = formatDiagnosticPrefix(diagnostic);
-  const suffix = diagnostic.path ? ` (${diagnostic.path})` : "";
+  let suffix = "";
+  if (diagnostic.path) suffix = ` (${diagnostic.path})`;
   if (!diagnostic.span || !diagnostic.sourceLine) {
     return `${prefix}: ${diagnostic.message}${suffix}`;
   }
@@ -57,11 +66,9 @@ export function formatDiagnostic(
 }
 
 function formatDiagnosticPrefix(diagnostic: Diagnostic): string {
-  const details = [
-    diagnostic.severity ?? "error",
-    diagnostic.backend,
-  ].filter(Boolean).join("/");
-  return details ? `${diagnostic.code} [${details}]` : diagnostic.code;
+  const { severity = "error", backend } = diagnostic;
+  const details = [severity, backend].filter(Boolean).join("/");
+  return `${diagnostic.code} [${details}]`;
 }
 
 /** Converts unknown thrown values into a BabaError. */
@@ -71,16 +78,13 @@ export function toBabaError(error: unknown, code = "BABA_ERROR"): BabaError {
   if (error instanceof Error) {
     message = error.message;
   }
-  const structuredError = error as {
-    span?: SourceSpan;
-    sourceLine?: string;
-  };
+  const structuredError = error as Partial<Diagnostic> | null;
   return new BabaError(
     {
       code,
       message,
-      span: structuredError.span,
-      sourceLine: structuredError.sourceLine,
+      span: structuredError?.span,
+      sourceLine: structuredError?.sourceLine,
     },
     { cause: error },
   );
