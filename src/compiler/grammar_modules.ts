@@ -7,7 +7,7 @@ import type {
   SourceSpan,
 } from "../ast.ts";
 import type { AnalyzedGrammar } from "./grammar_ir.ts";
-import { analyzeGrammar } from "./grammar_analysis.ts";
+import { analyzeGrammar } from "./grammar_reference.ts";
 
 export interface GrammarModuleCompositionResult {
   readonly document: GrammarDocument;

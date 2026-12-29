@@ -1,4 +1,4 @@
-import { analyzeGrammar } from "../src/compiler/grammar_analysis.ts";
+import { analyzeGrammar } from "../src/compiler/grammar_reference.ts";
 import {
   buildGrammarLexerPlan,
   lexGrammar,

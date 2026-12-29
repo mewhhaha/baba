@@ -11,13 +11,16 @@ import {
   analyzeRuntimeRules,
   DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT,
 } from "./analyzed_grammar.ts";
-import { analyzeGrammar } from "./grammar_analysis.ts";
+import {
+  type AnalyzerContext,
+  analyzeReachability,
+  resolveGrammar,
+} from "./grammar_analysis.ts";
 import type {
-  AnalyzedGrammar as AnalyzedSourceGrammar,
   AnalyzedGrammarExpression as AnalyzedSourceGrammarExpression,
-  AnalyzedGrammarRule as AnalyzedSourceGrammarRule,
   AnalyzedGrammarToken as AnalyzedSourceGrammarToken,
   GrammarRuleId as SourceGrammarRuleId,
+  ResolvedGrammarRule,
 } from "./grammar_ir.ts";
 import type {
   AnalyzedExpression,
@@ -53,12 +56,14 @@ export function analyzeGrammarDocumentForWasm(
   document: GrammarDocument,
   options: AnalyzeGrammarDocumentForWasmOptions = {},
 ): AnalyzedGrammar {
-  const source = analyzeGrammar(document, {
-    rootRule: options.rootRule,
-    skipTokenPatternAnalysis: true,
-  });
-  const diagnostics: Diagnostic[] = [];
-  diagnostics.push(...publicSourceDiagnostics(source.diagnostics));
+  const source = resolveGrammar(document);
+  const {
+    rootRule: selected,
+    reachableRules,
+    reachableTokens,
+    reachableLiterals,
+  } = analyzeReachability(source, options.rootRule);
+  const { diagnostics, literals } = source;
   collectWasmSubsetDiagnostics(document, source, diagnostics);
 
   const expressionDepthLimit = selectedExpressionDepthLimit(
@@ -73,9 +78,7 @@ export function analyzeGrammarDocumentForWasm(
 
   const tokens = source.tokens.map((token) => convertToken(context, token));
   const rules = source.rules.map((rule) => convertRule(context, rule));
-  const rootRule = selectedRootRule(source.rootRule, rules);
-  const { literals, reachableRules, reachableTokens, reachableLiterals } =
-    source;
+  const rootRule = selectedRootRule(selected, rules);
   const facts = analyzeRuntimeRules(
     rules,
     source.ruleDependents,
@@ -157,7 +160,7 @@ function convertToken(
 
 function convertRule(
   context: ConversionContext,
-  rule: AnalyzedSourceGrammarRule,
+  rule: ResolvedGrammarRule,
 ): AnalyzedRule {
   return {
     id: rule.id,
@@ -296,7 +299,7 @@ function convertReference(
 
 function collectWasmSubsetDiagnostics(
   document: GrammarDocument,
-  source: AnalyzedSourceGrammar,
+  source: AnalyzerContext,
   diagnostics: Diagnostic[],
 ): void {
   const defaultMode = source.modes.find((mode) => mode.name === "default");
@@ -481,31 +484,6 @@ function collectExpressionSubsetDiagnostics(
       span: expression.span,
     });
   }
-}
-
-function publicSourceDiagnostics(
-  diagnostics: readonly Diagnostic[],
-): Diagnostic[] {
-  const result: Diagnostic[] = [];
-  for (const diagnostic of diagnostics) {
-    if (isWasmPlannerDiagnostic(diagnostic.code)) {
-      continue;
-    }
-    result.push(diagnostic);
-  }
-  return result;
-}
-
-function isWasmPlannerDiagnostic(code: string): boolean {
-  return code === "GRAMMAR_UNREACHABLE_RULE" ||
-    code === "GRAMMAR_UNUSED_TOKEN" ||
-    code === "GRAMMAR_NONPRODUCTIVE_RULE" ||
-    code === "GRAMMAR_EMPTY_ONLY_RULE" ||
-    code === "GRAMMAR_INVALID_TOKEN_PATTERN" ||
-    code === "GRAMMAR_TOKEN_OVERLAP_LIMIT" ||
-    code === "GRAMMAR_TOKEN_OVERLAP" ||
-    code === "GRAMMAR_TOKEN_SHADOW_LIMIT" ||
-    code === "GRAMMAR_TOKEN_SHADOWED";
 }
 
 function selectedRootRule(

@@ -18,6 +18,12 @@ interface OutputManifest {
   >;
 }
 
+/** Finish a target's owned file list in deterministic output order. */
+export function generatedBundle(files: GeneratedFile[]): GeneratedBundle {
+  files.sort((left, right) => left.path.localeCompare(right.path));
+  return { files };
+}
+
 /** Applies a generated bundle to a directory using baba ownership manifests. */
 export async function applyBundle(
   { files, cleanupPaths = [] }: GeneratedBundle,

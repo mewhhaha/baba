@@ -4,7 +4,7 @@ import type {
   GeneratedBundle,
   GeneratedFile,
 } from "../src/ast.ts";
-import { generatedBundle } from "../src/bundle.ts";
+import { generatedBundle } from "../src/output.ts";
 import { analyzeGrammarDocumentForWasm } from "../src/compiler/grammar_wasm_analysis.ts";
 import { DEFAULT_REGEX_NESTING_LIMIT } from "../src/compiler/regex/limits.ts";
 import { parseGrammarSource } from "../src/grammar.ts";

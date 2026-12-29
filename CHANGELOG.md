@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Index tokens by lexer mode and record rule references while resolving names.
+  Run reference-only checks outside the Wasm compiler and sort the finished
+  bundle in place.
 - Decode grammar syntax from compact Wasm records and release idle parser
   memory. Share inherited mode names and preserve nesting checks when a previous
   expression in a group failed to parse.

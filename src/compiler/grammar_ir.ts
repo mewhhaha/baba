@@ -54,14 +54,17 @@ export interface AnalyzedGrammarMode {
   readonly span: SourceSpan;
 }
 
-export interface AnalyzedGrammarRule {
+export interface ResolvedGrammarRule {
   readonly id: GrammarRuleId;
   readonly name: string;
   readonly expression: AnalyzedGrammarExpression;
   readonly sync: AnalyzedGrammarExpression | undefined;
+  readonly span: SourceSpan;
+}
+
+export interface AnalyzedGrammarRule extends ResolvedGrammarRule {
   readonly nullable: boolean;
   readonly productive: boolean;
-  readonly span: SourceSpan;
 }
 
 export interface AnalyzedGrammarLiteral {

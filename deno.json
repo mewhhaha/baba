@@ -32,7 +32,6 @@
       "docs/webgpu-lexer.md",
       "src/api.ts",
       "src/ast.ts",
-      "src/bundle.ts",
       "src/cli.ts",
       "src/compiler/analyzed_grammar.ts",
       "src/compiler/grammar_analysis.ts",

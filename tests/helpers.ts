@@ -9,7 +9,7 @@ export {
   validateGrammar,
 } from "../src/mod.ts";
 export type { Diagnostic, GrammarDocument } from "../src/ast.ts";
-export { analyzeGrammar } from "../src/compiler/grammar_analysis.ts";
+export { analyzeGrammar } from "../src/compiler/grammar_reference.ts";
 export {
   buildGrammarAstSchema,
   emitGrammarAstTypes,

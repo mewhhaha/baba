@@ -12,8 +12,7 @@ import type {
 import { parseMetadata as parseBabaMetadata } from "./metadata.ts";
 import { BabaError, formatDiagnostic, isError, toBabaError } from "./errors.ts";
 import { parseGrammarSource } from "./grammar.ts";
-import { generatedBundle } from "./bundle.ts";
-import { collectBundlePathDiagnostics } from "./output.ts";
+import { collectBundlePathDiagnostics, generatedBundle } from "./output.ts";
 import { analyzeGrammarDocumentForWasm } from "./compiler/grammar_wasm_analysis.ts";
 import { emitWasmTarget, planWasmTarget } from "./targets/wasm/plan.ts";
 import {

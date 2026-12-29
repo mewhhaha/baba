@@ -4,14 +4,12 @@ import type {
   GrammarDocument,
   GrammarExpression,
   GrammarExpressionOperator,
-  GrammarModeDeclaration,
   GrammarRule,
   GrammarTerminalPattern,
   GrammarTokenDeclaration,
   SourceSpan,
 } from "../ast.ts";
 import type {
-  AnalyzedGrammar,
   AnalyzedGrammarConstructor,
   AnalyzedGrammarExpression,
   AnalyzedGrammarExpressionIsland,
@@ -19,7 +17,6 @@ import type {
   AnalyzedGrammarField,
   AnalyzedGrammarLiteral,
   AnalyzedGrammarMode,
-  AnalyzedGrammarRule,
   AnalyzedGrammarToken,
   GrammarConstructorId,
   GrammarExpressionId,
@@ -30,27 +27,14 @@ import type {
   GrammarResolvedReference,
   GrammarRuleId,
   GrammarTokenId,
+  ResolvedGrammarRule,
 } from "./grammar_ir.ts";
-import type { RegexAst } from "./regex/ast.ts";
-import { parseContextualRegex } from "./regex/contextual.ts";
-import type { Dfa } from "./regex/dfa.ts";
-import { parsePortableRegex } from "./regex/parser.ts";
-import {
-  dfaOverlapWitness,
-  dfaUncoveredWitness,
-  regexDfa,
-} from "./regex/overlap.ts";
 
-interface AnalyzeGrammarOptions {
-  readonly rootRule?: string;
-  readonly skipTokenPatternAnalysis?: boolean;
-}
-
-interface AnalyzerContext {
+export interface AnalyzerContext {
   readonly diagnostics: Diagnostic[];
   readonly modes: AnalyzedGrammarMode[];
   readonly tokens: AnalyzedGrammarToken[];
-  readonly rules: AnalyzedGrammarRule[];
+  readonly rules: ResolvedGrammarRule[];
   readonly ruleDependents: GrammarRuleId[][];
   readonly literals: AnalyzedGrammarLiteral[];
   readonly expressionIslands: AnalyzedGrammarExpressionIsland[];
@@ -58,6 +42,7 @@ interface AnalyzerContext {
   readonly fields: AnalyzedGrammarField[];
   readonly modulesByName: Map<string, SourceSpan>;
   readonly exportsByName: Map<string, SourceSpan>;
+  readonly tokenSpansByMode: Map<string, SourceSpan>[];
   readonly tokensByName: Map<string, GrammarTokenId>;
   readonly modesByName: Map<string, GrammarModeId>;
   readonly rulesByName: Map<string, GrammarRuleId>;
@@ -65,38 +50,44 @@ interface AnalyzerContext {
   readonly literalsByValue: Map<string, GrammarLiteralId>;
   readonly constructorIdsByShape: Map<string, GrammarConstructorId>;
   readonly fieldIdsByName: Map<string, GrammarFieldId>;
-  readonly expressionIds: { next: number };
-  readonly currentRuleId: { value: GrammarRuleId | undefined };
+  readonly name: string;
+  readonly extensions: AnalyzedGrammarExtension[];
+  /** Forward edges and terminals in source order, excluding sync annotations. */
+  readonly references: GrammarResolvedReference[][];
+  nextExpressionId: GrammarExpressionId;
+  currentRuleId: GrammarRuleId | undefined;
 }
 
-/** Lowers grammar syntax into deterministic target-neutral analysis data. */
-export function analyzeGrammar(
-  grammar: GrammarDocument,
-  options: AnalyzeGrammarOptions = {},
-): AnalyzedGrammar & {
-  /** Reverse references indexed by rule ID, in declaration order. */
-  readonly ruleDependents: readonly (readonly GrammarRuleId[])[];
-} {
-  const context = createAnalyzerContext();
+/** Resolve names and lower expressions once for both planning paths. */
+export function resolveGrammar(grammar: GrammarDocument): AnalyzerContext {
+  const context = createAnalyzerContext(grammar);
+  const rules: GrammarRule[] = [];
   const defaultMode = addMode(context, "default", grammar.span);
 
   for (const declaration of grammar.declarations) {
-    collectTopLevelName(context, declaration);
+    collectTopLevelName(context, declaration, rules);
   }
   for (const declaration of grammar.declarations) {
-    collectTopLevelTerminalsAndMetadata(context, declaration, defaultMode);
-  }
-  for (const declaration of grammar.declarations) {
-    if (declaration.kind === "rule") {
-      collectRule(context, declaration);
+    if (
+      declaration.kind === "token" || declaration.kind === "skip" ||
+      declaration.kind === "contextual"
+    ) {
+      collectToken(context, declaration, defaultMode);
+    } else if (declaration.kind === "mode") {
+      const modeId = addMode(context, declaration.name, declaration.span);
+      for (const token of declaration.declarations) {
+        collectToken(context, token, modeId);
+      }
     }
   }
+  // Source expression IDs reserve one leading slot per rule.
+  context.nextExpressionId = rules.length;
+  for (const rule of rules) collectRule(context, rule);
 
-  const extensions: AnalyzedGrammarExtension[] = [];
   for (const declaration of grammar.declarations) {
     if (declaration.kind === "extend") {
       const expression = analyzeExpression(context, declaration.expression);
-      extensions.push({
+      context.extensions.push({
         target: declaration.target,
         expression,
         span: declaration.span,
@@ -112,91 +103,48 @@ export function analyzeGrammar(
     }
   }
 
-  const nullable = analyzeRuleFacts(context);
-  detectPrattLeftRecursion(context, nullable);
-  const rootRule = selectRootRule(context, options.rootRule);
-  const reachableRules = collectReachableRules(context.rules, rootRule);
+  return context;
+}
+
+export function analyzeReachability(
+  context: AnalyzerContext,
+  requestedRoot: string | undefined,
+  nullable?: ReadonlySet<GrammarRuleId>,
+) {
+  if (context.expressionIslands.length > 0) {
+    if (!nullable) {
+      nullable =
+        matchingRules(context.rules, context.ruleDependents, expressionNullable)
+          .members;
+    }
+    detectPrattLeftRecursion(context, nullable);
+  }
+  const rootRule = selectRootRule(context, requestedRoot);
+  const reachableRules = new Set<GrammarRuleId>();
+  if (rootRule !== undefined) reachableRules.add(rootRule);
+  for (const id of reachableRules) {
+    for (const ref of context.references[id]) {
+      if (ref.kind === "rule") reachableRules.add(ref.ruleId);
+    }
+  }
+  // Terminals keep declaration order, independent of the selected root.
   const reachableTokens = new Set<GrammarTokenId>();
   const reachableLiterals = new Set<GrammarLiteralId>();
   for (const rule of context.rules) {
-    if (!reachableRules.has(rule.id)) {
-      continue;
+    if (!reachableRules.has(rule.id)) continue;
+    for (const ref of context.references[rule.id]) {
+      if (ref.kind === "token") reachableTokens.add(ref.tokenId);
+      else if (ref.kind === "literal") reachableLiterals.add(ref.literalId);
     }
-    visitExpression(rule.expression, (expression) => {
-      if (expression.kind === "literal") {
-        reachableLiterals.add(expression.literalId);
-      }
-      if (expression.kind !== "ref") {
-        return;
-      }
-      if (expression.reference.kind === "token") {
-        reachableTokens.add(expression.reference.tokenId);
-      }
-      if (expression.reference.kind === "literal") {
-        reachableLiterals.add(expression.reference.literalId);
-      }
-    });
   }
-  if (options.skipTokenPatternAnalysis !== true) {
-    analyzeTokenPatterns(context, reachableTokens);
-  }
-  for (const rule of context.rules) {
-    if (reachableRules.has(rule.id)) {
-      continue;
-    }
-    diagnostic(
-      context,
-      "GRAMMAR_UNREACHABLE_RULE",
-      `Rule '${rule.name}' is unreachable from the selected root.`,
-      rule.span,
-    );
-  }
-  for (const token of context.tokens) {
-    if (token.kind === "skip") {
-      continue;
-    }
-    if (reachableTokens.has(token.id)) {
-      continue;
-    }
-    diagnostic(
-      context,
-      "GRAMMAR_UNUSED_TOKEN",
-      `Token '${token.name}' is not referenced by any reachable rule.`,
-      token.span,
-    );
-  }
-
-  return {
-    name: grammarName(grammar),
-    rootRule,
-    tokens: context.tokens,
-    modes: context.modes,
-    rules: context.rules,
-    ruleDependents: context.ruleDependents,
-    literals: context.literals,
-    expressionIslands: context.expressionIslands,
-    constructors: context.constructors,
-    fields: context.fields,
-    modules: [...context.modulesByName.entries()].map((entry, id) => ({
-      id,
-      name: entry[0],
-      span: entry[1],
-    })),
-    exports: [...context.exportsByName.entries()].map((entry, id) => ({
-      id,
-      name: entry[0],
-      span: entry[1],
-    })),
-    extensions,
-    reachableRules,
-    reachableTokens,
-    reachableLiterals,
-    diagnostics: context.diagnostics,
-  };
+  return { rootRule, reachableRules, reachableTokens, reachableLiterals };
 }
 
-function createAnalyzerContext(): AnalyzerContext {
+function createAnalyzerContext(grammar: GrammarDocument): AnalyzerContext {
   return {
+    name: grammarName(grammar),
+    extensions: [],
+    references: [],
     diagnostics: [],
     modes: [],
     tokens: [],
@@ -208,6 +156,7 @@ function createAnalyzerContext(): AnalyzerContext {
     fields: [],
     modulesByName: new Map(),
     exportsByName: new Map(),
+    tokenSpansByMode: [],
     tokensByName: new Map(),
     modesByName: new Map(),
     rulesByName: new Map(),
@@ -215,8 +164,8 @@ function createAnalyzerContext(): AnalyzerContext {
     literalsByValue: new Map(),
     constructorIdsByShape: new Map(),
     fieldIdsByName: new Map(),
-    expressionIds: { next: 0 },
-    currentRuleId: { value: undefined },
+    nextExpressionId: 0,
+    currentRuleId: undefined,
   };
 }
 
@@ -230,6 +179,7 @@ function grammarName(grammar: GrammarDocument): string {
 function collectTopLevelName(
   context: AnalyzerContext,
   declaration: GrammarDeclaration,
+  rules: GrammarRule[],
 ): void {
   if (declaration.kind === "rule") {
     if (isSyncOnlyRule(declaration)) {
@@ -246,22 +196,14 @@ function collectTopLevelName(
         "GRAMMAR_DUPLICATE_RULE",
         `Duplicate rule '${declaration.name}'.`,
         declaration.span,
-        context.rules[existing].span,
+        rules[existing].span,
       );
       return;
     }
-    const id = context.rules.length;
-    context.rulesByName.set(declaration.name, id);
+    context.rulesByName.set(declaration.name, rules.length);
     context.ruleDependents.push([]);
-    context.rules.push({
-      id,
-      name: declaration.name,
-      expression: emptyExpression(context, declaration.span),
-      sync: undefined,
-      nullable: false,
-      productive: false,
-      span: declaration.span,
-    });
+    context.references.push([]);
+    rules.push(declaration);
   } else if (declaration.kind === "module") {
     collectNamedSpan(
       context,
@@ -278,31 +220,6 @@ function collectTopLevelName(
       declaration.span,
       "GRAMMAR_DUPLICATE_EXPORT",
     );
-  }
-}
-
-function collectTopLevelTerminalsAndMetadata(
-  context: AnalyzerContext,
-  declaration: GrammarDeclaration,
-  defaultMode: GrammarModeId,
-): void {
-  if (
-    declaration.kind === "token" || declaration.kind === "skip" ||
-    declaration.kind === "contextual"
-  ) {
-    collectToken(context, declaration, defaultMode);
-  } else if (declaration.kind === "mode") {
-    collectMode(context, declaration);
-  }
-}
-
-function collectMode(
-  context: AnalyzerContext,
-  declaration: GrammarModeDeclaration,
-): void {
-  const modeId = addMode(context, declaration.name, declaration.span);
-  for (const token of declaration.declarations) {
-    collectToken(context, token, modeId);
   }
 }
 
@@ -325,6 +242,7 @@ function addMode(
   const id = context.modes.length;
   context.modesByName.set(name, id);
   context.modes.push({ id, name, span });
+  context.tokenSpansByMode.push(new Map());
   return id;
 }
 
@@ -347,19 +265,19 @@ function collectToken(
       modeId = namedMode;
     }
   }
-  const existing = context.tokens.find((token) =>
-    token.name === declaration.name && token.modeId === modeId
-  );
+  const spans = context.tokenSpansByMode[modeId];
+  const existing = spans.get(declaration.name);
   if (existing !== undefined) {
     diagnostic(
       context,
       "GRAMMAR_DUPLICATE_TOKEN",
       `Duplicate token '${declaration.name}'.`,
       declaration.span,
-      existing.span,
+      existing,
     );
     return;
   }
+  spans.set(declaration.name, declaration.span);
   if (declaration.transition && declaration.transition.kind !== "pop") {
     const targetMode = context.modesByName.get(declaration.transition.mode);
     if (targetMode === undefined) {
@@ -396,16 +314,7 @@ function collectRule(
   context: AnalyzerContext,
   declaration: GrammarRule,
 ): void {
-  if (isSyncOnlyRule(declaration)) {
-    return;
-  }
-  const ruleId = context.rulesByName.get(declaration.name);
-  if (ruleId === undefined) {
-    return;
-  }
-  if (context.rules[ruleId].span !== declaration.span) {
-    return;
-  }
+  const ruleId = context.rules.length;
   let sync: AnalyzedGrammarExpression | undefined;
   if (declaration.annotations.length > 0) {
     sync = analyzeExpression(context, declaration.annotations[0].expression);
@@ -417,18 +326,16 @@ function collectRule(
       validateSyncExpression(context, sync);
     }
   }
-  context.currentRuleId.value = ruleId;
+  context.currentRuleId = ruleId;
   const expression = analyzeExpression(context, declaration.expression);
-  context.currentRuleId.value = undefined;
-  context.rules[ruleId] = {
+  context.currentRuleId = undefined;
+  context.rules.push({
     id: ruleId,
     name: declaration.name,
     expression,
     sync,
-    nullable: false,
-    productive: false,
     span: declaration.span,
-  };
+  });
 }
 
 function isSyncOnlyRule(rule: GrammarRule): boolean {
@@ -441,23 +348,11 @@ function isSyncOnlyRule(rule: GrammarRule): boolean {
   return rule.expression.items.length === 0;
 }
 
-function emptyExpression(
-  context: AnalyzerContext,
-  span: SourceSpan,
-): AnalyzedGrammarExpression {
-  return {
-    id: nextExpressionId(context),
-    kind: "sequence",
-    items: [],
-    span,
-  };
-}
-
 function analyzeExpression(
   context: AnalyzerContext,
   expression: GrammarExpression,
 ): AnalyzedGrammarExpression {
-  const id = nextExpressionId(context);
+  const id = context.nextExpressionId++;
   if (expression.kind === "field") {
     collectField(context, expression.name, expression.span);
     return {
@@ -469,23 +364,35 @@ function analyzeExpression(
     };
   }
   if (expression.kind === "ref") {
+    const reference = resolveReference(
+      context,
+      expression.name,
+      expression.span,
+    );
+    if (context.currentRuleId !== undefined) {
+      context.references[context.currentRuleId].push(reference);
+    }
     return {
       id,
       kind: "ref",
       name: expression.name,
-      reference: resolveReference(context, expression.name, expression.span),
+      reference,
       span: expression.span,
     };
   }
   if (expression.kind === "literal") {
     const literalId = literalIdFor(context, expression.value, expression.span);
-    return {
+    const literal: AnalyzedGrammarExpression = {
       id,
       kind: "literal",
       value: expression.value,
       literalId,
       span: expression.span,
     };
+    if (context.currentRuleId !== undefined) {
+      context.references[context.currentRuleId].push(literal);
+    }
+    return literal;
   }
   if (expression.kind === "sequence") {
     return {
@@ -565,8 +472,8 @@ function analyzeExpression(
   validateExpressionOperators(context, expression.operators);
   const islandId: GrammarExpressionIslandId = context.expressionIslands.length;
   let ruleId: GrammarRuleId = -1;
-  if (context.currentRuleId.value !== undefined) {
-    ruleId = context.currentRuleId.value;
+  if (context.currentRuleId !== undefined) {
+    ruleId = context.currentRuleId;
   }
   context.expressionIslands.push({
     id: islandId,
@@ -591,7 +498,7 @@ function resolveReference(
 ): GrammarResolvedReference {
   const ruleId = context.rulesByName.get(name);
   if (ruleId !== undefined) {
-    const parent = context.currentRuleId.value;
+    const parent = context.currentRuleId;
     if (parent !== undefined) {
       const dependents = context.ruleDependents[ruleId];
       if (dependents.at(-1) !== parent) dependents.push(parent);
@@ -617,179 +524,6 @@ function resolveReference(
     span,
   );
   return { kind: "unknown", name };
-}
-
-interface TokenPatternAnalysis {
-  readonly token: AnalyzedGrammarToken;
-  readonly dfa: Dfa;
-}
-
-function analyzeTokenPatterns(
-  context: AnalyzerContext,
-  reachableTokens: ReadonlySet<GrammarTokenId>,
-): void {
-  const patterns: TokenPatternAnalysis[] = [];
-  for (const token of context.tokens) {
-    if (token.kind !== "skip" && !reachableTokens.has(token.id)) {
-      continue;
-    }
-    const ast = tokenPatternAst(context, token);
-    if (ast === undefined) {
-      continue;
-    }
-    try {
-      patterns.push({ token, dfa: regexDfa(ast) });
-    } catch (error) {
-      diagnostic(
-        context,
-        "GRAMMAR_INVALID_TOKEN_PATTERN",
-        tokenPatternErrorMessage(token, error),
-        token.span,
-      );
-    }
-  }
-  for (let leftIndex = 0; leftIndex < patterns.length; leftIndex++) {
-    const left = patterns[leftIndex];
-    for (
-      let rightIndex = leftIndex + 1;
-      rightIndex < patterns.length;
-      rightIndex++
-    ) {
-      const right = patterns[rightIndex];
-      let witness: string | null;
-      try {
-        witness = dfaOverlapWitness(left.dfa, right.dfa);
-      } catch (error) {
-        diagnostic(
-          context,
-          "GRAMMAR_TOKEN_OVERLAP_LIMIT",
-          tokenPatternErrorMessage(right.token, error),
-          right.token.span,
-          left.token.span,
-        );
-        continue;
-      }
-      if (witness === null) {
-        continue;
-      }
-      if (left.token.priority !== right.token.priority) {
-        continue;
-      }
-      diagnostic(
-        context,
-        "GRAMMAR_TOKEN_OVERLAP",
-        `${tokenLabel(left.token)} and ${
-          tokenLabel(right.token)
-        } can both match ${JSON.stringify(witness)}.`,
-        right.token.span,
-        left.token.span,
-      );
-    }
-  }
-  for (let tokenIndex = 0; tokenIndex < patterns.length; tokenIndex++) {
-    const token = patterns[tokenIndex];
-    if (token.token.kind === "skip") {
-      continue;
-    }
-    const previousDfas = patterns
-      .slice(0, tokenIndex)
-      .filter((pattern) => pattern.token.priority === token.token.priority)
-      .map((pattern) => pattern.dfa);
-    if (previousDfas.length === 0) {
-      continue;
-    }
-    let uncovered: string | null;
-    try {
-      uncovered = dfaUncoveredWitness(token.dfa, previousDfas);
-    } catch (error) {
-      diagnostic(
-        context,
-        "GRAMMAR_TOKEN_SHADOW_LIMIT",
-        tokenPatternErrorMessage(token.token, error),
-        token.token.span,
-      );
-      continue;
-    }
-    if (uncovered !== null) {
-      continue;
-    }
-    const related = patterns
-      .slice(0, tokenIndex)
-      .filter((pattern) => pattern.token.priority === token.token.priority)
-      .slice(0, 5)
-      .map((pattern) => pattern.token.span);
-    diagnosticWithRelated(
-      context,
-      "GRAMMAR_TOKEN_SHADOWED",
-      `${
-        tokenLabel(token.token)
-      } is completely shadowed by earlier lexer candidates.`,
-      token.token.span,
-      related,
-    );
-  }
-}
-
-function tokenPatternAst(
-  context: AnalyzerContext,
-  token: AnalyzedGrammarToken,
-): RegexAst | undefined {
-  if (token.pattern.kind === "literal") {
-    return literalAst(token.pattern.value);
-  }
-  try {
-    if (token.kind === "contextual") {
-      return parseContextualRegex(token.pattern.pattern).pattern;
-    }
-    return parsePortableRegex(token.pattern.pattern);
-  } catch (error) {
-    diagnostic(
-      context,
-      "GRAMMAR_INVALID_TOKEN_PATTERN",
-      tokenPatternErrorMessage(token, error),
-      token.pattern.span,
-    );
-    return undefined;
-  }
-}
-
-function literalAst(value: string): RegexAst {
-  const items: RegexAst[] = [];
-  for (let index = 0; index < value.length;) {
-    const codePoint = value.codePointAt(index);
-    if (codePoint === undefined) {
-      throw new Error("Expected literal code point.");
-    }
-    items.push({ kind: "literal", codePoint });
-    if (codePoint > 0xffff) {
-      index += 2;
-    } else {
-      index++;
-    }
-  }
-  if (items.length === 0) {
-    return { kind: "empty" };
-  }
-  if (items.length === 1) {
-    return items[0];
-  }
-  return { kind: "sequence", items };
-}
-
-function tokenPatternErrorMessage(
-  token: AnalyzedGrammarToken,
-  error: unknown,
-): string {
-  if (error instanceof Error) {
-    return `${
-      tokenLabel(token)
-    } has an invalid token pattern: ${error.message}`;
-  }
-  return `${tokenLabel(token)} has an invalid token pattern.`;
-}
-
-function tokenLabel(token: AnalyzedGrammarToken): string {
-  return `${token.kind} '${token.name}'`;
 }
 
 function validateSyncExpression(
@@ -985,47 +719,10 @@ export function matchingRules<E>(
   return { members, iterations };
 }
 
-function analyzeRuleFacts(
-  context: AnalyzerContext,
-): ReadonlySet<GrammarRuleId> {
-  const { rules, ruleDependents } = context;
-  const nullable =
-    matchingRules(rules, ruleDependents, expressionNullable).members;
-  const productive =
-    matchingRules(rules, ruleDependents, expressionProductive).members;
-  for (const rule of rules) {
-    const isNullable = nullable.has(rule.id);
-    const isProductive = productive.has(rule.id);
-    context.rules[rule.id] = {
-      ...rule,
-      nullable: isNullable,
-      productive: isProductive,
-    };
-    if (!isProductive) {
-      diagnostic(
-        context,
-        "GRAMMAR_NONPRODUCTIVE_RULE",
-        `Rule '${rule.name}' cannot produce a token or literal.`,
-        rule.span,
-      );
-    }
-    if (isNullable) {
-      diagnostic(
-        context,
-        "GRAMMAR_EMPTY_ONLY_RULE",
-        `Rule '${rule.name}' can match empty input.`,
-        rule.span,
-      );
-    }
-  }
-  return nullable;
-}
-
 function detectPrattLeftRecursion(
   context: AnalyzerContext,
   nullableRules: ReadonlySet<GrammarRuleId>,
 ): void {
-  if (context.expressionIslands.length === 0) return;
   const firstRefsByRule = new Map<
     GrammarRuleId,
     readonly GrammarRuleId[]
@@ -1142,7 +839,7 @@ function findRuleCycle(
   return undefined;
 }
 
-function expressionNullable(
+export function expressionNullable(
   expression: AnalyzedGrammarExpression,
   nullableRules: ReadonlySet<GrammarRuleId>,
 ): boolean {
@@ -1166,70 +863,6 @@ function expressionNullable(
     return nullableRules.has(expression.reference.ruleId);
   }
   return false;
-}
-
-function expressionProductive(
-  expression: AnalyzedGrammarExpression,
-  productiveRules: ReadonlySet<GrammarRuleId>,
-): boolean {
-  if (expression.kind === "literal") {
-    return expression.value.length > 0;
-  }
-  if (expression.kind === "ref") {
-    if (expression.reference.kind === "token") {
-      return true;
-    }
-    if (expression.reference.kind === "rule") {
-      return productiveRules.has(expression.reference.ruleId);
-    }
-    if (expression.reference.kind === "literal") {
-      return true;
-    }
-    return false;
-  }
-  if (expression.kind === "sequence") {
-    return expression.items.some((item) =>
-      expressionProductive(item, productiveRules)
-    );
-  }
-  if (expression.kind === "choice") {
-    return expression.options.some((option) =>
-      expressionProductive(option, productiveRules)
-    );
-  }
-  if (
-    expression.kind === "optional" || expression.kind === "repeat" ||
-    expression.kind === "repeat1" || expression.kind === "field" ||
-    expression.kind === "constructor"
-  ) {
-    return expressionProductive(expression.expression, productiveRules);
-  }
-  if (expression.kind === "separated") {
-    return expressionProductive(expression.item, productiveRules);
-  }
-  if (expression.kind === "expressionIsland") {
-    return expressionProductive(expression.atom, productiveRules);
-  }
-  return false;
-}
-
-function collectReachableRules(
-  rules: readonly AnalyzedGrammarRule[],
-  rootRule: GrammarRuleId | undefined,
-): ReadonlySet<GrammarRuleId> {
-  const reachable = new Set<GrammarRuleId>();
-  if (rootRule === undefined) {
-    return reachable;
-  }
-  reachable.add(rootRule);
-  for (const id of reachable) {
-    visitExpression(rules[id].expression, (expression) => {
-      if (expression.kind === "ref" && expression.reference.kind === "rule") {
-        reachable.add(expression.reference.ruleId);
-      }
-    });
-  }
-  return reachable;
 }
 
 function selectRootRule(
@@ -1266,34 +899,6 @@ function fallbackRootDiagnosticSpan(context: AnalyzerContext): SourceSpan {
     return context.rules[0].span;
   }
   return context.modes[0].span;
-}
-
-function visitExpression(
-  expression: AnalyzedGrammarExpression,
-  visitor: (expression: AnalyzedGrammarExpression) => void,
-): void {
-  visitor(expression);
-  if (expression.kind === "field" || expression.kind === "constructor") {
-    visitExpression(expression.expression, visitor);
-  } else if (expression.kind === "sequence") {
-    for (const item of expression.items) {
-      visitExpression(item, visitor);
-    }
-  } else if (expression.kind === "choice") {
-    for (const option of expression.options) {
-      visitExpression(option, visitor);
-    }
-  } else if (
-    expression.kind === "optional" || expression.kind === "repeat" ||
-    expression.kind === "repeat1"
-  ) {
-    visitExpression(expression.expression, visitor);
-  } else if (expression.kind === "separated") {
-    visitExpression(expression.item, visitor);
-    visitExpression(expression.separator, visitor);
-  } else if (expression.kind === "expressionIsland") {
-    visitExpression(expression.atom, visitor);
-  }
 }
 
 function collectField(
@@ -1369,13 +974,7 @@ function collectNamedSpan(
   map.set(name, span);
 }
 
-function nextExpressionId(context: AnalyzerContext): GrammarExpressionId {
-  const id = context.expressionIds.next;
-  context.expressionIds.next++;
-  return id;
-}
-
-function diagnostic(
+export function diagnostic(
   context: AnalyzerContext,
   code: string,
   message: string,
@@ -1397,7 +996,7 @@ function diagnostic(
   context.diagnostics.push(diagnostic);
 }
 
-function diagnosticWithRelated(
+export function diagnosticWithRelated(
   context: AnalyzerContext,
   code: string,
   message: string,

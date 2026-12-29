@@ -142,3 +142,40 @@ function normalizeAnalysis(analyzed: AnalyzedGrammar): unknown {
     reachableLiterals: [...analyzed.reachableLiterals],
   };
 }
+
+Deno.test("grammar references preserve source order and exclude sync annotations", () => {
+  const { grammar } = parseGrammar(`
+    token A = /a/; token B = /b/; token C = /c/;
+    left sync = C;
+    left = A "first";
+    right = B "second";
+    start = right left right;
+  `);
+  assert(grammar);
+  const a = analyzeGrammar(grammar, { rootRule: "start" });
+  assertEquals([...a.reachableRules].join(), "2,1,0");
+  assertEquals([...a.reachableTokens].join(), "0,1");
+  assertEquals([...a.reachableLiterals].join(), "0,1");
+  assertEquals(a.ruleDependents[1].join(), "2");
+  assertEquals(a.diagnostics.length, 1);
+  assertEquals(a.diagnostics[0].code, "GRAMMAR_UNUSED_TOKEN");
+});
+
+Deno.test("duplicate token diagnostics refer to the first token in the same mode", () => {
+  const source = `token X = /x/;
+    mode A { token X = /a/; }
+    mode B { token X = /b/; token X in A = /c/; }
+    main = X;`;
+  const { grammar } = parseGrammar(source);
+  assert(grammar);
+  const a = analyzeGrammar(grammar);
+  const duplicates = a.diagnostics.filter((d) =>
+    d.code === "GRAMMAR_DUPLICATE_TOKEN"
+  );
+  assertEquals(duplicates.length, 1);
+  assertEquals(duplicates[0].span?.start, source.indexOf("token X in A"));
+  assertEquals(
+    duplicates[0].related?.[0].span?.start,
+    source.indexOf("token X = /a/"),
+  );
+});

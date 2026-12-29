@@ -1,6 +1,18 @@
-import type { GeneratedBundle } from "../src/ast.ts";
-import { generatedBinaryFile, generatedBundle } from "../src/bundle.ts";
+import type { GeneratedBundle, GeneratedFile } from "../src/ast.ts";
 import { applyBundle, assert, assertEquals, BabaError } from "./helpers.ts";
+
+function testBundle(
+  entries: [string, string | Uint8Array][],
+  cleanupPaths?: string[],
+): GeneratedBundle {
+  const files = entries.map(([path, content]): GeneratedFile => {
+    if (typeof content === "string") {
+      return { path, content, encoding: "utf-8", kind: "source" };
+    }
+    return { path, content, encoding: "binary", kind: "binary" };
+  });
+  return { files, cleanupPaths };
+}
 
 async function assertRejected(
   root: string,
@@ -20,11 +32,14 @@ async function assertRejected(
 Deno.test("applyBundle preserves unchanged files and only cleans absent paths", async () => {
   const root = await Deno.makeTempDir();
   try {
-    const plan = generatedBinaryFile("wasm/parser.plan", Uint8Array.of(0, 255));
-    const bundle = generatedBundle([["mod.ts", "λ"], plan], ["mod.ts"]);
+    const plan = "wasm/parser.plan";
+    const bundle = testBundle(
+      [["mod.ts", "λ"], [plan, Uint8Array.of(0, 255)]],
+      ["mod.ts"],
+    );
     await applyBundle(bundle, { root });
 
-    const paths = ["mod.ts", plan.path, ".baba-manifest.json"];
+    const paths = ["mod.ts", plan, ".baba-manifest.json"];
     const stamp = new Date("2000-01-01T00:00:00Z");
     for (const path of paths) await Deno.utime(`${root}/${path}`, stamp, stamp);
     await applyBundle(bundle, { root });
@@ -33,10 +48,10 @@ Deno.test("applyBundle preserves unchanged files and only cleans absent paths", 
       assertEquals(file.mtime?.getTime(), stamp.getTime());
     }
 
-    await Deno.remove(`${root}/${plan.path}`);
+    await Deno.remove(`${root}/${plan}`);
     await applyBundle(bundle, { root });
-    assertEquals((await Deno.readFile(`${root}/${plan.path}`)).join(), "0,255");
-    await applyBundle(generatedBundle([["mod.ts", "π"]], ["mod.ts"]), { root });
+    assertEquals((await Deno.readFile(`${root}/${plan}`)).join(), "0,255");
+    await applyBundle(testBundle([["mod.ts", "π"]], ["mod.ts"]), { root });
     assertEquals(await Deno.readTextFile(`${root}/mod.ts`), "π");
     assertEquals(Array.from(Deno.readDirSync(`${root}/wasm`)).length, 0);
   } finally {
@@ -47,21 +62,21 @@ Deno.test("applyBundle preserves unchanged files and only cleans absent paths", 
 Deno.test("applyBundle checks all ownership before changing any output", async () => {
   const root = await Deno.makeTempDir();
   try {
-    const original = generatedBundle([["a", "old"], ["b", "old"]]);
+    const original = testBundle([["a", "old"], ["b", "old"]]);
     await applyBundle(original, { root });
     const manifest = await Deno.readTextFile(`${root}/.baba-manifest.json`);
     await assertRejected(
       root,
-      generatedBundle([["a", "new"]], ["../outside"]),
+      testBundle([["a", "new"]], ["../outside"]),
       "OUTPUT_INVALID_PATH",
     );
     await Deno.writeTextFile(`${root}/user`, "mine");
-    await assertRejected(root, generatedBundle([["a", "new"]], ["user"]));
+    await assertRejected(root, testBundle([["a", "new"]], ["user"]));
     assertEquals(await Deno.readTextFile(`${root}/user`), "mine");
     assertEquals(await Deno.readTextFile(`${root}/b`), "old");
     await Deno.writeTextFile(`${root}/b`, "mine");
     await assertRejected(root, original);
-    await assertRejected(root, generatedBundle([["a", "new"]]));
+    await assertRejected(root, testBundle([["a", "new"]]));
     assertEquals(await Deno.readTextFile(`${root}/a`), "old");
     assertEquals(await Deno.readTextFile(`${root}/b`), "mine");
     assertEquals(
@@ -79,14 +94,14 @@ Deno.test("applyBundle rejects conflicting outputs and foreign manifests", async
     for (const path of ["x", "x/y"]) {
       await assertRejected(
         root,
-        generatedBundle([[path, ""], ["x", ""]]),
+        testBundle([[path, ""], ["x", ""]]),
         "OUTPUT_PATH_COLLISION",
       );
     }
     for (const path of [".baba-manifest.json", "../x", "/x", "x\\y"]) {
       await assertRejected(
         root,
-        generatedBundle([[path, ""]]),
+        testBundle([[path, ""]]),
         "OUTPUT_INVALID_PATH",
       );
     }
@@ -99,7 +114,7 @@ Deno.test("applyBundle rejects conflicting outputs and foreign manifests", async
       ]
     ) {
       await Deno.writeTextFile(manifest, source);
-      await assertRejected(root, generatedBundle([["x", ""]]));
+      await assertRejected(root, testBundle([["x", ""]]));
       assertEquals(await Deno.readTextFile(manifest), source);
     }
   } finally {
@@ -110,11 +125,11 @@ Deno.test("applyBundle rejects conflicting outputs and foreign manifests", async
 Deno.test("applyBundle refuses linked output directories on write and cleanup", async () => {
   const root = await Deno.makeTempDir();
   try {
-    await applyBundle(generatedBundle([["wasm/plan", "original"]]), { root });
+    await applyBundle(testBundle([["wasm/plan", "original"]]), { root });
     await Deno.rename(`${root}/wasm`, `${root}/other`);
     await Deno.symlink(`${root}/other`, `${root}/wasm`, { type: "dir" });
-    await assertRejected(root, generatedBundle([["wasm/plan", "changed"]]));
-    await assertRejected(root, generatedBundle([]));
+    await assertRejected(root, testBundle([["wasm/plan", "changed"]]));
+    await assertRejected(root, testBundle([]));
     assertEquals(await Deno.readTextFile(`${root}/other/plan`), "original");
   } finally {
     await Deno.remove(root, { recursive: true });
