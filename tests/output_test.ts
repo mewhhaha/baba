@@ -98,7 +98,15 @@ Deno.test("applyBundle rejects conflicting outputs and foreign manifests", async
         "OUTPUT_PATH_COLLISION",
       );
     }
-    for (const path of [".baba-manifest.json", "../x", "/x", "x\\y"]) {
+    for (
+      const path of [
+        ".baba-manifest.json",
+        ".baba-lock/x",
+        "../x",
+        "/x",
+        "x\\y",
+      ]
+    ) {
       await assertRejected(
         root,
         testBundle([[path, ""]]),
@@ -131,6 +139,35 @@ Deno.test("applyBundle refuses linked output directories on write and cleanup", 
     await assertRejected(root, testBundle([["wasm/plan", "changed"]]));
     await assertRejected(root, testBundle([]));
     assertEquals(await Deno.readTextFile(`${root}/other/plan`), "original");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("overlapping generators keep one consistent manifest per output root", async () => {
+  const root = await Deno.makeTempDir();
+  const first = testBundle([["wasm/mod.ts", "original"]]);
+  const second = testBundle([["grammar.js", "next"]]);
+  try {
+    const lock = `${root}/.baba-lock`;
+    await Deno.mkdir(lock);
+    await assertRejected(root, first, "OUTPUT_BUSY");
+    await Deno.remove(lock);
+    const results = await Promise.allSettled([
+      applyBundle(first, { root }),
+      applyBundle(second, { root: root + "/." }),
+    ]);
+    assert(results.some((result) => result.status === "fulfilled"));
+    for (const result of results) {
+      if (result.status === "rejected") {
+        assert(result.reason instanceof BabaError);
+        assertEquals(result.reason.code, "OUTPUT_BUSY");
+      }
+    }
+    // A stranded output would be unowned and refuse this next write.
+    await applyBundle({ files: [...first.files, ...second.files] }, { root });
+    assertEquals(await Deno.readTextFile(`${root}/wasm/mod.ts`), "original");
+    assertEquals(await Deno.readTextFile(`${root}/grammar.js`), "next");
   } finally {
     await Deno.remove(root, { recursive: true });
   }

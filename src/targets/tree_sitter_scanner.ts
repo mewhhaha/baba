@@ -53,18 +53,19 @@ export function emitTreeSitterExternalScanner(
     token.trailingContext !== undefined &&
     analyzed.reachableTokens.has(token.id)
   );
-  if (guardedTokens.length === 0) {
-    return undefined;
-  }
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(analyzed.name)) {
+    let code = "TREE_SITTER_INVALID_NAME";
+    if (guardedTokens.length) code = "TREE_SITTER_INVALID_SCANNER_NAME";
     throw new BabaError({
-      code: "TREE_SITTER_INVALID_SCANNER_NAME",
+      code,
       severity: "error",
       backend: "tree-sitter",
       message:
-        `Tree-sitter external scanner generation requires a C identifier grammar name, got '${analyzed.name}'.`,
+        `Tree-sitter requires a C identifier grammar name, got '${analyzed.name}'.`,
     });
   }
+
+  if (guardedTokens.length === 0) return;
 
   let scannerTokens: ScannerTokenPlan[];
   try {

@@ -2,6 +2,7 @@ import type { Diagnostic, GeneratedBundle, GeneratedFile } from "./ast.ts";
 import { BabaError } from "./errors.ts";
 
 const manifestName = ".baba-manifest.json";
+const lockName = ".baba-lock";
 const encoder = new TextEncoder();
 
 interface OutputManifest {
@@ -71,8 +72,22 @@ export async function applyBundle(
   if (source !== previous.source) {
     writes.set(manifestPath, encoder.encode(source));
   }
+  if (!writes.size && !removals.size) return;
+
+  // Serialize commits across processes sharing this output root. Validate
+  // the manifest again in case another writer finished during preflight.
+  const lock = `${root}/${lockName}`;
+  await Deno.mkdir(root, { recursive: true });
+  directories.add(root);
+  try {
+    await Deno.mkdir(lock);
+  } catch (error) {
+    if (error instanceof Deno.errors.AlreadyExists) busy();
+    throw error;
+  }
   const staged = new Map<string, string>();
   try {
+    if ((await readManifest(manifestPath)).source !== previous.source) busy();
     for (const [path, bytes] of writes) {
       const parent = path.slice(0, path.lastIndexOf("/"));
       if (!directories.has(parent)) {
@@ -95,6 +110,17 @@ export async function applyBundle(
   } catch (error) {
     for (const temp of staged.values()) await removeIfExists(temp);
     throw error;
+  } finally {
+    await Deno.remove(lock);
+  }
+
+  function busy(): never {
+    throw new BabaError({
+      code: "OUTPUT_BUSY",
+      severity: "error",
+      message:
+        `Another generator is writing or has just updated '${root}'. Retry after it finishes.`,
+    });
   }
 
   // Never follow a linked generated directory or leaf when checking ownership.
@@ -131,7 +157,8 @@ export function isSafeOutputPath(path: string): boolean {
     return false;
   }
   const parts = path.split("/");
-  return parts[0].toLowerCase() !== manifestName &&
+  const first = parts[0].toLowerCase();
+  return first !== manifestName && first !== lockName &&
     parts.every((part) => part !== "" && part !== "." && part !== "..");
 }
 

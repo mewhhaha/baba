@@ -41,6 +41,48 @@ Deno.test("Tree-sitter target emits grammar.js and query files", () => {
   assertIncludes(grammar, "WS: $ => /[ \\t\\r\\n]+/");
 });
 
+Deno.test("Tree-sitter checks grammar names with and without a scanner", () => {
+  const options = { targets: ["tree-sitter"], name: "gpu-duck" } as const;
+  const source = 'module = "only" ;';
+  const invalid = compile(source, options);
+  assertEquals(invalid.bundle, undefined);
+  assertEquals(invalid.diagnostics[0].code, "TREE_SITTER_INVALID_NAME");
+  assertEquals(invalid.diagnostics[0].backend, "tree-sitter");
+  const guarded = compile(
+    'contextual GAP = /[ ]+(?=a)/ ; module = GAP "a" ;',
+    options,
+  );
+  assertEquals(guarded.diagnostics[0].code, "TREE_SITTER_INVALID_SCANNER_NAME");
+  assert(compile(source, { name: options.name }).bundle);
+});
+
+Deno.test("Tree-sitter reserves source_file for the root", () => {
+  const targets = ["tree-sitter"] as const;
+  for (
+    const source of [
+      'module = "prefix" source_file ; source_file = "body" ;',
+      "token source_file = /b/ ; module = source_file ;",
+      'skip source_file = /[ ]+/ ; module = "a" ;',
+      'contextual source_file = /[ ]+(?=a)/ ; module = source_file "a" ;',
+    ]
+  ) {
+    const { diagnostics, bundle } = compile(source, { targets });
+    assertEquals(bundle, undefined);
+    assertEquals(diagnostics[0].code, "TREE_SITTER_RESERVED_SYMBOL");
+    assertEquals(diagnostics[0].backend, "tree-sitter");
+    assert(diagnostics[0].span);
+  }
+  const paths = { value: { alias_node: "source_file" } };
+  const collision = compile('module = value:"ok" ;', {
+    targets,
+    metadata: { rules: { module: { paths } } },
+  });
+  assertEquals(collision.diagnostics[0].code, "METADATA_ALIAS_CONFLICT");
+  assert(
+    compile('module = "ok" ; source_file = "unused" ;', { targets }).bundle,
+  );
+});
+
 Deno.test("Tree-sitter metadata renders conflicts precedence aliases and hidden rules", () => {
   const metadata = parseMetadata(JSON.stringify({
     version: 2,
@@ -287,11 +329,15 @@ Deno.test("generated Tree-sitter scanner resolves guarded alternatives together"
       contextual LONG priority 2 = /[ \\t]+(?=ab)/ ;
       contextual SHORT priority 1 = /[ \\t]+(?=a)/ ;
       module = "value:" (LONG | SHORT) IDENT ;
+      source_file = module ;
     `,
-    { name: "alternatives", targets: ["tree-sitter"] },
+    { name: "alternatives", targets: ["tree-sitter"], rootRule: "source_file" },
   );
   assertEquals(result.diagnostics.length, 0);
   assert(result.bundle);
+  const grammar = generatedText(result.bundle.files, "grammar.js");
+  assertEquals(grammar.split("source_file: $ =>").length, 2);
+  assertIncludes(grammar, "source_file: $ => $.module");
 
   const directory = await Deno.makeTempDir();
   try {
@@ -300,6 +346,7 @@ Deno.test("generated Tree-sitter scanner resolves guarded alternatives together"
     await runTreeSitter(directory, ["generate"]);
     await runTreeSitter(directory, ["build"]);
     const parsed = await runTreeSitter(directory, ["parse", "sample.alt"]);
+    assertIncludes(parsed, "(source_file ");
     assertIncludes(parsed, "(SHORT ");
     assertNotIncludes(parsed, "ERROR");
   } finally {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reject conflicting writers to one generated directory. Validate Tree-sitter
+  grammar names and keep a single `source_file` rule so another declaration
+  cannot replace the entry point.
 - Keep edited source snapshots lazy across cursor rebuilds. Bound CPU work for
   long decimal values and deep dependency chains in the WebGPU frontend.
 - Separate the isolated SIMD benchmark and build manifest from production

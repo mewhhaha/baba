@@ -122,6 +122,12 @@ const bundle = generate(grammar, { name: "tiny", metadata });
 await applyBundle(bundle, { root: "generated" });
 ```
 
+`applyBundle()` treats each bundle as the complete output for its directory. It
+preserves unchanged files and removes stale generated files after checking
+ownership. Use `--target all` for both targets in one directory. Serialize
+writes from file watchers and retry `OUTPUT_BUSY` when the other writer
+finishes.
+
 `parseGrammar()` returns a grammar document. `compile()` accepts source text or
 that parsed document and returns diagnostics instead of throwing.
 `validateGrammar()` accepts either input and returns only diagnostics.
@@ -193,7 +199,8 @@ Useful options:
 - `--metadata baba.json` reads parser and Tree-sitter metadata.
 - `--target wasm|tree-sitter|all` selects generated targets.
 - `--root module` selects the root rule.
-- `--name tiny` sets generated identity metadata.
+- `--name tiny` sets the grammar name. Tree-sitter requires a C identifier such
+  as `gpu_duck`.
 - `--wasm-dir parser` changes the output directory.
 - `--preserve-trivia` and `--discard-trivia` control skip token emission.
 - `--wasm-stats` emits lexer and island planning statistics.

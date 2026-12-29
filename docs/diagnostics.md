@@ -24,6 +24,17 @@ present. The CLI exits with status 1 on errors, including `CLI_BAD_ARGS`,
 `--explain-targets` reports go to stdout. The latter reports each target
 independently, including unsupported ones.
 
+`TREE_SITTER_INVALID_NAME` and `TREE_SITTER_INVALID_SCANNER_NAME` require a C
+identifier for `--name`. `TREE_SITTER_RESERVED_SYMBOL` reports a declaration
+that would overwrite the generated `source_file` root. An alias using the
+reserved name produces `METADATA_ALIAS_CONFLICT`.
+
+Each output directory has a single ownership manifest. On `OUTPUT_BUSY`, wait
+for the other generator to finish and retry. If an interrupted run left an empty
+`.baba-lock` directory, remove it only after confirming that no writer is
+active. On `OUTPUT_REFUSED`, inspect the file for local edits and move any work
+you want to keep outside the output directory before regenerating.
+
 ## Runtime Diagnostics
 
 Generated Wasm parsers report lexical errors, unexpected tokens, trailing input,

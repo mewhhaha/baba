@@ -141,9 +141,17 @@ function renderTreeSitterGrammar(
   }
 
   lines.push("  rules: {");
-  lines.push(`    source_file: $ => $.${rootRule.name},`);
+  let source = `$.${rootRule.name}`;
+  if (rootRule.name === "source_file") {
+    source = renderRuleExpression(rootRule, context);
+  }
+  lines.push(`    source_file: $ => ${source},`);
   for (const rule of analyzed.rules) {
     if (!analyzed.reachableRules.has(rule.id)) {
+      continue;
+    }
+    if (rule.name === "source_file") {
+      if (rule !== rootRule) reservedSourceFile(rule);
       continue;
     }
     lines.push(
@@ -153,12 +161,11 @@ function renderTreeSitterGrammar(
     );
   }
   for (const token of analyzed.tokens) {
-    if (externalTokenNames.has(token.name)) {
-      continue;
-    }
     if (token.kind !== "skip" && !analyzed.reachableTokens.has(token.id)) {
       continue;
     }
+    if (token.name === "source_file") reservedSourceFile(token);
+    if (externalTokenNames.has(token.name)) continue;
     lines.push(
       `    ${formatRuleKey(token.name)}: $ => ${renderToken(token)},`,
     );
@@ -168,6 +175,16 @@ function renderTreeSitterGrammar(
   }
   lines.push("  },", "});");
   return `${lines.join("\n")}\n`;
+}
+
+function reservedSourceFile(declaration: AnalyzedRule | AnalyzedToken): never {
+  throw new BabaError({
+    code: "TREE_SITTER_RESERVED_SYMBOL",
+    severity: "error",
+    backend: "tree-sitter",
+    message: "Tree-sitter reserves 'source_file' for the root rule.",
+    span: declaration.span,
+  });
 }
 
 interface PathTarget {
@@ -487,6 +504,7 @@ function validateTreeSitterMetadata(
       }
       const path = `metadata.rules.${ruleName}.paths.${selector}.alias_node`;
       if (
+        pathMetadata.alias_node === "source_file" ||
         parserRules.has(pathMetadata.alias_node) ||
         tokenRules.has(pathMetadata.alias_node)
       ) {

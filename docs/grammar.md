@@ -126,6 +126,10 @@ The default target is the generated Wasm bundle. `--target tree-sitter` emits
 or token behavior that cannot be represented by the selected target produces a
 structured diagnostic instead of changing semantics silently.
 
+For Tree-sitter, `--name` must match `[A-Za-z_][A-Za-z0-9_]*`. Baba emits a
+single `source_file` entry for the root. The root rule may use that name. Other
+emitted rules, tokens and alias nodes must choose another name.
+
 ## Diagnostics
 
 Expected user failures are reported as structured diagnostics. Grammar syntax

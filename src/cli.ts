@@ -262,7 +262,7 @@ Usage:
 
 Options:
   --out         Output directory. Omit to print file paths
-  --name        Grammar/target name. Defaults to grammar
+  --name        Grammar name (default grammar). Use a C identifier for Tree-sitter
   --root        Root grammar rule. Defaults to the first grammar rule
   --target      Output target: wasm, tree-sitter, or all
   --wasm-dir    Wasm target output directory. Defaults to wasm
