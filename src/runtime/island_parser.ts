@@ -4,12 +4,12 @@ import { islandParserWasmBytes } from "./island_parser_wasm_bytes.ts";
 import {
   compileIslandProgram,
   compileStrictIslandParserProgramFromFrontendPlan,
-  type IslandSimdProgram,
+  type IslandProgram as IslandSimdProgram,
   SIMD_LANES,
   type StrictIslandParserProgram,
 } from "./island_plan.ts";
 
-export type { IslandSimdProgram } from "./island_plan.ts";
+export type { IslandSimdProgram };
 
 let compiledIslandParserModule: Promise<WebAssembly.Module> | undefined;
 let synchronousIslandParserModule: WebAssembly.Module | undefined;

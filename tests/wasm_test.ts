@@ -8,6 +8,7 @@ import {
   compile,
   denoCheck,
   parsePublicGrammar,
+  validateGrammar,
 } from "./helpers.ts";
 import {
   RUNTIME_SOURCES,
@@ -1964,6 +1965,56 @@ Deno.test("Wasm generation does not run LR conflict analysis", () => {
     targets: ["wasm"],
   });
   assert(result.bundle);
+});
+
+Deno.test("strict validation and generation agree on root and terminator semantics", () => {
+  const options = { metadata: STRICT_ITEM_METADATA };
+  for (
+    const [source, code] of [
+      ['module = "a" item* "z" ; item = "x" ";" ;', "WASM_ISLAND_ROOT_SHAPE"],
+      ['module = item item item* ; item = "x" ";" ;', "WASM_ISLAND_ROOT_SHAPE"],
+      [
+        'module = first:item rest:item* ; item = "x" ";" ;',
+        "WASM_ISLAND_ROOT_SHAPE",
+      ],
+      [
+        'module = first:item item* ; item = "x" ";" ;',
+        "WASM_ISLAND_ROOT_SHAPE",
+      ],
+      ['module = item* ; item = "x" ";"? ;', "WASM_ISLAND_BOUNDARY_MISMATCH"],
+      [
+        'module = item* ; item = "x" ";" "y" ;',
+        "WASM_ISLAND_BOUNDARY_MISMATCH",
+      ],
+      [
+        'module = item* ; item = "x" ";" | "z" ;',
+        "WASM_ISLAND_BOUNDARY_MISMATCH",
+      ],
+      ['module = item* ; item = ";" "x"? ;', "WASM_ISLAND_BOUNDARY_MISMATCH"],
+    ]
+  ) {
+    const { bundle, diagnostics } = compile(source, options);
+    assertEquals(bundle, undefined);
+    assertEquals(diagnostics.length, 1);
+    assertEquals(diagnostics[0].code, code);
+    assertEquals(diagnostics[0].backend, "wasm");
+    assertEquals(
+      JSON.stringify(validateGrammar(source, options)),
+      JSON.stringify(diagnostics),
+    );
+  }
+  for (
+    const root of [
+      "items:item*",
+      "items:item+",
+      "item item*",
+      "item | item item*",
+    ]
+  ) {
+    const source = `module = ${root} ; item = "x" ";" | "y" ";" ;`;
+    assertEquals(validateGrammar(source, options).length, 0);
+    assert(compile(source, options).bundle);
+  }
 });
 
 Deno.test("Wasm generation rejects nested strict island regions", () => {

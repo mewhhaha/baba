@@ -52,9 +52,9 @@ const I32_BYTES = 4;
 const ASCII_CLASS_LIMIT = 128;
 const MAX_CODE_POINT = 0x10ffff;
 
-// Ceiling on segment-state checks when verifying the alphabet partition. The
-// work is inherent to the property, but both of its factors grow with plan
-// size, so an untrusted plan could otherwise buy quadratic validation time.
+// Bound the worst-case number of segment-state checks even when sparse rows
+// can skip part of the alphabet. Both factors grow with plan size, so an
+// untrusted plan could otherwise buy quadratic validation time.
 // The shipped example grammars sit near 10^4 and the large-runtime fixture
 // near 5x10^4, so this leaves roughly three orders of magnitude of headroom.
 const MAX_ALPHABET_PARTITION_WORK = 1 << 24;
@@ -113,6 +113,7 @@ export interface WasmParserPlanInfo {
 }
 
 interface CompactSectionOffset {
+  readonly name: string;
   readonly offset: number;
   readonly cellBytes: 2 | 4;
 }
@@ -233,11 +234,7 @@ export function inspectCombinedWasmParserPlan(
     runtimeMetadataBytes: validated.runtimeMetadataLength,
     tables: {
       lexerStates: dfaStateCount,
-      lexerTransitions: readRowValue(
-        view,
-        transitionRows,
-        dfaStateCount,
-      ),
+      lexerTransitions: readRowValue(view, transitionRows, dfaStateCount),
       lexerSpecifications: readI32(view, CORE_HEADER_SPEC_COUNT),
       lexerAcceptCandidates: readRowValue(
         view,
@@ -274,10 +271,7 @@ function validateCorePlan(planBytes: Uint8Array): {
       `Unsupported Wasm parser plan core format version ${formatVersion}.`,
     );
   }
-  const parserPlanVersion = readI32(
-    view,
-    CORE_HEADER_PARSER_PLAN_VERSION,
-  );
+  const parserPlanVersion = readI32(view, CORE_HEADER_PARSER_PLAN_VERSION);
   if (parserPlanVersion !== PARSER_PLAN_VERSION) {
     throw new Error(`Unsupported parser plan version ${parserPlanVersion}.`);
   }
@@ -365,10 +359,7 @@ function validateCorePlan(planBytes: Uint8Array): {
   const acceptCandidates = readI32(view, CORE_HEADER_ACCEPT_CANDIDATES);
   const specFlags = readI32(view, CORE_HEADER_SPEC_FLAGS);
   const specFollowStarts = readI32(view, CORE_HEADER_SPEC_FOLLOW_STARTS);
-  const specNotFollowStarts = readI32(
-    view,
-    CORE_HEADER_SPEC_NOT_FOLLOW_STARTS,
-  );
+  const specNotFollowStarts = readI32(view, CORE_HEADER_SPEC_NOT_FOLLOW_STARTS);
   const guardStateCount = readNonNegativeI32(
     view,
     CORE_HEADER_GUARD_STATE_COUNT,
@@ -379,19 +370,13 @@ function validateCorePlan(planBytes: Uint8Array): {
     readI32(view, CORE_HEADER_GUARD_TRANSITION_ROWS),
     "contextual guard transition rows",
   );
-  const guardTransitions = readI32(
-    view,
-    CORE_HEADER_GUARD_TRANSITIONS,
-  );
+  const guardTransitions = readI32(view, CORE_HEADER_GUARD_TRANSITIONS);
   const specWordRows = decodeCompactOffset(
     readI32(view, CORE_HEADER_SPEC_WORD_ROWS),
     "contextual excluded-word spec rows",
   );
   const wordRows = readI32(view, CORE_HEADER_WORD_ROWS);
-  const wordCodePoints = readI32(
-    view,
-    CORE_HEADER_WORD_CODE_POINTS,
-  );
+  const wordCodePoints = readI32(view, CORE_HEADER_WORD_CODE_POINTS);
   const dfaStartState = readNonNegativeI32(
     view,
     CORE_HEADER_DFA_START_STATE,
@@ -424,152 +409,52 @@ function validateCorePlan(planBytes: Uint8Array): {
   }
   const alphabetRanges = readI32(view, CORE_HEADER_ALPHABET_RANGES);
 
-  validateSection(
-    "lexer fast specs",
-    fastSpecs,
-    checkedMul(dfaStateCount, I32_BYTES, "lexer fast spec byte length"),
-    coreByteLength,
-  );
+  // Check every section offset before reading rows. Variable tables have
+  // their lengths checked below once their row counts are known.
+  check("lexer fast specs", fastSpecs, dfaStateCount);
   if (asciiTransitions !== null) {
-    validateSection(
+    check(
       "ASCII transitions",
-      asciiTransitions.offset,
-      checkedMul(
-        checkedMul(dfaStateCount, 128, "ASCII transition count"),
-        asciiTransitions.cellBytes,
-        "ASCII transition byte length",
-      ),
-      coreByteLength,
+      asciiTransitions,
+      dfaStateCount * ASCII_CLASS_LIMIT,
     );
   }
-  validateSection(
-    "transition rows",
-    transitionRows.offset,
-    checkedMul(
-      dfaStateCount + 1,
-      transitionRows.cellBytes,
-      "transition row byte length",
-    ),
-    coreByteLength,
-  );
-  validateSection("transitions", transitions, 0, coreByteLength);
-  validateSection(
-    "lexer accept candidate rows",
-    acceptCandidateRows.offset,
-    checkedMul(
-      dfaStateCount + 1,
-      acceptCandidateRows.cellBytes,
-      "lexer accept candidate row byte length",
-    ),
-    coreByteLength,
-  );
-  validateSection(
-    "lexer accept candidates",
-    acceptCandidates,
-    0,
-    coreByteLength,
-  );
-  validateSection(
-    "lexer spec flags",
-    specFlags,
-    checkedMul(specCount, I32_BYTES, "lexer spec flag byte length"),
-    coreByteLength,
-  );
-  validateSection(
-    "lexer spec positive guards",
-    specFollowStarts,
-    checkedMul(specCount, I32_BYTES, "lexer spec positive guard byte length"),
-    coreByteLength,
-  );
-  validateSection(
-    "lexer spec negative guards",
-    specNotFollowStarts,
-    checkedMul(specCount, I32_BYTES, "lexer spec negative guard byte length"),
-    coreByteLength,
-  );
-  validateSection(
-    "contextual guard accepts",
-    guardAccepts,
-    checkedMul(guardStateCount, I32_BYTES, "guard accept byte length"),
-    coreByteLength,
-  );
-  validateSection(
+  check("transition rows", transitionRows, dfaStateCount + 1);
+  check("transitions", transitions, 0);
+  check("lexer accept candidate rows", acceptCandidateRows, dfaStateCount + 1);
+  check("lexer accept candidates", acceptCandidates, 0);
+  check("lexer spec flags", specFlags, specCount);
+  check("lexer spec positive guards", specFollowStarts, specCount);
+  check("lexer spec negative guards", specNotFollowStarts, specCount);
+  check("contextual guard accepts", guardAccepts, guardStateCount);
+  check(
     "contextual guard transition rows",
-    guardTransitionRows.offset,
-    checkedMul(
-      guardStateCount + 1,
-      guardTransitionRows.cellBytes,
-      "guard transition row byte length",
-    ),
-    coreByteLength,
+    guardTransitionRows,
+    guardStateCount + 1,
   );
-  validateSection(
-    "contextual guard transitions",
-    guardTransitions,
-    0,
-    coreByteLength,
-  );
-  validateSection(
-    "contextual excluded-word spec rows",
-    specWordRows.offset,
-    checkedMul(
-      specCount + 1,
-      specWordRows.cellBytes,
-      "excluded-word spec row byte length",
-    ),
-    coreByteLength,
-  );
-  validateSection("contextual excluded-word rows", wordRows, 0, coreByteLength);
-  validateSection(
-    "contextual excluded-word code points",
-    wordCodePoints,
-    0,
-    coreByteLength,
-  );
-  validateMonotonicRows(
+  check("contextual guard transitions", guardTransitions, 0);
+  check("contextual excluded-word spec rows", specWordRows, specCount + 1);
+  check("contextual excluded-word rows", wordRows, 0);
+  check("contextual excluded-word code points", wordCodePoints, 0);
+  const transitionCount = validateMonotonicRows(
     view,
     transitionRows,
     dfaStateCount + 1,
-    "transition rows",
   );
-  validateMonotonicRows(
+  const acceptCandidateCount = validateMonotonicRows(
     view,
     acceptCandidateRows,
     dfaStateCount + 1,
-    "lexer accept candidate rows",
   );
-  validateMonotonicRows(
+  const guardTransitionCount = validateMonotonicRows(
     view,
     guardTransitionRows,
     guardStateCount + 1,
-    "contextual guard transition rows",
   );
-  validateMonotonicRows(
-    view,
-    specWordRows,
-    specCount + 1,
-    "contextual excluded-word spec rows",
-  );
-  const acceptCandidateCount = readRowValue(
-    view,
-    acceptCandidateRows,
-    dfaStateCount,
-  );
-  validateSection(
-    "lexer accept candidates",
-    acceptCandidates,
-    checkedMul(
-      acceptCandidateCount,
-      I32_BYTES,
-      "lexer accept candidate byte length",
-    ),
-    coreByteLength,
-  );
+  const wordCount = validateMonotonicRows(view, specWordRows, specCount + 1);
+  check("lexer accept candidates", acceptCandidates, acceptCandidateCount);
   for (let index = 0; index < acceptCandidateCount; index++) {
-    const candidate = view.getInt32(
-      acceptCandidates + index * I32_BYTES,
-      true,
-    );
+    const candidate = view.getInt32(acceptCandidates + index * I32_BYTES, true);
     if (candidate < 0 || candidate >= specCount) {
       throw new Error(
         `Wasm parser plan lexer accept candidate ${candidate} is invalid.`,
@@ -577,10 +462,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   for (let state = 0; state < dfaStateCount; state++) {
-    const fastSpec = view.getInt32(
-      fastSpecs + state * I32_BYTES,
-      true,
-    );
+    const fastSpec = view.getInt32(fastSpecs + state * I32_BYTES, true);
     if (fastSpec < -1 || fastSpec >= specCount) {
       throw new Error(
         `Wasm parser plan lexer fast spec ${fastSpec} for state ${state} is invalid.`,
@@ -589,16 +471,8 @@ function validateCorePlan(planBytes: Uint8Array): {
     if (fastSpec < 0) {
       continue;
     }
-    const candidateStart = readRowValue(
-      view,
-      acceptCandidateRows,
-      state,
-    );
-    const candidateEnd = readRowValue(
-      view,
-      acceptCandidateRows,
-      state + 1,
-    );
+    const candidateStart = readRowValue(view, acceptCandidateRows, state);
+    const candidateEnd = readRowValue(view, acceptCandidateRows, state + 1);
     if (candidateEnd !== candidateStart + 1) {
       throw new Error(
         `Wasm parser plan lexer fast spec for state ${state} does not name a singleton candidate row.`,
@@ -613,10 +487,7 @@ function validateCorePlan(planBytes: Uint8Array): {
         `Wasm parser plan lexer fast spec ${fastSpec} for state ${state} does not match candidate ${candidate}.`,
       );
     }
-    const flags = view.getInt32(
-      specFlags + fastSpec * I32_BYTES,
-      true,
-    );
+    const flags = view.getInt32(specFlags + fastSpec * I32_BYTES, true);
     const notFollowStart = view.getInt32(
       specNotFollowStarts + fastSpec * I32_BYTES,
       true,
@@ -629,26 +500,13 @@ function validateCorePlan(planBytes: Uint8Array): {
       );
     }
   }
-  const guardTransitionCount = readRowValue(
-    view,
-    guardTransitionRows,
-    guardStateCount,
-  );
-  validateSection(
+  check(
     "contextual guard transitions",
     guardTransitions,
-    checkedMul(
-      guardTransitionCount,
-      3 * I32_BYTES,
-      "contextual guard transition byte length",
-    ),
-    coreByteLength,
+    guardTransitionCount * 3,
   );
   for (let spec = 0; spec < specCount; spec++) {
-    const flags = view.getInt32(
-      specFlags + spec * I32_BYTES,
-      true,
-    );
+    const flags = view.getInt32(specFlags + spec * I32_BYTES, true);
     if (flags < 0 || flags > 7) {
       throw new Error(
         `Wasm parser plan lexer spec ${spec} has invalid contextual flags ${flags}.`,
@@ -696,10 +554,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     const transitionOffset = guardTransitions + index * 3 * I32_BYTES;
     const start = view.getInt32(transitionOffset, true);
     const end = view.getInt32(transitionOffset + I32_BYTES, true);
-    const target = view.getInt32(
-      transitionOffset + 2 * I32_BYTES,
-      true,
-    );
+    const target = view.getInt32(transitionOffset + 2 * I32_BYTES, true);
     const startIsScalar = start >= 0 && start <= 0x10ffff &&
       !(start >= 0xd800 && start <= 0xdfff);
     const endIsScalar = end >= 0 && end <= 0x10ffff &&
@@ -715,47 +570,31 @@ function validateCorePlan(planBytes: Uint8Array): {
       );
     }
   }
-  const wordCount = readRowValue(view, specWordRows, specCount);
   for (let spec = 0; spec < specCount; spec++) {
     const start = readRowValue(view, specWordRows, spec);
     const end = readRowValue(view, specWordRows, spec + 1);
-    const flags = view.getInt32(
-      specFlags + spec * I32_BYTES,
-      true,
-    );
+    const flags = view.getInt32(specFlags + spec * I32_BYTES, true);
     if (start !== end && (flags & 1) === 0) {
       throw new Error(
         `Wasm parser plan ordinary lexer spec ${spec} has excluded words.`,
       );
     }
   }
-  validateSection(
-    "contextual excluded-word rows",
-    wordRows,
-    checkedMul(wordCount + 1, I32_BYTES, "excluded-word row byte length"),
-    coreByteLength,
-  );
-  const decodedWordRows = { offset: wordRows, cellBytes: 4 as const };
-  validateMonotonicRows(
+  check("contextual excluded-word rows", wordRows, wordCount + 1);
+  const decodedWordRows = {
+    name: "contextual excluded-word rows",
+    offset: wordRows,
+    cellBytes: 4 as const,
+  };
+  const wordCodePointCount = validateMonotonicRows(
     view,
     decodedWordRows,
     wordCount + 1,
-    "contextual excluded-word rows",
   );
-  const wordCodePointCount = readRowValue(
-    view,
-    decodedWordRows,
-    wordCount,
-  );
-  validateSection(
+  check(
     "contextual excluded-word code points",
     wordCodePoints,
-    checkedMul(
-      wordCodePointCount,
-      I32_BYTES,
-      "excluded-word code point byte length",
-    ),
-    coreByteLength,
+    wordCodePointCount,
   );
   for (let word = 0; word < wordCount; word++) {
     const start = readRowValue(view, decodedWordRows, word);
@@ -763,10 +602,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     if (start === end) {
       throw new Error(`Wasm parser plan excluded word ${word} is empty.`);
     }
-    const first = view.getInt32(
-      wordCodePoints + start * I32_BYTES,
-      true,
-    );
+    const first = view.getInt32(wordCodePoints + start * I32_BYTES, true);
     const validFirst = first >= 65 && first <= 90 ||
       first >= 97 && first <= 122 || first === 95;
     if (!validFirst) {
@@ -776,10 +612,7 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   for (let index = 0; index < wordCodePointCount; index++) {
-    const codePoint = view.getInt32(
-      wordCodePoints + index * I32_BYTES,
-      true,
-    );
+    const codePoint = view.getInt32(wordCodePoints + index * I32_BYTES, true);
     const validCodePoint = codePoint >= 65 && codePoint <= 90 ||
       codePoint >= 97 && codePoint <= 122 ||
       codePoint >= 48 && codePoint <= 57 || codePoint === 95;
@@ -789,41 +622,9 @@ function validateCorePlan(planBytes: Uint8Array): {
       );
     }
   }
-  const transitionCount = readRowValue(
-    view,
-    transitionRows,
-    dfaStateCount,
-  );
-  validateSection(
-    "transitions",
-    transitions,
-    checkedMul(
-      checkedMul(transitionCount, 3, "transition i32 count"),
-      I32_BYTES,
-      "transition byte length",
-    ),
-    coreByteLength,
-  );
-  validateSection(
-    "alphabet ASCII classes",
-    alphabetAsciiClasses,
-    checkedMul(
-      ASCII_CLASS_LIMIT,
-      I32_BYTES,
-      "alphabet ASCII class byte length",
-    ),
-    coreByteLength,
-  );
-  validateSection(
-    "alphabet ranges",
-    alphabetRanges,
-    checkedMul(
-      checkedMul(alphabetRangeCount, 3, "alphabet range i32 count"),
-      I32_BYTES,
-      "alphabet range byte length",
-    ),
-    coreByteLength,
-  );
+  check("transitions", transitions, transitionCount * 3);
+  check("alphabet ASCII classes", alphabetAsciiClasses, ASCII_CLASS_LIMIT);
+  check("alphabet ranges", alphabetRanges, alphabetRangeCount * 3);
   validateAlphabetPartition(
     view,
     {
@@ -856,6 +657,25 @@ function validateCorePlan(planBytes: Uint8Array): {
     }
   }
   return { coreByteLength, parserPlanVersion, view };
+
+  // Counts come from non-negative i32 headers or monotonic row ends. Even
+  // the widest table (128 ASCII cells per state) stays below 2^40 bytes.
+  function check(
+    name: string,
+    section: number | CompactSectionOffset,
+    cells: number,
+  ): void {
+    let offset: number;
+    let byteLength: number;
+    if (typeof section === "number") {
+      offset = section;
+      byteLength = cells * I32_BYTES;
+    } else {
+      offset = section.offset;
+      byteLength = cells * section.cellBytes;
+    }
+    validateSection(name, offset, byteLength, coreByteLength);
+  }
 }
 
 interface AlphabetPartitionInput {
@@ -976,11 +796,9 @@ function validateAlphabetPartition(
     if (segment < asciiSegments) asciiClasses[starts[segment]] = ~id;
   }
 
-  const partitionWork = checkedMul(
-    segmentCount,
-    input.dfaStateCount,
-    "alphabet partition work",
-  );
+  // Unicode bounds the segment count to 0x110000. Even the maximum i32
+  // state count keeps this product below Number.MAX_SAFE_INTEGER.
+  const partitionWork = segmentCount * input.dfaStateCount;
   if (partitionWork > MAX_ALPHABET_PARTITION_WORK) {
     throw new Error(
       `Wasm parser plan alphabet partition needs ${partitionWork} segment-state checks, above the ${MAX_ALPHABET_PARTITION_WORK} limit.`,
@@ -993,6 +811,13 @@ function validateAlphabetPartition(
   let hiddenRow = -1;
   let sparseStart = 0;
   if (asciiTransitions !== null) sparseStart = asciiSegments;
+  // Once a sparse row is exhausted, only classes with non-default targets
+  // can still disagree. Track the last segment where such a class recurs.
+  let last: Int32Array | undefined;
+  if (asciiTransitions === null) {
+    last = new Int32Array(input.classCount);
+    for (let i = 0; i < segmentCount; i++) last[classes[i]] = i;
+  }
   for (let state = 0; state < dfaStateCount; state++) {
     if (asciiTransitions !== null) {
       const width = asciiTransitions.cellBytes;
@@ -1040,7 +865,12 @@ function validateAlphabetPartition(
 
     let cursor = readRowValue(view, transitionRows, state);
     const rowEnd = readRowValue(view, transitionRows, state + 1);
-    if (asciiTransitions === null && cursor === rowEnd) continue;
+    // Dense ASCII targets can also recur in the sparse suffix.
+    let checkThrough = segmentCount;
+    if (last !== undefined) {
+      if (cursor === rowEnd) continue;
+      checkThrough = -1;
+    }
     let previousEnd = -1;
     for (let segment = sparseStart; segment < segmentCount; segment++) {
       const start = starts[segment];
@@ -1080,8 +910,13 @@ function validateAlphabetPartition(
         break;
       }
       const id = classes[segment];
-      if (segment === first[id]) targets[id] = target;
-      else if (targets[id] !== target) mismatch(state, id, start, target);
+      if (segment === first[id]) {
+        targets[id] = target;
+        if (last !== undefined && target !== -1) {
+          checkThrough = Math.max(checkThrough, last[id]);
+        }
+      } else if (targets[id] !== target) mismatch(state, id, start, target);
+      if (cursor === rowEnd && segment >= checkThrough) break;
     }
     // A range covering U+10FFFF must be the last entry in its row.
     if (cursor + 1 < rowEnd && hiddenRow < 0) hiddenRow = state;
@@ -1147,19 +982,13 @@ function validateIslandPlan(
       `Wasm parser plan island terminal count ${terminalCount} is invalid.`,
     );
   }
-  const transitionCount = checkedMul(
-    stateCount,
-    terminalCount,
-    "island transition count",
-  );
+  // The header limits islands to seven states.
+  const transitionCount = stateCount * terminalCount;
   const sectionI32Count = fixedI32Count + specCount + transitionCount * 2;
-  if (!Number.isSafeInteger(sectionI32Count)) {
-    throw new Error("Wasm parser plan island section length is unsafe.");
-  }
   validateSection(
     "island plan",
     offset,
-    checkedMul(sectionI32Count, I32_BYTES, "island plan byte length"),
+    sectionI32Count * I32_BYTES,
     coreByteLength,
   );
   const startState = view.getInt32(offset + I32_BYTES, true);
@@ -1175,10 +1004,7 @@ function validateIslandPlan(
       `Wasm parser plan island accepting mask ${acceptingMask} is invalid for ${stateCount} states.`,
     );
   }
-  const boundaryTerminal = view.getInt32(
-    offset + I32_BYTES * 3,
-    true,
-  );
+  const boundaryTerminal = view.getInt32(offset + I32_BYTES * 3, true);
   if (boundaryTerminal < 0 || boundaryTerminal >= terminalCount) {
     throw new Error(
       `Wasm parser plan island boundary terminal ${boundaryTerminal} is outside [0, ${terminalCount}).`,
@@ -1202,10 +1028,7 @@ function validateIslandPlan(
       `Wasm parser plan island root field ${rootField} is invalid.`,
     );
   }
-  const rootAcceptsEmpty = view.getInt32(
-    offset + I32_BYTES * 7,
-    true,
-  );
+  const rootAcceptsEmpty = view.getInt32(offset + I32_BYTES * 7, true);
   if (rootAcceptsEmpty !== 0 && rootAcceptsEmpty !== 1) {
     throw new Error(
       `Wasm parser plan island empty-root flag ${rootAcceptsEmpty} is invalid.`,
@@ -1244,7 +1067,7 @@ function validateIslandPlan(
 function decodeOptionalCompactI16Offset(
   encoded: number,
   name: string,
-): { readonly offset: number; readonly cellBytes: 2 | 4 } | null {
+): CompactSectionOffset | null {
   if (encoded === -1) {
     return null;
   }
@@ -1253,60 +1076,47 @@ function decodeOptionalCompactI16Offset(
     if (offset < CORE_PLAN_HEADER_BYTES) {
       throw new Error(`Wasm parser plan ${name} compact offset is invalid.`);
     }
-    return { offset, cellBytes: 2 };
+    return { name, offset, cellBytes: 2 };
   }
-  return { offset: encoded, cellBytes: 4 };
+  return { name, offset: encoded, cellBytes: 4 };
 }
 
 function decodeCompactOffset(
   encoded: number,
   name: string,
 ): CompactSectionOffset {
-  if (encoded <= -COMPACT_U16_OFFSET_BASE) {
-    const offset = -encoded - COMPACT_U16_OFFSET_BASE;
-    if (offset < CORE_PLAN_HEADER_BYTES) {
-      throw new Error(`Wasm parser plan ${name} compact offset is invalid.`);
-    }
-    return { offset, cellBytes: 2 };
-  }
   if (encoded < -1) {
-    const offset = -encoded - COMPACT_I16_OFFSET_TAG;
+    let tag = COMPACT_I16_OFFSET_TAG;
+    if (encoded <= -COMPACT_U16_OFFSET_BASE) tag = COMPACT_U16_OFFSET_BASE;
+    const offset = -encoded - tag;
     if (offset < CORE_PLAN_HEADER_BYTES) {
       throw new Error(`Wasm parser plan ${name} compact offset is invalid.`);
     }
-    return { offset, cellBytes: 2 };
+    return { name, offset, cellBytes: 2 };
   }
   if (encoded < CORE_PLAN_HEADER_BYTES) {
     throw new Error(`Wasm parser plan ${name} offset is invalid.`);
   }
-  return { offset: encoded, cellBytes: 4 };
+  return { name, offset: encoded, cellBytes: 4 };
 }
 
 function validateMonotonicRows(
   view: DataView,
   section: CompactSectionOffset,
   count: number,
-  name: string,
-): void {
+): number {
   let previous = 0;
-  const offset = section.offset;
-  if (section.cellBytes === 2) {
-    for (let index = 0; index < count; index++) {
-      const current = view.getUint16(offset + index * 2, true);
-      if (current < previous) {
-        throw new Error(`Wasm parser plan ${name} are not monotonic.`);
-      }
-      previous = current;
-    }
-    return;
-  }
-  for (let index = 0; index < count; index++) {
-    const current = view.getInt32(offset + index * 4, true);
+  const { offset, cellBytes } = section;
+  for (let i = 0; i < count; i++) {
+    let current: number;
+    if (cellBytes === 2) current = view.getUint16(offset + i * 2, true);
+    else current = view.getInt32(offset + i * 4, true);
     if (current < previous) {
-      throw new Error(`Wasm parser plan ${name} are not monotonic.`);
+      throw new Error(`Wasm parser plan ${section.name} are not monotonic.`);
     }
     previous = current;
   }
+  return previous;
 }
 
 function readRowValue(
@@ -1359,18 +1169,4 @@ function writeU32(view: DataView, byteOffset: number, value: number): void {
     throw new RangeError("Expected unsigned 32-bit integer.");
   }
   view.setUint32(byteOffset, value, true);
-}
-
-function checkedMul(left: number, right: number, label: string): number {
-  if (!Number.isSafeInteger(left) || left < 0) {
-    throw new RangeError(`${label} left operand is invalid.`);
-  }
-  if (!Number.isSafeInteger(right) || right < 0) {
-    throw new RangeError(`${label} right operand is invalid.`);
-  }
-  const value = left * right;
-  if (!Number.isSafeInteger(value)) {
-    throw new RangeError(`${label} is too large.`);
-  }
-  return value;
 }

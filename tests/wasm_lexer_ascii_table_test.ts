@@ -4,7 +4,7 @@
  * table retain complete CSR rows instead.
  */
 
-import { assert, compile } from "./helpers.ts";
+import { assert, assertThrowsIncludes, compile } from "./helpers.ts";
 import type { Dfa } from "../src/compiler/regex/dfa.ts";
 import { encodeCombinedWasmParserPlan } from "../src/runtime/wasm_plan.ts";
 import {
@@ -263,4 +263,12 @@ Deno.test("plans above the dense ASCII limit retain complete CSR transitions", (
   assert(tables.transitions[0] === 65);
   assert(planTransition(tables, 0, 65) === 0);
   assert(planTransition(tables, 0, 66) === -1);
+
+  // The row ends after A. Assigning Z to the same class must still fail.
+  asciiClasses[90] = 1;
+  const inconsistent = emitWasmModule(dfa);
+  assertThrowsIncludes(
+    () => encodeCombinedWasmParserPlan(inconsistent.planBytes, {}),
+    "on code point 65 but to -1 on code point 90",
+  );
 });

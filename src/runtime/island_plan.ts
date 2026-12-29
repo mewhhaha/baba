@@ -1,4 +1,8 @@
-import type { GpuFrontendPlan } from "./webgpu/frontend_contract.ts";
+import type {
+  GpuFrontendExecutionPlan,
+  GpuFrontendPlan,
+  GpuIslandTransducerPlan,
+} from "./webgpu/frontend_contract.ts";
 export const SIMD_LANES = 16;
 const MAX_SIMD_STATES = 7;
 const CORE_HEADER_ISLAND_STATE_COUNT = 4;
@@ -6,7 +10,7 @@ const CORE_HEADER_ISLAND_PLAN = 9;
 const CORE_HEADER_SPEC_COUNT = 14;
 const ISLAND_CONFIG_I32_COUNT = 8;
 
-export interface IslandSimdProgram {
+export interface IslandProgram {
   readonly island: number;
   readonly terminalCount: number;
   readonly stateCount: number;
@@ -17,7 +21,7 @@ export interface IslandSimdProgram {
 }
 
 export interface StrictIslandParserProgram {
-  readonly validation: IslandSimdProgram;
+  readonly validation: IslandProgram;
   readonly terminalBySpec: Int32Array;
   readonly rootIsland: number;
   readonly rootRuleId: number;
@@ -30,6 +34,132 @@ export interface StrictIslandParserProgram {
   readonly rootField: number;
 }
 
+// A validation-only plan carries the island proof without dense tables.
+export type IslandCheck =
+  & Pick<
+    GpuFrontendPlan,
+    "throughput" | "rootIsland" | "islands" | "boundaries"
+  >
+  & {
+    readonly execution: Pick<
+      GpuFrontendExecutionPlan,
+      "rootLoop" | "longRegions"
+    >;
+  };
+
+export interface StrictIslandShape {
+  readonly root: GpuIslandTransducerPlan;
+  readonly region: GpuIslandTransducerPlan;
+  readonly rootAcceptsEmpty: boolean;
+  readonly rootField: number;
+  readonly boundaryTerminal: number;
+}
+
+export function checkStrictIslandShape(
+  plan: IslandCheck,
+): StrictIslandShape | { diagnostics: { code: string; message: string }[] } {
+  const { rootLoop, longRegions } = plan.execution;
+  if (!rootLoop) {
+    return {
+      diagnostics: [{
+        code: "WASM_ISLAND_ROOT_LOOP_REQUIRED",
+        message:
+          "Wasm generation requires one compiler-proven repeated root island.",
+      }],
+    };
+  }
+  const { island } = rootLoop;
+  const root = plan.islands[plan.rootIsland];
+  const region = plan.islands[island];
+  if (!root || !region) {
+    throw new Error(
+      `Missing strict root ${plan.rootIsland} or region ${island}.`,
+    );
+  }
+  const boundary = plan.boundaries[island];
+  const diagnostics = [];
+  if (boundary?.kind !== "terminated") {
+    let kind = "missing";
+    if (boundary) kind = boundary.kind;
+    diagnostics.push({
+      code: "WASM_ISLAND_TERMINATED_REGION_REQUIRED",
+      message:
+        `Wasm generation requires a terminated repeated region, received '${kind}' for island ${island}.`,
+    });
+  }
+  if (!longRegions.some((r) => r.island === island)) {
+    diagnostics.push({
+      code: "WASM_ISLAND_SIMD_REGION_REQUIRED",
+      message:
+        `Wasm generation requires repeated island ${island} to be a terminal-only transducer with at most seven states.`,
+    });
+  } else if (region.startState !== 0) {
+    diagnostics.push({
+      code: "WASM_ISLAND_DENSE_START_STATE_REQUIRED",
+      message:
+        `Wasm generation requires repeated island '${region.ruleName}' to start at state 0, received ${region.startState}.`,
+    });
+  }
+  if (diagnostics.length || boundary?.kind !== "terminated") {
+    return { diagnostics };
+  }
+
+  // The engine stores one root field and a single bit for accepting empty.
+  // Every nonempty prefix of the repeated region must itself be a valid root.
+  const start = root.states[root.startState];
+  const loop = root.states[rootLoop.state];
+  if (!start || !loop) {
+    throw new Error(`Missing start or loop state for strict root ${root.id}.`);
+  }
+  const rootField = loop.transitions[0]?.emit.field;
+  for (const state of root.states) {
+    const [edge] = state.transitions;
+    if (
+      state.transitions.length !== 1 || edge.inputKind !== "island" ||
+      edge.input !== island || edge.emit.kind !== "placeholder" ||
+      edge.emit.field !== rootField || !root.states[edge.target]?.accepting ||
+      (state === loop && edge.target !== rootLoop.state)
+    ) {
+      return {
+        diagnostics: [{
+          code: "WASM_ISLAND_ROOT_SHAPE",
+          message:
+            `Strict root '${root.ruleName}' must consist only of '${region.ruleName}*' or '${region.ruleName}+' with a consistent field binding.`,
+        }],
+      };
+    }
+  }
+
+  // Rust resets the region automaton at every boundary token. Its first
+  // occurrence must therefore be exactly the end of every accepted region.
+  const boundaryTerminal = boundary.terminal;
+  for (const state of region.states) {
+    if (
+      (state.accepting &&
+        (state.id === region.startState || state.transitions.length > 0)) ||
+      state.transitions.some((edge) =>
+        (edge.input === boundaryTerminal) !==
+          region.states[edge.target]?.accepting
+      )
+    ) {
+      return {
+        diagnostics: [{
+          code: "WASM_ISLAND_BOUNDARY_MISMATCH",
+          message:
+            `Strict island '${region.ruleName}' must consume its terminator exactly once, as the final token of every alternative.`,
+        }],
+      };
+    }
+  }
+  return {
+    root,
+    region,
+    rootField,
+    rootAcceptsEmpty: start.accepting,
+    boundaryTerminal,
+  };
+}
+
 export function compileStrictIslandParserProgramFromFrontendPlan(
   planBytes: Uint8Array,
   plan: GpuFrontendPlan,
@@ -39,88 +169,20 @@ export function compileStrictIslandParserProgramFromFrontendPlan(
       `Production island parsing requires throughput 'strict', received '${plan.throughput}'.`,
     );
   }
-  const rootLoop = plan.execution.rootLoop;
-  if (rootLoop === null) {
-    throw new Error(
-      "Production island parsing requires one compiler-proven repeated root island.",
-    );
-  }
-  const root = plan.islands[plan.rootIsland];
-  if (root === undefined) {
-    throw new Error(
-      `GPU frontend root island ${plan.rootIsland} does not exist.`,
-    );
-  }
-  const region = plan.islands[rootLoop.island];
-  if (region === undefined) {
-    throw new Error(
-      `GPU frontend root loop island ${rootLoop.island} does not exist.`,
-    );
-  }
-  const boundary = plan.boundaries[rootLoop.island];
-  if (boundary === undefined || boundary.kind !== "terminated") {
-    let boundaryKind = "missing";
-    if (boundary !== undefined) {
-      boundaryKind = boundary.kind;
-    }
-    throw new Error(
-      `Production island parsing requires a terminated region boundary, received '${boundaryKind}' for island ${rootLoop.island}.`,
-    );
-  }
-  const rootState = root.states[rootLoop.state];
-  if (rootState === undefined) {
-    throw new Error(
-      `GPU frontend root island ${root.id} has no loop state ${rootLoop.state}.`,
-    );
-  }
-  const rootTransition = rootState.transitions.find((transition) =>
-    transition.inputKind === "island" && transition.input === region.id
-  );
-  if (rootTransition === undefined) {
-    throw new Error(
-      `GPU frontend root loop state ${rootLoop.state} has no transition for island ${region.id}.`,
-    );
-  }
-  if (rootTransition.emit.kind !== "placeholder") {
-    throw new Error(
-      `GPU frontend root loop transition for island ${region.id} emits '${rootTransition.emit.kind}', expected 'placeholder'.`,
-    );
-  }
-  let rootField = rootTransition.emit.field;
-  for (const state of root.states) {
-    for (const transition of state.transitions) {
-      if (
-        transition.inputKind !== "island" || transition.input !== region.id ||
-        transition.emit.kind !== "placeholder" || transition.emit.field < 0
-      ) {
-        continue;
-      }
-      if (rootField >= 0 && rootField !== transition.emit.field) {
-        throw new Error(
-          `GPU frontend root island ${root.id} emits repeated island ${region.id} into fields ${rootField} and ${transition.emit.field}.`,
-        );
-      }
-      rootField = transition.emit.field;
-    }
-  }
-  const rootStartState = root.states[root.startState];
-  if (rootStartState === undefined) {
-    throw new Error(
-      `GPU frontend root island ${root.id} has no start state ${root.startState}.`,
-    );
-  }
-
+  const shape = checkStrictIslandShape(plan);
+  if ("diagnostics" in shape) throw new Error(shape.diagnostics[0].message);
+  const { root, region, rootField, rootAcceptsEmpty, boundaryTerminal } = shape;
   const validation = compileIslandProgram(plan, region.id);
   const terminalBySpec = Int32Array.from(plan.terminalClassification);
   assertStrictIslandCoreParity(
     planBytes,
     validation,
     terminalBySpec,
-    boundary.terminal,
+    boundaryTerminal,
     root.ruleId,
     region.ruleId,
     rootField,
-    rootStartState.accepting,
+    rootAcceptsEmpty,
   );
   return {
     validation,
@@ -128,18 +190,18 @@ export function compileStrictIslandParserProgramFromFrontendPlan(
     rootIsland: root.id,
     rootRuleId: root.ruleId,
     rootRuleName: root.ruleName,
-    rootAcceptsEmpty: rootStartState.accepting,
+    rootAcceptsEmpty,
     regionIsland: region.id,
     regionRuleId: region.ruleId,
     regionRuleName: region.ruleName,
-    boundaryTerminal: boundary.terminal,
+    boundaryTerminal,
     rootField,
   };
 }
 
 function assertStrictIslandCoreParity(
   planBytes: Uint8Array,
-  validation: IslandSimdProgram,
+  validation: IslandProgram,
   terminalBySpec: Int32Array,
   boundaryTerminal: number,
   rootRuleId: number,
@@ -251,7 +313,8 @@ function assertStrictIslandCoreParity(
 export function compileIslandProgram(
   plan: GpuFrontendPlan,
   islandId: number,
-): IslandSimdProgram {
+  layout: "simd" | "core" = "simd",
+): IslandProgram {
   const island = plan.islands[islandId];
   if (island === undefined) {
     throw new Error(`GPU frontend island ${islandId} does not exist.`);
@@ -292,11 +355,13 @@ export function compileIslandProgram(
       `GPU frontend plan has ${terminalCount} terminal symbols; the SIMD parser supports 1..65535.`,
     );
   }
-  const transitions = new Uint8Array(terminalCount * SIMD_LANES);
+  // The wire format is compact. Only the SIMD lookup table needs padding.
+  let lanes = SIMD_LANES;
+  if (layout === "core") lanes = stateCount;
+  const transitions = new Uint8Array(terminalCount * lanes);
   transitions.fill(stateCount);
-  const transitionFields = new Int32Array(terminalCount * SIMD_LANES);
+  const transitionFields = new Int32Array(terminalCount * lanes);
   transitionFields.fill(-1);
-  const occupied = new Uint8Array(terminalCount * stateCount);
   let acceptingMask = 0;
 
   for (let stateIndex = 0; stateIndex < stateCount; stateIndex += 1) {
@@ -325,14 +390,12 @@ export function compileIslandProgram(
           `GPU frontend island ${islandId} state ${state.id} targets invalid state ${transition.target}.`,
         );
       }
-      const occupiedIndex = transition.input * stateCount + state.id;
-      if (occupied[occupiedIndex] !== 0) {
+      const transitionIndex = transition.input * lanes + state.id;
+      if (transitions[transitionIndex] !== stateCount) {
         throw new Error(
           `GPU frontend island ${islandId} state ${state.id} has duplicate terminal ${transition.input}.`,
         );
       }
-      occupied[occupiedIndex] = 1;
-      const transitionIndex = transition.input * SIMD_LANES + state.id;
       transitions[transitionIndex] = transition.target;
       transitionFields[transitionIndex] = transition.emit.field;
     }

@@ -54,6 +54,7 @@ import { generatedSourceBanner } from "../runtime/provenance.ts";
 import {
   emitWasmModule,
   type WasmCoreIslandPlan,
+  type WasmCoreRuntimeMetadata,
   type WasmModuleImage,
 } from "../runtime/wasm_core_runtime.ts";
 import {
@@ -65,6 +66,11 @@ import {
   encodeCombinedWasmParserPlan,
   parserPlanRuntimeMetadataVersion,
 } from "../../runtime/wasm_plan.ts";
+import {
+  checkStrictIslandShape,
+  compileIslandProgram,
+  type StrictIslandShape,
+} from "../../runtime/island_plan.ts";
 import { compileGpuFrontendPlan } from "../../compiler/gpu_frontend.ts";
 import type { GpuFrontendPlan } from "../../runtime/webgpu/frontend_contract.ts";
 
@@ -153,10 +159,12 @@ export function planWasmTarget(
   const runtimeDfa = runtimePlan.dfa;
   const { preserveTrivia = true } = options;
   let gpuFrontend: GpuFrontendPlan | undefined;
+  let island: WasmCoreIslandPlan | undefined;
   if (metadata.gpuFrontend !== undefined) {
-    const compiledGpuFrontend = compileGpuFrontendPlan(
+    const frontend = compileGpuFrontendPlan(
       analyzed,
       {
+        validateOnly: diagnosticsOnly,
         lexer: runtimePlan.lexer,
         symbols: {
           terminals: runtimePlan.terminals,
@@ -165,69 +173,24 @@ export function planWasmTarget(
       },
       metadata.gpuFrontend,
     );
-    if ("diagnostics" in compiledGpuFrontend) {
-      diagnostics.push(...compiledGpuFrontend.diagnostics);
-    } else {
-      gpuFrontend = compiledGpuFrontend;
-      if (gpuFrontend.throughput === "strict") {
-        const rootLoop = gpuFrontend.execution.rootLoop;
-        if (rootLoop === null) {
-          diagnostics.push({
-            code: "WASM_ISLAND_ROOT_LOOP_REQUIRED",
-            severity: "error",
-            backend: "wasm",
-            message:
-              "Wasm generation requires one compiler-proven repeated root island.",
-          });
-        } else {
-          const boundary = gpuFrontend.boundaries[rootLoop.island];
-          if (boundary === undefined || boundary.kind !== "terminated") {
-            let boundaryKind = "missing";
-            if (boundary !== undefined) {
-              boundaryKind = boundary.kind;
-            }
-            diagnostics.push({
-              code: "WASM_ISLAND_TERMINATED_REGION_REQUIRED",
-              severity: "error",
-              backend: "wasm",
-              message:
-                `Wasm generation requires a terminated repeated region, received '${boundaryKind}' for island ${rootLoop.island}.`,
-            });
-          }
-          const longRegion = gpuFrontend.execution.longRegions.find((region) =>
-            region.island === rootLoop.island
-          );
-          if (longRegion === undefined) {
-            diagnostics.push({
-              code: "WASM_ISLAND_SIMD_REGION_REQUIRED",
-              severity: "error",
-              backend: "wasm",
-              message:
-                `Wasm generation requires repeated island ${rootLoop.island} to be a terminal-only transducer with at most seven states.`,
-            });
-          } else {
-            const regionIsland = gpuFrontend.islands[rootLoop.island];
-            if (regionIsland === undefined) {
-              throw new Error(
-                `GPU frontend root loop references unknown island ${rootLoop.island}.`,
-              );
-            }
-            if (regionIsland.startState !== 0) {
-              diagnostics.push({
-                code: "WASM_ISLAND_DENSE_START_STATE_REQUIRED",
-                severity: "error",
-                backend: "wasm",
-                message:
-                  `Wasm generation requires repeated island '${regionIsland.ruleName}' to start at state 0, received ${regionIsland.startState}.`,
-              });
-            }
-          }
+    if ("diagnostics" in frontend) {
+      diagnostics.push(...frontend.diagnostics);
+      return { diagnostics };
+    }
+    if (frontend.throughput === "strict") {
+      const shape = checkStrictIslandShape(frontend);
+      if ("diagnostics" in shape) {
+        for (const issue of shape.diagnostics) {
+          diagnostics.push({ ...issue, severity: "error", backend: "wasm" });
         }
+        return { diagnostics };
+      }
+      if ("format" in frontend) {
+        island = strictWasmCoreIslandPlan(runtimePlan, frontend, shape);
       }
     }
-  }
-  if (diagnostics.some(isError)) {
-    return { diagnostics };
+    if ("format" in frontend) gpuFrontend = frontend;
+    else if (!diagnosticsOnly) throw new Error("Missing GPU frontend tables.");
   }
   if (diagnosticsOnly) return { diagnostics };
   const runtimeMetadata = createWasmRuntimeMetadata(
@@ -240,7 +203,7 @@ export function planWasmTarget(
     runtimeDfa,
     wasmCoreRuntimeMetadata(
       runtimePlan,
-      gpuFrontend,
+      island,
       runtimeMetadata.acceptCandidates,
     ),
   );
@@ -1002,19 +965,9 @@ function compactWasmRuntimeMetadata(
 
 function wasmCoreRuntimeMetadata(
   runtime: RuntimeLexerPlan,
-  gpuFrontend: GpuFrontendPlan | undefined,
+  island: WasmCoreIslandPlan | undefined,
   acceptCandidates: readonly (readonly number[])[],
-): {
-  readonly acceptCandidates: readonly (readonly number[])[];
-  readonly specs: readonly {
-    readonly contextual: boolean;
-    readonly followedBy: Dfa | undefined;
-    readonly followedByEof: boolean;
-    readonly notFollowedBy: Dfa | undefined;
-    readonly excludedWords: readonly string[];
-  }[];
-  readonly island: WasmCoreIslandPlan | undefined;
-} {
+): WasmCoreRuntimeMetadata {
   return {
     acceptCandidates,
     specs: runtime.lexer.specifications.map((spec) => {
@@ -1036,92 +989,16 @@ function wasmCoreRuntimeMetadata(
         excludedWords: trailingContext.excludedWords,
       };
     }),
-    island: strictWasmCoreIslandPlan(runtime, gpuFrontend),
+    island,
   };
 }
 
 function strictWasmCoreIslandPlan(
   runtime: RuntimeLexerPlan,
-  gpuFrontend: GpuFrontendPlan | undefined,
-): WasmCoreIslandPlan | undefined {
-  if (gpuFrontend === undefined || gpuFrontend.throughput !== "strict") {
-    return undefined;
-  }
-  const rootLoop = gpuFrontend.execution.rootLoop;
-  if (rootLoop === null) {
-    throw new Error(
-      "Strict Wasm island planning requires a compiler-proven root loop.",
-    );
-  }
-  const root = gpuFrontend.islands[gpuFrontend.rootIsland];
-  if (root === undefined) {
-    throw new Error(
-      `Strict Wasm island planning cannot find root island ${gpuFrontend.rootIsland}.`,
-    );
-  }
-  const region = gpuFrontend.islands[rootLoop.island];
-  if (region === undefined) {
-    throw new Error(
-      `Strict Wasm island planning cannot find region island ${rootLoop.island}.`,
-    );
-  }
-  const boundary = gpuFrontend.boundaries[region.id];
-  if (boundary === undefined || boundary.kind !== "terminated") {
-    throw new Error(
-      `Strict Wasm island ${region.id} has no terminated boundary.`,
-    );
-  }
-  const rootState = root.states[rootLoop.state];
-  if (rootState === undefined) {
-    throw new Error(
-      `Strict Wasm root island ${root.id} has no loop state ${rootLoop.state}.`,
-    );
-  }
-  const rootTransition = rootState.transitions.find((transition) => {
-    return transition.inputKind === "island" &&
-      transition.input === region.id;
-  });
-  if (
-    rootTransition === undefined || rootTransition.emit.kind !== "placeholder"
-  ) {
-    throw new Error(
-      `Strict Wasm root loop state ${rootLoop.state} has no placeholder transition for island ${region.id}.`,
-    );
-  }
-  let rootField = rootTransition.emit.field;
-  for (const state of root.states) {
-    for (const transition of state.transitions) {
-      if (
-        transition.inputKind !== "island" ||
-        transition.input !== region.id ||
-        transition.emit.kind !== "placeholder" ||
-        transition.emit.field < 0
-      ) {
-        continue;
-      }
-      if (rootField >= 0 && rootField !== transition.emit.field) {
-        throw new Error(
-          `Strict Wasm root island ${root.id} emits region ${region.id} into fields ${rootField} and ${transition.emit.field}.`,
-        );
-      }
-      rootField = transition.emit.field;
-    }
-  }
-  const rootStartState = root.states[root.startState];
-  if (rootStartState === undefined) {
-    throw new Error(
-      `Strict Wasm root island ${root.id} has no start state ${root.startState}.`,
-    );
-  }
-  const stateCount = region.states.length;
-  const terminalCount = gpuFrontend.execution.denseTransitions.terminalSymbols;
-  const transitions = new Array<number>(stateCount * terminalCount).fill(
-    stateCount,
-  );
-  const transitionFields = new Array<number>(
-    stateCount * terminalCount,
-  ).fill(-1);
-  let acceptingMask = 0;
+  gpuFrontend: GpuFrontendPlan,
+  { root, region, rootAcceptsEmpty, rootField, boundaryTerminal }:
+    StrictIslandShape,
+): WasmCoreIslandPlan {
   for (
     let specIndex = 0;
     specIndex < gpuFrontend.terminalClassification.length;
@@ -1145,40 +1022,14 @@ function strictWasmCoreIslandPlan(
       );
     }
   }
-  for (let stateIndex = 0; stateIndex < stateCount; stateIndex += 1) {
-    const state = region.states[stateIndex];
-    if (state === undefined || state.id !== stateIndex) {
-      throw new Error(
-        `Strict Wasm island ${region.id} has no dense state ${stateIndex}.`,
-      );
-    }
-    if (state.accepting) {
-      acceptingMask |= 1 << stateIndex;
-    }
-    for (const transition of state.transitions) {
-      if (transition.inputKind !== "terminal") {
-        throw new Error(
-          `Strict Wasm island ${region.id} state ${state.id} contains an island transition.`,
-        );
-      }
-      const transitionIndex = transition.input * stateCount + state.id;
-      transitions[transitionIndex] = transition.target;
-      transitionFields[transitionIndex] = transition.emit.field;
-    }
-  }
   return {
-    stateCount,
-    terminalCount,
-    startState: region.startState,
-    acceptingMask,
-    boundaryTerminal: boundary.terminal,
+    ...compileIslandProgram(gpuFrontend, region.id, "core"),
+    boundaryTerminal,
     rootRuleId: root.ruleId,
     regionRuleId: region.ruleId,
     rootField,
-    rootAcceptsEmpty: rootStartState.accepting,
+    rootAcceptsEmpty,
     terminalBySpec: gpuFrontend.terminalClassification,
-    transitions,
-    transitionFields,
   };
 }
 

@@ -1,3 +1,4 @@
+import type { IslandCheck } from "../runtime/island_plan.ts";
 import type {
   Diagnostic,
   GpuFrontendBoundaryMetadata,
@@ -123,6 +124,7 @@ interface IslandCompilationContext {
 
 export interface GpuFrontendCompilerPlan {
   readonly lexer: LexerPlan;
+  readonly validateOnly?: boolean;
   readonly symbols: {
     readonly terminals: readonly TerminalPlan[];
     readonly fields: readonly {
@@ -145,7 +147,9 @@ export function compileGpuFrontendPlan(
   analyzed: AnalyzedGrammar,
   compilerPlan: GpuFrontendCompilerPlan,
   metadata: GpuFrontendMetadata,
-): GpuFrontendPlan | { readonly diagnostics: readonly Diagnostic[] } {
+): GpuFrontendPlan | IslandCheck | {
+  readonly diagnostics: readonly Diagnostic[];
+} {
   const diagnostics: Diagnostic[] = [];
   const ruleByName = new Map(analyzed.rules.map((rule) => [rule.name, rule]));
   const rootRule = ruleByName.get(metadata.root);
@@ -426,10 +430,12 @@ export function compileGpuFrontendPlan(
   if (metadata.throughput === "strict") {
     throughput = "strict";
   }
+  let denseBudget: number | undefined;
+  if (!compilerPlan.validateOnly) denseBudget = maxPlanBytes;
   const compiled = compileExecutionPlan(
     islands,
     islandStates,
-    maxPlanBytes,
+    denseBudget,
     boundaries,
     compilerPlan.symbols.terminals,
     capacity,
@@ -523,6 +529,16 @@ export function compileGpuFrontendPlan(
       )],
     };
   }
+  if (compilerPlan.validateOnly) {
+    const { rootLoop, longRegions } = execution;
+    return {
+      throughput,
+      rootIsland: plan.rootIsland,
+      islands,
+      boundaries,
+      execution: { rootLoop, longRegions },
+    };
+  }
   statistics.packedBytes = packedBytes;
   return plan;
 }
@@ -530,7 +546,7 @@ export function compileGpuFrontendPlan(
 function compileExecutionPlan(
   islands: readonly GpuIslandTransducerPlan[],
   rows: number,
-  maxPlanBytes: number,
+  denseBudget: number | undefined,
   boundaries: readonly GpuFrontendBoundaryPlan[],
   terminals: readonly TerminalPlan[],
   capacity: GpuFrontendCapacityPlan,
@@ -717,9 +733,10 @@ function compileExecutionPlan(
   const symbols = terminalSymbols + islands.length;
   const cells = rows * symbols;
   // Even three single-digit JSON arrays cost six bytes per cell, less
-  // three trailing commas. Count oversize plans exactly without allocating them.
+  // three trailing commas. Count validation and oversized plans exactly
+  // without allocating any of their dense transition arrays.
   let size = cells;
-  if (cells * 6 - 3 > maxPlanBytes) size = 0;
+  if (denseBudget === undefined || cells * 6 - 3 > denseBudget) size = 0;
   const targets = new Array<number>(size).fill(-1);
   const fields = new Array<number>(size).fill(-1);
   const kinds = new Array<number>(size).fill(0);

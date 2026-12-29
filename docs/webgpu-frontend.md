@@ -189,9 +189,10 @@ are complete profiles with different grammar shapes.
 
 Set `"throughput": "strict"` when the root has exactly one repeated island with
 an explicit structural boundary and that island is not self-nesting. Generation
-rejects the setting unless it can persist that root loop as an execution fact.
-The general profile remains available for roots such as Funcfuck's that do not
-have one repeated-island loop.
+requires a proven root loop. For the Wasm target, the entire root must be a
+repetition of one terminated region. See the [Wasm constraints](wasm.md). The
+general profile remains available for roots such as Funcfuck's that do not have
+one repeated-island loop.
 
 Strict deployments can set `limits.maxContractionRounds` below the default 33.
 Each omitted round removes one contraction dispatch and one reachability

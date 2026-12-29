@@ -5,6 +5,7 @@ import {
   compile,
   examplePlan,
   parseMetadata,
+  validateGrammar,
 } from "./helpers.ts";
 import {
   decodeCombinedWasmParserPlan,
@@ -92,6 +93,10 @@ Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit",
     "GPU_FRONTEND_PLAN_BYTE_LIMIT",
   );
   metadata.gpuFrontend.limits = { maxPlanBytes: 1 };
+  assertEquals(
+    JSON.stringify(validateGrammar(source, { metadata })),
+    JSON.stringify(compile(source, { metadata }).diagnostics),
+  );
   assertEquals(
     compile(source, { metadata }).diagnostics[0]?.message,
     `GPU frontend generated ${maxPlanBytes} plan bytes, exceeding the configured limit (1).`,

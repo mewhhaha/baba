@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Check strict island roots and terminators before emitting or loading a parser.
+  Reject unsupported prefixes, cardinalities and field bindings that previously
+  changed the accepted language or cursor shape. Count GPU plan bytes during
+  validation without allocating dense transition arrays.
 - Reject conflicting writers to one generated directory. Validate Tree-sitter
   grammar names and keep a single `source_file` rule so another declaration
   cannot replace the entry point.

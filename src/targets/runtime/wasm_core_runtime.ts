@@ -34,8 +34,8 @@ export interface WasmCoreIslandPlan {
   readonly rootField: number;
   readonly rootAcceptsEmpty: boolean;
   readonly terminalBySpec: readonly number[];
-  readonly transitions: readonly number[];
-  readonly transitionFields: readonly number[];
+  readonly transitions: Uint8Array;
+  readonly transitionFields: Int32Array;
 }
 
 export interface WasmCoreLexerSpecMetadata {
@@ -215,56 +215,6 @@ function buildCorePlan(
     alphabetRangeValues.push(range.start, range.end, range.classId);
   }
 
-  let islandStateCount = 0;
-  let islandValues: number[] | null = null;
-  const island = metadata.island;
-  if (island !== undefined) {
-    if (island.stateCount < 1 || island.stateCount > 7) {
-      throw new Error(
-        `Wasm core island plan has ${island.stateCount} states, expected 1..7.`,
-      );
-    }
-    if (island.terminalCount < 1) {
-      throw new Error(
-        `Wasm core island plan has ${island.terminalCount} terminals.`,
-      );
-    }
-    if (island.terminalBySpec.length !== metadata.specs.length) {
-      throw new Error(
-        `Wasm core island plan classifies ${island.terminalBySpec.length} lexer specs, expected ${metadata.specs.length}.`,
-      );
-    }
-    const transitionCount = island.stateCount * island.terminalCount;
-    if (island.transitions.length !== transitionCount) {
-      throw new Error(
-        `Wasm core island plan has ${island.transitions.length} transitions, expected ${transitionCount}.`,
-      );
-    }
-    if (island.transitionFields.length !== transitionCount) {
-      throw new Error(
-        `Wasm core island plan has ${island.transitionFields.length} transition fields, expected ${transitionCount}.`,
-      );
-    }
-    islandStateCount = island.stateCount;
-    let rootAcceptsEmpty = 0;
-    if (island.rootAcceptsEmpty) {
-      rootAcceptsEmpty = 1;
-    }
-    islandValues = [
-      island.terminalCount,
-      island.startState,
-      island.acceptingMask,
-      island.boundaryTerminal,
-      island.rootRuleId,
-      island.regionRuleId,
-      island.rootField,
-      rootAcceptsEmpty,
-      ...island.terminalBySpec,
-      ...island.transitions,
-      ...island.transitionFields,
-    ];
-  }
-
   if (dfa.start < 0 || dfa.start >= dfa.states.length) {
     throw new Error(
       `Wasm core plan DFA start state ${dfa.start} is outside [0, ${dfa.states.length}).`,
@@ -281,8 +231,8 @@ function buildCorePlan(
   const sparseOffset = cursor;
 
   // Section order in the header matches wire order, except the trailing island.
-  const sections: (readonly number[])[] = [];
-  function reserve(words: readonly number[]): number {
+  const sections: ArrayLike<number>[] = [];
+  function reserve(words: ArrayLike<number>): number {
     const offset = cursor;
     cursor += words.length * 4;
     sections.push(words);
@@ -293,7 +243,7 @@ function buildCorePlan(
     WASM_CORE_PLAN_FORMAT_VERSION,
     PARSER_PLAN_VERSION,
     dfa.states.length,
-    islandStateCount,
+    0, // Island state count
     PLAN_HEADER_BYTES,
     encodedAsciiOffset,
     reserve(transitionRows),
@@ -326,13 +276,55 @@ function buildCorePlan(
     alphabet.aboveAsciiRanges.length,
     reserve(alphabetRangeValues),
   ];
-  if (islandValues !== null) header[9] = reserve(islandValues);
+  const island = metadata.island;
+  if (island !== undefined) {
+    if (island.stateCount < 1 || island.stateCount > 7) {
+      throw new Error(
+        `Wasm core island plan has ${island.stateCount} states, expected 1..7.`,
+      );
+    }
+    if (island.terminalCount < 1) {
+      throw new Error(
+        `Wasm core island plan has ${island.terminalCount} terminals.`,
+      );
+    }
+    if (island.terminalBySpec.length !== metadata.specs.length) {
+      throw new Error(
+        `Wasm core island plan classifies ${island.terminalBySpec.length} lexer specs, expected ${metadata.specs.length}.`,
+      );
+    }
+    const transitionCount = island.stateCount * island.terminalCount;
+    if (island.transitions.length !== transitionCount) {
+      throw new Error(
+        `Wasm core island plan has ${island.transitions.length} transitions, expected ${transitionCount}.`,
+      );
+    }
+    if (island.transitionFields.length !== transitionCount) {
+      throw new Error(
+        `Wasm core island plan has ${island.transitionFields.length} transition fields, expected ${transitionCount}.`,
+      );
+    }
+    header[4] = island.stateCount;
+    header[9] = reserve([
+      island.terminalCount,
+      island.startState,
+      island.acceptingMask,
+      island.boundaryTerminal,
+      island.rootRuleId,
+      island.regionRuleId,
+      island.rootField,
+      Number(island.rootAcceptsEmpty),
+    ]);
+    reserve(island.terminalBySpec);
+    reserve(island.transitions);
+    reserve(island.transitionFields);
+  }
   header[13] = cursor;
 
   const bytes = new Uint8Array(cursor);
   const view = new DataView(bytes.buffer);
   cursor = 0;
-  function write(words: readonly number[]): void {
+  function write(words: ArrayLike<number>): void {
     for (let index = 0; index < words.length; index++) {
       view.setInt32(cursor, words[index], true);
       cursor += 4;

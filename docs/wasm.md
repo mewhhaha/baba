@@ -95,11 +95,21 @@ Asynchronous creation requires exactly one of `bytes`, `module`, or `url`, and
 exactly one of `plan` or `planUrl`.
 
 `parse`, `validate`, and parse/validate documents require `gpuFrontend` metadata
-with `throughput: "strict"`. The repeated root region must be terminated,
-terminal-only, start at dense state zero, and contain at most seven states.
-Unsupported strict plans fail generation with `WASM_ISLAND_*` diagnostics. Plans
-without strict metadata remain valid lexer bundles, but their parser operations
-throw an explicit unsupported-plan error.
+with `throughput: "strict"`. The Wasm core stores one root field, an empty-input
+flag and a single region automaton. The root must accept exactly zero or more
+regions or one or more regions. Keep its field binding consistent across
+occurrences. Both `module = items:item* ;` and `module = items:item+ ;` work. A
+required prefix or trailer, a minimum of two items, or different bindings for
+the first and later items produce `WASM_ISLAND_ROOT_SHAPE`.
+
+Every region alternative must consume its declared terminator exactly once as
+the last token. The engine starts a new region at each terminator. An optional,
+early or missing terminator produces `WASM_ISLAND_BOUNDARY_MISMATCH`. Regions
+must use only terminal transitions, start at dense state zero and have at most
+seven states.
+
+Without a strict profile the generated bundle supports lexing. Calling its
+parser operations raises an unsupported-plan error.
 
 ## ABI Descriptor
 
