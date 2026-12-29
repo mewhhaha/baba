@@ -1,6 +1,7 @@
 import {
   type CharRange,
   invertRanges,
+  MAX_CODE_POINT,
   normalizeRanges,
   type RegexAst,
 } from "./ast.ts";
@@ -81,11 +82,10 @@ class NfaBuilder {
       case "dot":
         return this.transition(dotRanges);
       case "class":
-        return this.transition(
-          ast.negated ? invertRanges(ast.ranges) : ast.ranges,
-        );
+        if (ast.negated) return this.transition(invertRanges(ast.ranges));
+        return this.transition(ast.ranges);
       case "sequence":
-        return this.sequence(ast.items.map((item) => this.build(item)));
+        return this.sequence(ast.items.length, (index) => ast.items[index]);
       case "choice":
         return this.choice(ast.options.map((option) => this.build(option)));
       case "repeat":
@@ -103,24 +103,36 @@ class NfaBuilder {
   private transition(ranges: readonly CharRange[]): Fragment {
     const start = this.state();
     const end = this.state();
-    this.states[start].transitions.push({
-      ranges: normalizeRanges(ranges),
-      target: end,
-    });
+    // Parsed classes and literals are already normalized. Also accept
+    // manually assembled ASTs with unsorted, adjacent or invalid ranges.
+    let previous = -2;
+    for (const range of ranges) {
+      if (
+        range.start < 0 || range.start <= previous + 1 ||
+        range.start > range.end ||
+        range.end > MAX_CODE_POINT
+      ) {
+        ranges = normalizeRanges(ranges);
+        break;
+      }
+      previous = range.end;
+    }
+    this.states[start].transitions.push({ ranges, target: end });
     return { start, end };
   }
 
-  private sequence(fragments: readonly Fragment[]): Fragment {
-    if (fragments.length === 0) return this.empty();
-    for (let index = 0; index < fragments.length - 1; index++) {
-      this.states[fragments[index].end].epsilon.push(
-        fragments[index + 1].start,
-      );
+  private sequence(
+    length: number,
+    item: (index: number) => RegexAst,
+  ): Fragment {
+    if (length <= 0) return this.empty();
+    const result = this.build(item(0));
+    for (let i = 1; i < length; i++) {
+      const next = this.build(item(i));
+      this.states[result.end].epsilon.push(next.start);
+      result.end = next.end;
     }
-    return {
-      start: fragments[0].start,
-      end: fragments[fragments.length - 1].end,
-    };
+    return result;
   }
 
   private choice(fragments: readonly Fragment[]): Fragment {
@@ -139,7 +151,8 @@ class NfaBuilder {
     max: number | null,
   ): Fragment {
     const repeatLimit = this.limits.boundedRepeatLimit;
-    const finiteExpansion = max ?? min;
+    let finiteExpansion = min;
+    if (max !== null) finiteExpansion = max;
     if (repeatLimit !== undefined && finiteExpansion > repeatLimit) {
       throw new RegexResourceLimitError(
         "REGEX_REPEAT_EXPANSION_LIMIT",
@@ -147,11 +160,7 @@ class NfaBuilder {
         repeatLimit,
       );
     }
-    const required: Fragment[] = [];
-    for (let index = 0; index < min; index++) {
-      required.push(this.build(expression));
-    }
-    const requiredFragment = this.sequence(required);
+    const requiredFragment = this.sequence(min, () => expression);
     if (max === min) return requiredFragment;
 
     const start = this.state();

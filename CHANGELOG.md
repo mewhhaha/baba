@@ -4,6 +4,8 @@
 
 - Add `createCompiler()` to reuse a clean Wasm lexer across rule edits and
   validation. Parse contextual token patterns once.
+- Build lexer states from active transition ranges. Refine only predecessors
+  affected by a partition split, reducing work on long shared token suffixes.
 - Speed up grammar parsing, lexer minimization, cursor type generation, rule
   analysis and batched edits. Keep the portable LR reference planner out of the
   package.
