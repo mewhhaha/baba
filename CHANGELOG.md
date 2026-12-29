@@ -10,8 +10,9 @@
 - Enforce compiler limits consistently. Keep errors visible when diagnostics are
   capped and return structured CLI file errors.
 - Skip unchanged generated files and refuse unsafe paths or modified output.
-- Release unused incremental documents and preserve Unicode across edits.
-  Regenerate parser artifacts together to refresh the runtime identity.
+- Release unused incremental documents and preserve Unicode across edits. Upload
+  only the affected range and required lookahead for local edits. Regenerate
+  parser artifacts together to refresh the runtime identity.
 
 ## 9.0.8
 

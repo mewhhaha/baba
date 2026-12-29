@@ -1,8 +1,9 @@
+import type { GeneratedBundle } from "../src/mod.ts";
 import {
   assert,
   assertEquals,
   assertThrowsIncludes,
-  compile,
+  generate,
   parseMetadata,
 } from "./helpers.ts";
 import {
@@ -14,20 +15,22 @@ const fixture = new URL(
   "../fixtures/perf/wasm/island-statements/",
   import.meta.url,
 );
-const { bundle } = compile(
+
+function wasmAssets({ files }: GeneratedBundle) {
+  const wasm = files.find((file) => file.path === "wasm/parser.wasm");
+  const plan = files.find((file) => file.path === "wasm/parser.plan");
+  assert(wasm?.encoding === "binary" && plan?.encoding === "binary");
+  return { bytes: wasm.content, plan: plan.content };
+}
+
+const options = wasmAssets(generate(
   await Deno.readTextFile(new URL("grammar.baba", fixture)),
   {
-    targets: ["wasm"],
     metadata: parseMetadata(
       await Deno.readTextFile(new URL("baba.json", fixture)),
     ),
   },
-);
-assert(bundle);
-const wasm = bundle.files.find((file) => file.path === "wasm/parser.wasm");
-const plan = bundle.files.find((file) => file.path === "wasm/parser.plan");
-assert(wasm?.encoding === "binary" && plan?.encoding === "binary");
-const options = { bytes: wasm.content, plan: plan.content };
+));
 const statement = "let value = other;";
 
 Deno.test("Wasm action limits retain positive safe integer semantics across the i32 boundary", () => {
@@ -107,6 +110,82 @@ Deno.test("Wasm edits forming a surrogate pair relex the original high surrogate
         JSON.stringify(parser.lex("😀").diagnostics),
       );
     }
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("incremental Wasm widens past long tokens, split surrogates and guard dependencies", () => {
+  const parser = createParser(wasmAssets(generate(`
+    contextual MARK = /x(?=a+😀b)/;
+    contextual MISS = /y(?!a+😀b)/;
+    token WORD = /a+😀[bc]/;
+    module = ((MARK | MISS) WORD)*;
+  `)));
+  try {
+    for (const count of [63, 64, 4096]) {
+      const word = "a".repeat(count) + "😀b";
+      const document = parser.createDocument("!" + word + "x" + word, {
+        goal: "lex",
+      });
+      const update = document.applyEdits([{
+        start: 0,
+        oldEnd: 1,
+        newText: "x",
+      }]);
+      assertEquals(update.lexer.relexedRange.end, 1 + word.length);
+      assertEquals(document.lex().diagnostics.length, 0);
+      const mark = document.lex().tokenTape.token(0);
+      assert(mark?.type === "named");
+      assertEquals(mark.kind, "MARK");
+      assertEquals(update.lexer.reusedTokens, 3);
+
+      for (
+        const edit of [
+          { start: 0, oldEnd: 1, newText: "y" },
+          { start: word.length, oldEnd: word.length + 1, newText: "c" },
+          { start: 1, oldEnd: 2, newText: "aa" },
+        ]
+      ) {
+        const { lexer } = document.applyEdits([edit]);
+        assertEquals(lexer.relexedRange.start, 0);
+        const fresh = parser.lex(document.snapshot.text());
+        const actual = document.lex();
+        assertEquals(
+          JSON.stringify(actual.diagnostics),
+          JSON.stringify(fresh.diagnostics),
+        );
+        assertEquals(actual.tokenTape.length, fresh.tokenTape.length);
+        for (let i = 0; i < fresh.tokenTape.length; i++) {
+          assertEquals(
+            JSON.stringify(actual.tokenTape.token(i)),
+            JSON.stringify(fresh.tokenTape.token(i)),
+          );
+        }
+      }
+      const miss = document.lex().tokenTape.token(0);
+      assert(miss?.type === "named");
+      assertEquals(miss.kind, "MISS");
+      document.dispose();
+    }
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("partial source uploads and external records invalidate the previous full source", () => {
+  const parser = createParser(options);
+  try {
+    const source = statement.repeat(128);
+    const doc = parser.createDocument(source, { goal: "parse" });
+    assert(parser.validate(source).ok);
+    doc.applyEdits([{ start: 4, oldEnd: 9, newText: "replacement" }]);
+    assert(doc.parse().ok);
+    assertEquals(parser.lex(source).tokenTape.token(2)?.text, "value");
+    assert(parser.parseRecords("", new Int32Array()).ok);
+    assert(parser.validate(source).ok);
+    assertEquals(doc.snapshot.slice(4, 15), "replacement");
+    doc.dispose();
   } finally {
     parser.dispose();
   }

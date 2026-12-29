@@ -497,11 +497,6 @@ interface ExternalWasmSession {
   source: string | ExternalSourceSnapshot | undefined;
 }
 
-interface ExternalWasmSourceUpdate {
-  readonly previousSource: ExternalSourceSnapshot;
-  readonly edits: readonly TextEdit[];
-}
-
 export const wasmTargetKind = WASM_TARGET_KIND;
 export const wasmAbiVersion = WASM_ABI_VERSION;
 export const wasmSemanticsVersion = RUNTIME_IMPLEMENTATION_METADATA.version;
@@ -1522,7 +1517,8 @@ class ExternalSourceSnapshot implements SourceSnapshot {
     sourcePtr: number,
     cache: ExternalWasmSession,
     source: string | ExternalSourceSnapshot,
-    update?: ExternalWasmSourceUpdate,
+    start = 0,
+    end = source.length,
   ): DataView {
     const view = new DataView(memory.buffer);
     const resident = cache.source;
@@ -1535,61 +1531,13 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       cache.source = source;
       return view;
     }
-    if (
-      update === undefined ||
-      (resident !== update.previousSource &&
-        (typeof resident !== "string" ||
-          resident !== update.previousSource.materialized))
-    ) {
-      if (typeof source === "string") {
-        writeExternalWasmSourceRange(view, sourcePtr, source, 0, source.length);
-      } else {
-        source.writeToWasm(view, sourcePtr, 0, source.length);
-      }
-      cache.source = source;
-      return view;
-    }
-    const firstEdit = update.edits[0];
-    const finalEdit = update.edits[update.edits.length - 1];
-    if (firstEdit === undefined || finalEdit === undefined) {
-      throw new Error("Incremental Wasm source update has no edits.");
-    }
-    let preservesLength = true;
-    for (const edit of update.edits) {
-      if (edit.newText.length !== edit.oldEnd - edit.start) {
-        preservesLength = false;
-        break;
-      }
-    }
-    if (preservesLength) {
-      for (const edit of update.edits) {
-        writeExternalWasmSourceRange(
-          view,
-          sourcePtr + edit.start * WASM_UTF16_UNIT_BYTES,
-          edit.newText,
-          0,
-          edit.newText.length,
-        );
-      }
-      cache.source = source;
-      return view;
-    }
-    const oldSuffixStart = finalEdit.oldEnd;
-    const newSuffixStart = oldSuffixStart +
-      source.length -
-      update.previousSource.length;
-    const bytes = new Uint8Array(memory.buffer);
-    bytes.copyWithin(
-      sourcePtr + newSuffixStart * WASM_UTF16_UNIT_BYTES,
-      sourcePtr + oldSuffixStart * WASM_UTF16_UNIT_BYTES,
-      sourcePtr + update.previousSource.length * WASM_UTF16_UNIT_BYTES,
-    );
-    if (typeof source !== "string") {
-      source.writeToWasm(view, sourcePtr, firstEdit.start, newSuffixStart);
+    cache.source = undefined;
+    if (typeof source === "string") {
+      writeExternalWasmSourceRange(view, sourcePtr, source, start, end);
     } else {
-      throw new Error("Incremental Wasm source update requires a snapshot.");
+      source.writeToWasm(view, sourcePtr, start, end);
     }
-    cache.source = source;
+    if (start === 0 && end === source.length) cache.source = source;
     return view;
   }
 
@@ -2472,10 +2420,6 @@ function externalIncrementalRelex(
   let createdCount = 0;
   let cursor = relexStart;
   let oldSuffixTokenStart = previous.count;
-  let sourceUpdate: ExternalWasmSourceUpdate | undefined = {
-    previousSource,
-    edits,
-  };
   while (cursor < source.length) {
     let minimumEnd = newSuffixStart;
     if (minimumEnd <= cursor) {
@@ -2488,12 +2432,10 @@ function externalIncrementalRelex(
       wasm,
       planByteLength,
       sourceCache,
-      sourceUpdate,
       source,
       cursor,
       minimumEnd,
     );
-    sourceUpdate = undefined;
     if (lexed.count === 0) {
       cursor = source.length;
     } else {
@@ -2857,7 +2799,6 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       wasm,
       planByteLength,
       sourceCache,
-      undefined,
       this.#snapshot,
       0,
       source.length,
@@ -3419,52 +3360,25 @@ function lexExternalIncrementalRecords(
   wasm: ExternalParserWasmExports,
   planByteLength: number,
   sourceCache: ExternalWasmSession,
-  sourceUpdate: ExternalWasmSourceUpdate | undefined,
   source: ExternalSourceSnapshot,
   start: number,
   minimumEnd: number,
 ): ExternalIncrementalLexState {
-  let maxRecords = source.length - start;
-  if (maxRecords < 1) {
-    maxRecords = 1;
-  }
   const sourcePtr = align(planByteLength, 8);
-  const sourceByteLength = source.length * WASM_UTF16_UNIT_BYTES;
-  const tokenPtr = align(sourcePtr + sourceByteLength, WASM_I32_BYTES);
+  const tokenPtr = align(
+    sourcePtr + source.length * WASM_UTF16_UNIT_BYTES,
+    WASM_I32_BYTES,
+  );
   const recordBytes = WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES;
-  const memoPtr = align(tokenPtr + maxRecords * recordBytes, WASM_I32_BYTES);
+  // The lexer only reads forward. Keep absolute offsets, but upload just the
+  // changed range and a little lookahead. A token or guard touching this
+  // provisional EOF has to be retried, even when its accepted end is earlier.
+  let end = Math.min(source.length, minimumEnd + 64);
   let memoCapacity = 0;
-  let requiredBytes = memoPtr;
-  if (!externalWasmCapacityFits(requiredBytes)) {
-    throw new RangeError(
-      externalOversizedInputMessage(
-        source.length,
-        requiredBytes,
-        externalOversizedSplitRemedy,
-      ),
-    );
-  }
-  ensureExternalWasmCapacity(wasm.memory, requiredBytes);
-  let view = ExternalSourceSnapshot.writeResidentSource(
-    wasm.memory,
-    sourcePtr,
-    sourceCache,
-    source,
-    sourceUpdate,
-  );
-  let count = wasm.lex_incremental(
-    sourcePtr,
-    source.length,
-    start,
-    minimumEnd,
-    tokenPtr,
-    maxRecords,
-    memoPtr,
-    memoCapacity,
-  );
-  if (count === -2) {
-    memoCapacity = externalLexMemoCapacity(wasm, source.length);
-    requiredBytes = memoPtr + memoCapacity * WASM_I32_BYTES;
+  while (true) {
+    const maxRecords = Math.max(1, end - start);
+    const memoPtr = tokenPtr + maxRecords * recordBytes;
+    const requiredBytes = memoPtr + memoCapacity * WASM_I32_BYTES;
     if (!externalWasmCapacityFits(requiredBytes)) {
       throw new RangeError(
         externalOversizedInputMessage(
@@ -3475,9 +3389,17 @@ function lexExternalIncrementalRecords(
       );
     }
     ensureExternalWasmCapacity(wasm.memory, requiredBytes);
-    count = wasm.lex_incremental(
+    const view = ExternalSourceSnapshot.writeResidentSource(
+      wasm.memory,
       sourcePtr,
-      source.length,
+      sourceCache,
+      source,
+      start,
+      end,
+    );
+    const count = wasm.lex_incremental(
+      sourcePtr,
+      end,
       start,
       minimumEnd,
       tokenPtr,
@@ -3485,14 +3407,31 @@ function lexExternalIncrementalRecords(
       memoPtr,
       memoCapacity,
     );
-    view = new DataView(wasm.memory.buffer);
-  }
-  if (count < 0 || count > maxRecords) {
-    throw new Error(
-      `Wasm incremental lexer returned token count ${count} for capacity ${maxRecords}.`,
+    if (count === -2 && memoCapacity === 0) {
+      // Memoized failure dependencies cover the rest of the source.
+      if (end < source.length) {
+        end = source.length;
+        continue;
+      }
+      memoCapacity = externalLexMemoCapacity(wasm, end);
+      if (memoCapacity > 0) continue;
+    }
+    if (count < 0 || count > maxRecords) {
+      throw new Error(
+        `Wasm incremental lexer returned token count ${count} for capacity ${maxRecords}.`,
+      );
+    }
+    const result = ExternalIncrementalLexState.fromWasmRecords(
+      view,
+      tokenPtr,
+      count,
     );
+    if (
+      end === source.length ||
+      !result.chunks.some((chunk) => chunk.maxDependencyEnd >= end)
+    ) return result;
+    end = Math.min(source.length, end + (end - start));
   }
-  return ExternalIncrementalLexState.fromWasmRecords(view, tokenPtr, count);
 }
 
 interface ExternalWasmIslandRecords {
@@ -3775,13 +3714,10 @@ function prepareExternalWasmRecords(
     return { ok: false, requiredBytes: tokenEnd };
   }
   ensureExternalWasmCapacity(wasm.memory, tokenEnd);
-  ExternalSourceSnapshot.writeResidentSource(
-    wasm.memory,
-    sourcePtr,
-    sourceCache,
-    source,
-  );
   if (externalRecords !== undefined) {
+    // The parser consumes records and source length only. The record arena
+    // can overlap the end of a previously cached, longer source.
+    if (sourceCache.source !== source) sourceCache.source = undefined;
     let rawTokenCount: number;
     if (externalRecords instanceof Int32Array) {
       rawTokenCount = externalRecords.length / WASM_TOKEN_RECORD_I32_COUNT;
@@ -3810,6 +3746,12 @@ function prepareExternalWasmRecords(
       },
     };
   }
+  ExternalSourceSnapshot.writeResidentSource(
+    wasm.memory,
+    sourcePtr,
+    sourceCache,
+    source,
+  );
   let memoCapacity = 0;
   const memoPtr = align(tokenEnd, WASM_I32_BYTES);
   let rawTokenCount = wasm.lex_all(

@@ -392,12 +392,16 @@ unchanged; the host loader source grows by 11.2 KB.
 
 ## Incremental Source Pieces
 
-Incremental Wasm documents keep edited source in immutable pieces instead of
-joining a full string for every update. The resident-source cache identifies
-snapshots directly. Equal-length edits upload only replacement UTF-16 units;
-length-changing edits move the existing suffix and upload the changed range.
-Calls that invalidate the cache upload pieces directly, preserving surrogate
-pairs and isolated surrogate units.
+Incremental Wasm documents store edited source in immutable pieces. The lexer
+uploads the range from the first affected token through the last edit plus 64
+UTF-16 units of lookahead. When a token or a guard reaches that boundary, the
+runtime doubles the range and tries again until it has all dependencies or
+reaches the true end of input. The offsets remain absolute, including across
+surrogate pairs. Length changes leave the unchanged suffix in the snapshot.
+
+Only complete uploads can satisfy a later full-source request. Parsing supplied
+records uses their offsets and the source length directly. The runtime can reuse
+the immutable document's records without uploading the text again.
 
 `snapshot.slice()` caches a selected piece and lazily indexes piece starts for
 other ranges. Local token reads avoid a document-size copy. `snapshot.text()`
@@ -429,11 +433,11 @@ statement count (p25 / median milliseconds):
 | Parse, rename/restore, varied    | 1.976 / 2.440 | 0.128 / 0.153 |
 
 Renames replace `value` with `alias` and restore it, preserving token kinds,
-indices, and lengths. They avoid both full-string work and suffix movement.
-Whitespace updates still move a document-size suffix in Wasm. Source-piece
-maintenance depends on fragment count, and token reuse visits chunk descriptors;
-these results do not establish constant-time edits. V8 string flattening and
-garbage collection affect before/after ratios across runs.
+indices, and lengths. They avoid both full-string work and suffix movement. The
+original whitespace measurements include the cost of shifting the suffix in
+Wasm. Source-piece maintenance depends on fragment count, and token reuse visits
+chunk descriptors. These results do not establish constant-time edits. V8 string
+flattening and garbage collection affect before/after ratios across runs.
 
 When callers also request the final full text, the 524,305-unit benchmark still
 improves median parsing from 0.220 to 0.051 ms, preserved-trivia parsing from
@@ -607,11 +611,10 @@ the timer; parser action limits are 4,000,000. Medians are milliseconds:
 | 4,194,307    | Discard  | 9.756  | 0.346 | 28×     |
 | 4,194,307    | Preserve | 11.389 | 0.466 | 24×     |
 
-Length-changing edits still move the Wasm source suffix, and source pieces and
-token chunks still require descriptor maintenance. These are not constant-time
-updates. Garbage collection and host load affect tails, particularly at 4 MiB.
-Equal-length local reads retain their previous gain and show no consistent new
-improvement.
+The measurements in this table include moving the source suffix. Source pieces
+and token chunks still require descriptor maintenance. Garbage collection and
+host load affect tails, particularly at 4 MiB. Equal-length local reads retain
+their previous gain and show no consistent new improvement.
 
 Full edit-plus-traversal controls over 77,824 units measure 3.073 to 3.127 ms
 for changed-length renames and 3.093 to 3.148 ms for equal-length renames, both
@@ -655,13 +658,13 @@ length-changing renames use `value`/`renamed`. Medians are milliseconds:
 | 4,194,307    | Last   | Equal       | Preserve | 0.589  | 0.027 | 22×     |
 | 4,194,307    | Last   | Changed     | Discard  | 0.698  | 0.130 | 5×      |
 
-Changed-length edits still move the Wasm source suffix. First-child reads retain
-the previous local-coordinate benefit. Full edit-plus-traversal controls over
-77,824 units measure 3.033 to 3.058 ms for changed-length renames and 2.978 to
-2.959 ms for equal-length renames, within 1%. Separate 12-warmup, 50-sample
-token controls measure cached full-tree text and field passes at 0.756 to 0.699
-ms over 77,824 units and 7.592 to 5.725 ms over 524,305 units, about 8% and 25%
-faster. Fresh first-text passes show no consistent gain; parse-only times vary
+These measurements predate bounded source uploads. First-child reads retain the
+previous local-coordinate benefit. Full edit-plus-traversal controls over 77,824
+units measure 3.033 to 3.058 ms for changed-length renames and 2.978 to 2.959 ms
+for equal-length renames, within 1%. Separate 12-warmup, 50-sample token
+controls measure cached full-tree text and field passes at 0.756 to 0.699 ms
+over 77,824 units and 7.592 to 5.725 ms over 524,305 units, about 8% and 25%
+faster. Fresh first-text passes show no consistent gain. Parse-only times vary
 within 4%. Timings depend on V8 optimization, garbage collection, and host load.
 
 Tests check child ordering, field aliases, bounds, reverse and arbitrary reads,
