@@ -142,19 +142,88 @@ interface RuntimeDfaAnalysis {
   >;
 }
 
+type LexerTables = Pick<RuntimeLexerPlan, "dfa" | "lexer" | "analysisStats">;
+
+export interface RuntimeLexerCache {
+  entry?: { key: readonly unknown[]; tables: LexerTables };
+}
+
+// Only primitive values are retained. The complete pattern source includes
+// contextual assertions. Rule and span data must always come from this revision.
+function lexerKey(
+  analyzed: AnalyzedGrammar,
+  options: RuntimeParserPlanningOptions,
+) {
+  const key: unknown[] = [analyzed.tokens.length];
+  for (const [name] of runtimeLimits) key.push(options[name]);
+  for (const token of analyzed.tokens) {
+    key.push(
+      token.id,
+      token.name,
+      token.kind,
+      token.patternSource,
+      token.priority,
+      token.declarationOrder,
+      analyzed.reachableTokens.has(token.id),
+    );
+  }
+  for (const literal of analyzed.literals) {
+    key.push(
+      literal.id,
+      literal.value,
+      literal.sourceOrder,
+      analyzed.reachableLiterals.has(literal.id),
+    );
+  }
+  return key;
+}
+
 /** Only the portable target supplies parser states for contextual overlap analysis. */
 export function planRuntimeLexer<T extends { lr: ParserContext }>(
   analyzed: AnalyzedGrammar,
   options: RuntimeParserPlanningOptions = {},
-  observe?: RuntimePlanningObserver,
-  config = WASM_RUNTIME_TARGET_CONFIG,
-  buildParser?: (terminals: RuntimeTerminals) => T,
+  { observe, config = WASM_RUNTIME_TARGET_CONFIG, buildParser, cache }: {
+    observe?: RuntimePlanningObserver;
+    config?: RuntimeParserTargetConfig;
+    buildParser?: (terminals: RuntimeTerminals) => T;
+    cache?: RuntimeLexerCache;
+  } = {},
 ): (RuntimeLexerPlan & { parser: T | undefined }) | {
   diagnostics: readonly Diagnostic[];
 } {
   const optionDiagnostics = runtimeOptionsDiagnostics(options, config);
   if (optionDiagnostics.some(isError)) {
     return { diagnostics: capDiagnostics(optionDiagnostics, options, config) };
+  }
+  let key;
+  if (cache && !buildParser) {
+    key = lexerKey(analyzed, options);
+    const previous = cache.entry;
+    if (
+      previous && key.length === previous.key.length &&
+      key.every((part, i) => part === previous.key[i])
+    ) {
+      const { terminals, diagnostics } = collectRuntimeTerminals(analyzed);
+      if (diagnostics.length) {
+        return {
+          diagnostics: capDiagnostics(
+            diagnostics.map((d) => retargetRuntimeDiagnostic(d, config)),
+            options,
+            config,
+          ),
+        };
+      }
+      const schemas = collectRuleFieldSchemas(analyzed);
+      return {
+        ...previous.tables,
+        analyzed,
+        terminals,
+        schemas,
+        fields: collectRuntimeFieldSymbols(schemas),
+        parser: undefined,
+        diagnostics,
+      };
+    }
   }
   const regexLimits = runtimeRegexLimits(options);
   let stageStarted = 0;
@@ -278,14 +347,9 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   if (diagnostics !== cappedDiagnostics) {
     diagnosticsSuppressed = diagnostics.length - cappedDiagnostics.length + 1;
   }
-  return {
-    analyzed,
-    terminals: terminalIndex.terminals,
-    schemas,
-    parser,
+  const tables = {
     dfa: dfaAnalysis.dfa,
     lexer,
-    fields,
     analysisStats: {
       ...regexAnalysis.stats,
       ...dfaAnalysis.stats,
@@ -297,6 +361,17 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
       diagnosticsEmitted: cappedDiagnostics.length,
       diagnosticsSuppressed,
     },
+  };
+  if (cache && key !== undefined && diagnostics.length === 0) {
+    cache.entry = { key, tables };
+  }
+  return {
+    analyzed,
+    terminals: terminalIndex.terminals,
+    schemas,
+    parser,
+    ...tables,
+    fields,
     diagnostics: cappedDiagnostics,
   };
 }

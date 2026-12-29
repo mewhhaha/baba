@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertThrowsIncludes } from "./helpers.ts";
+import {
+  assert,
+  assertEquals,
+  assertThrowsIncludes,
+  validateGrammar,
+} from "./helpers.ts";
 import {
   buildDfa,
   computeDfaAlphabet,
@@ -7,7 +12,7 @@ import {
 import { dfaIntersectionWitness } from "../src/compiler/regex/intersect.ts";
 import { buildRegexNfa } from "../src/compiler/regex/nfa.ts";
 import { RegexResourceLimitError } from "../src/compiler/regex/limits.ts";
-import { regexCanMatchEmpty } from "../src/compiler/regex/nullable.ts";
+import { isRegexNullable } from "../src/compiler/regex/ast.ts";
 import { parseContextualRegex } from "../src/compiler/regex/contextual.ts";
 import { parsePortableRegex } from "../src/compiler/regex/parser.ts";
 
@@ -39,10 +44,23 @@ Deno.test("contextual regex parser rejects lookahead inside consumed text", () =
   );
 });
 
+Deno.test("contextual guards do not make an empty token consume text", () => {
+  const [diagnostic] = validateGrammar(
+    'contextual ID = /[a-z]*(?=;)/ ; main = ID ";" ;',
+  );
+  assertEquals(diagnostic.code, "INVALID_TOKEN_REGEX");
+  assertEquals(
+    diagnostic.message,
+    "Invalid regex for token 'ID': must not match empty text",
+  );
+  assertEquals(diagnostic.span?.start, 16);
+  assertEquals(diagnostic.span?.end, 29);
+});
+
 Deno.test("regex nullable analysis uses the shared AST", () => {
-  assertEquals(regexCanMatchEmpty(parsePortableRegex("a?")), true);
-  assertEquals(regexCanMatchEmpty(parsePortableRegex("(a|)")), true);
-  assertEquals(regexCanMatchEmpty(parsePortableRegex("a+")), false);
+  assertEquals(isRegexNullable(parsePortableRegex("a?")), true);
+  assertEquals(isRegexNullable(parsePortableRegex("(a|)")), true);
+  assertEquals(isRegexNullable(parsePortableRegex("a+")), false);
 });
 
 Deno.test("portable regex parser supports Unicode letter and number properties", () => {

@@ -280,29 +280,36 @@ export function planPortableRuntime(
   options: RuntimeParserPlanningOptions = {},
   observe?: RuntimePlanningObserver,
 ) {
-  const runtime = planRuntimeLexer(analyzed, options, observe, {
-    backend: "portable",
-    codePrefix: "PORTABLE",
-    label: "portable runtime",
-  }, (table) => {
-    let start = 0;
-    if (observe) start = performance.now();
-    const bnf = lowerToBnf(analyzed, table);
-    if (observe) {
-      observe({ stage: "bnf-lowering", durationMs: performance.now() - start });
-      start = performance.now();
-    }
-    const { parserStateLimit: stateLimit = 20_000 } = options;
-    const lr = buildCanonicalLr1Table(bnf, {
-      stateLimit,
-      itemLimit: options.parserItemLimit,
-      closureWorkLimit: options.lrClosureWorkLimit,
-      tableEntryLimit: options.parserTableEntryLimit,
-    });
-    if (observe) {
-      observe({ stage: "lr-table", durationMs: performance.now() - start });
-    }
-    return { bnf, lr };
+  const runtime = planRuntimeLexer(analyzed, options, {
+    observe,
+    config: {
+      backend: "portable",
+      codePrefix: "PORTABLE",
+      label: "portable runtime",
+    },
+    buildParser(table) {
+      let start = 0;
+      if (observe) start = performance.now();
+      const bnf = lowerToBnf(analyzed, table);
+      if (observe) {
+        observe({
+          stage: "bnf-lowering",
+          durationMs: performance.now() - start,
+        });
+        start = performance.now();
+      }
+      const { parserStateLimit: stateLimit = 20_000 } = options;
+      const lr = buildCanonicalLr1Table(bnf, {
+        stateLimit,
+        itemLimit: options.parserItemLimit,
+        closureWorkLimit: options.lrClosureWorkLimit,
+        tableEntryLimit: options.parserTableEntryLimit,
+      });
+      if (observe) {
+        observe({ stage: "lr-table", durationMs: performance.now() - start });
+      }
+      return { bnf, lr };
+    },
   });
   if (!("lexer" in runtime)) return runtime;
   if (!runtime.parser) {

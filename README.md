@@ -127,6 +127,23 @@ that parsed document and returns diagnostics instead of throwing.
 `validateGrammar()` accepts either input and returns only diagnostics.
 `generate()` throws a `BabaError` when diagnostics contain an error.
 
+For a watch process or editor, create one compiler per grammar. Its methods
+accept the same inputs as the standalone functions. It retains one
+diagnostic-free Wasm lexer plan and reuses it when token definitions, literals,
+reachability and planning limits match. Each call checks the current rules and
+metadata and returns fresh diagnostics and files. Call `clear()` to free the
+plan when closing a project.
+
+```ts
+import { createCompiler } from "@mewhhaha/baba";
+
+const compiler = createCompiler();
+const source = 'token ID = /[a-z]+/ ; main = name:ID ";" ;';
+const first = compiler.compile(source);
+const renamed = compiler.compile(source.replace("name:", "label:"));
+compiler.clear();
+```
+
 ## Editor Queries
 
 Baba emits Tree-sitter query fragments next to the Wasm parser bundle so editor

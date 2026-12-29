@@ -10,7 +10,6 @@ import type {
 import {
   analyzeRuntimeRules,
   DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT,
-  parseTokenRegex,
 } from "./analyzed_grammar.ts";
 import { analyzeGrammar } from "./grammar_analysis.ts";
 import type {
@@ -28,6 +27,8 @@ import type {
   ResolvedReference,
   RuleId,
 } from "./ir.ts";
+import { isRegexNullable, type RegexAst } from "./regex/ast.ts";
+import { parsePortableRegex } from "./regex/parser.ts";
 import { parseContextualRegex } from "./regex/contextual.ts";
 import {
   type RegexCompilerLimits,
@@ -102,58 +103,51 @@ function convertToken(
   token: AnalyzedSourceGrammarToken,
 ): AnalyzedToken {
   const patternSource = terminalPatternSource(token.pattern);
-  let consumedPatternSource = patternSource;
+  let pattern: RegexAst;
   let trailingContext;
-  let contextualPatternFailed = false;
-  if (token.kind === "contextual" && token.pattern.kind === "regex") {
-    try {
-      const contextual = parseContextualRegex(
+  let nullable: boolean;
+  try {
+    if (token.kind === "contextual" && token.pattern.kind === "regex") {
+      ({ pattern, trailingContext } = parseContextualRegex(
         patternSource,
         context.regexLimits,
-      );
-      trailingContext = contextual.trailingContext;
-      consumedPatternSource = contextual.patternSource;
-    } catch (error) {
-      let code = "INVALID_TOKEN_REGEX";
-      if (error instanceof RegexResourceLimitError) {
-        code = `PORTABLE_${error.code}`;
-      }
-      let message = String(error);
-      if (error instanceof Error) {
-        message = error.message;
-      }
+      ));
+    } else {
+      pattern = parsePortableRegex(patternSource, context.regexLimits);
+    }
+    nullable = isRegexNullable(pattern);
+    if (nullable) {
       context.diagnostics.push({
-        code,
+        code: "INVALID_TOKEN_REGEX",
         severity: "error",
-        message: `Invalid regex for token '${token.name}': ${message}`,
+        message:
+          `Invalid regex for token '${token.name}': must not match empty text`,
         span: token.pattern.span,
       });
-      contextualPatternFailed = true;
     }
+  } catch (error) {
+    let code = "INVALID_TOKEN_REGEX";
+    if (error instanceof RegexResourceLimitError) {
+      code = `PORTABLE_${error.code}`;
+    }
+    let message = String(error);
+    if (error instanceof Error) message = error.message;
+    context.diagnostics.push({
+      code,
+      severity: "error",
+      message: `Invalid regex for token '${token.name}': ${message}`,
+      span: token.pattern.span,
+    });
+    pattern = { kind: "empty" };
+    nullable = true;
   }
-  let regex: ReturnType<typeof parseTokenRegex>;
-  if (contextualPatternFailed) {
-    regex = {
-      pattern: { kind: "empty" },
-      nullable: true,
-      diagnostics: [],
-    };
-  } else {
-    regex = parseTokenRegex(
-      consumedPatternSource,
-      token.name,
-      token.pattern.span,
-      context.regexLimits,
-    );
-  }
-  context.diagnostics.push(...regex.diagnostics);
   return {
     id: token.id,
     name: token.name,
     kind: token.kind,
     patternSource,
-    pattern: regex.pattern,
-    nullable: regex.nullable,
+    pattern,
+    nullable,
     priority: token.priority,
     declarationOrder: token.id,
     trailingContext,

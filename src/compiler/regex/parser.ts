@@ -18,14 +18,12 @@ export class RegexSyntaxError extends Error {
   }
 }
 
-let parsePortableRegexInvocationCountForTesting = 0;
 const unicodePropertyRangeCache = new Map<string, readonly CharRange[]>();
 
 export function parsePortableRegex(
   pattern: string,
   limits: RegexCompilerLimits = {},
 ): RegexAst {
-  parsePortableRegexInvocationCountForTesting++;
   const sourceLimit = limits.sourceLengthLimit;
   if (sourceLimit !== undefined && pattern.length > sourceLimit) {
     throw new RegexResourceLimitError(
@@ -41,14 +39,6 @@ export function parsePortableRegex(
   }
   if (limits.astNodeLimit !== undefined) enforceRegexAstNodeLimit(ast, limits);
   return ast;
-}
-
-export function resetParsePortableRegexInvocationCountForTesting(): void {
-  parsePortableRegexInvocationCountForTesting = 0;
-}
-
-export function getParsePortableRegexInvocationCountForTesting(): number {
-  return parsePortableRegexInvocationCountForTesting;
 }
 
 class RegexParser {

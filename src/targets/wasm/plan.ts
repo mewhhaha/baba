@@ -45,7 +45,11 @@ import {
   WASM_UTF16_UNIT_BYTES,
 } from "../runtime/wasm_abi.ts";
 import { emitSyntax } from "../../compiler/runtime_plan/syntax_emit.ts";
-import { planRuntimeLexer, type RuntimeLexerPlan } from "../runtime/plan.ts";
+import {
+  planRuntimeLexer,
+  type RuntimeLexerCache,
+  type RuntimeLexerPlan,
+} from "../runtime/plan.ts";
 import { generatedSourceBanner } from "../runtime/provenance.ts";
 import {
   emitWasmModule,
@@ -128,7 +132,8 @@ export function planWasmTarget(
   analyzed: AnalyzedGrammar,
   options: WasmTargetOptions = {},
   metadata: BabaMetadata = {},
-  { runtimePlan, validateOnly }: {
+  { runtimePlan, validateOnly, cache }: {
+    cache?: RuntimeLexerCache;
     runtimePlan?: RuntimeLexerPlan;
     validateOnly?: boolean;
   } = {},
@@ -136,7 +141,7 @@ export function planWasmTarget(
   const diagnostics = wasmOptionsDiagnostics(options);
   if (diagnostics.some(isError)) return { diagnostics };
   if (!runtimePlan) {
-    const result = planRuntimeLexer(analyzed, options);
+    const result = planRuntimeLexer(analyzed, options, { cache });
     if (!("lexer" in result)) return result;
     runtimePlan = result;
   }

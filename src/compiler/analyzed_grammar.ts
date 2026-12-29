@@ -7,13 +7,6 @@ import type {
   AnalyzedRule,
   RuleId,
 } from "./ir.ts";
-import type { RegexAst } from "./regex/ast.ts";
-import {
-  type RegexCompilerLimits,
-  RegexResourceLimitError,
-} from "./regex/limits.ts";
-import { isRegexNullable } from "./regex/nullable.ts";
-import { parsePortableRegex } from "./regex/parser.ts";
 
 export const DEFAULT_GRAMMAR_EXPRESSION_DEPTH_LIMIT = 1_024;
 
@@ -75,52 +68,6 @@ export function analyzeRuntimeRules(
     ),
   );
   return facts;
-}
-
-export function parseTokenRegex(
-  patternSource: string,
-  tokenName: string,
-  span: Diagnostic["span"],
-  limits: RegexCompilerLimits = {},
-): {
-  pattern: RegexAst;
-  nullable: boolean;
-  diagnostics: readonly Diagnostic[];
-} {
-  try {
-    const pattern = parsePortableRegex(patternSource, limits);
-    const nullable = isRegexNullable(pattern);
-    const diagnostics: Diagnostic[] = [];
-    if (nullable) {
-      diagnostics.push({
-        code: "INVALID_TOKEN_REGEX",
-        severity: "error",
-        message:
-          `Invalid regex for token '${tokenName}': must not match empty text`,
-        span,
-      });
-    }
-    return { pattern, nullable, diagnostics };
-  } catch (error) {
-    let code = "INVALID_TOKEN_REGEX";
-    if (error instanceof RegexResourceLimitError) {
-      code = `PORTABLE_${error.code}`;
-    }
-    let message = String(error);
-    if (error instanceof Error) {
-      message = error.message;
-    }
-    return {
-      pattern: { kind: "empty" },
-      nullable: true,
-      diagnostics: [{
-        code,
-        severity: "error",
-        message: `Invalid regex for token '${tokenName}': ${message}`,
-        span,
-      }],
-    };
-  }
 }
 
 export function visitAnalyzedExpression(

@@ -47,7 +47,6 @@
       "src/compiler/regex/lexer.ts",
       "src/compiler/regex/limits.ts",
       "src/compiler/regex/nfa.ts",
-      "src/compiler/regex/nullable.ts",
       "src/compiler/regex/overlap.ts",
       "src/compiler/regex/parser.ts",
       "src/errors.ts",

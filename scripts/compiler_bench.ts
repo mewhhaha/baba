@@ -261,7 +261,7 @@ function runPipeline(
   const runtimePlanResult = planRuntimeLexer(
     analyzed,
     {},
-    (measurement) => planningMeasurements.push(measurement),
+    { observe: (measurement) => planningMeasurements.push(measurement) },
   );
   stageMs["runtime-plan-total"] = performance.now() - stageStarted;
   throwOnDiagnostics(name, runtimePlanResult.diagnostics);

@@ -60,6 +60,8 @@ export {
   applyBundle,
   BabaError,
   compile,
+  type Compiler,
+  createCompiler,
   formatDiagnostic,
   generate,
   parseGrammar,

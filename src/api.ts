@@ -16,7 +16,10 @@ import { generatedBundle } from "./bundle.ts";
 import { collectBundlePathDiagnostics } from "./output.ts";
 import { analyzeGrammarDocumentForWasm } from "./compiler/grammar_wasm_analysis.ts";
 import { emitWasmTarget, planWasmTarget } from "./targets/wasm/plan.ts";
-import { runtimeRegexLimits } from "./targets/runtime/plan.ts";
+import {
+  type RuntimeLexerCache,
+  runtimeRegexLimits,
+} from "./targets/runtime/plan.ts";
 import { emitTreeSitterTarget } from "./targets/tree_sitter_grammar.ts";
 import { emitTreeSitterQueryFiles } from "./targets/tree_sitter_queries.ts";
 
@@ -41,14 +44,43 @@ export function parseMetadata(source: string): BabaMetadata {
   }
 }
 
+/** A compiler for successive revisions of a grammar. */
+export interface Compiler {
+  /** Check the current grammar, reusing unchanged lexer work. */
+  readonly validateGrammar: typeof validateGrammar;
+  /** Compile a revision with fresh diagnostics and output files. */
+  readonly compile: typeof compile;
+  /** Generate a revision or throw the first error. */
+  readonly generate: typeof generate;
+  /** Release the retained lexer plan. */
+  clear(): void;
+}
+
+/** Shares at most one clean Wasm lexer plan across calls on this instance. */
+export function createCompiler(): Compiler {
+  const cache: RuntimeLexerCache = {};
+  return {
+    validateGrammar(input, options = {}) {
+      return build(input, options, false, cache).diagnostics;
+    },
+    compile(input, options = {}) {
+      return build(input, options, true, cache);
+    },
+    generate(input, options = {}) {
+      return requireBundle(build(input, options, true, cache));
+    },
+    clear() {
+      cache.entry = undefined;
+    },
+  };
+}
+
 /** Validates source text or a parsed grammar for the selected targets. */
 export function validateGrammar(
   grammar: string | GrammarDocument,
   options: ValidateOptions = {},
 ): Diagnostic[] {
-  const diagnostics: Diagnostic[] = [];
-  planTargets(grammar, options, diagnostics, false);
-  return diagnostics;
+  return build(grammar, options, false).diagnostics;
 }
 
 /** Compiles grammar source or a document, returning diagnostics without throwing. */
@@ -56,8 +88,17 @@ export function compile(
   sourceOrGrammar: string | GrammarDocument,
   options: CompileOptions = {},
 ): CompileResult {
+  return build(sourceOrGrammar, options, true);
+}
+
+function build(
+  input: string | GrammarDocument,
+  options: CompileOptions,
+  emit: boolean,
+  cache?: RuntimeLexerCache,
+): { diagnostics: Diagnostic[]; bundle?: GeneratedBundle } {
   const diagnostics: Diagnostic[] = [];
-  const bundle = planTargets(sourceOrGrammar, options, diagnostics, true);
+  const bundle = planTargets(input, options, diagnostics, emit, cache);
   if (!bundle) return { diagnostics };
   if (diagnostics.length > 0) bundle.diagnostics = diagnostics;
   return { diagnostics, bundle };
@@ -68,7 +109,10 @@ export function generate(
   sourceOrGrammar: string | GrammarDocument,
   options: GenerateOptions = {},
 ): GeneratedBundle {
-  const result = compile(sourceOrGrammar, options);
+  return requireBundle(compile(sourceOrGrammar, options));
+}
+
+function requireBundle(result: CompileResult): GeneratedBundle {
   const error = result.diagnostics.find(isError);
   if (error) throw new BabaError(error);
   if (!result.bundle) {
@@ -85,6 +129,7 @@ function planTargets(
   options: CompileOptions,
   diagnostics: Diagnostic[],
   emit: boolean,
+  cache?: RuntimeLexerCache,
 ): GeneratedBundle | undefined {
   let errorCode = "GRAMMAR_PARSE_ERROR";
   try {
@@ -135,7 +180,10 @@ function planTargets(
     if (!targets.length || targets.includes("wasm")) {
       errorCode = "WASM_TARGET_INTERNAL_ERROR";
       const validateOnly = !emit && wasm.directory === undefined;
-      const plan = planWasmTarget(analyzed, wasm, metadata, { validateOnly });
+      const plan = planWasmTarget(analyzed, wasm, metadata, {
+        validateOnly,
+        cache,
+      });
       diagnostics.push(...plan.diagnostics);
       if (diagnostics.some(isError)) return;
       if (!validateOnly) {
