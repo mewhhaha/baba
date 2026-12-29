@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep edited source snapshots lazy across cursor rebuilds. Bound CPU work for
+  long decimal values and deep dependency chains in the WebGPU frontend.
+- Separate the isolated SIMD benchmark and build manifest from production
+  imports. Refresh the runtime identity with `deno task build:runtime-identity`.
 - Skip field schemas and table encoding during validation when they are unused.
   Allocate field type sets only for unions.
 - Index Tree-sitter fields and highlight suppressions once. Preserve selector

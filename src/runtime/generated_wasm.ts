@@ -38,7 +38,7 @@ import { RUNTIME_IMPLEMENTATION_METADATA } from "../targets/runtime/implementati
 import {
   compileStrictIslandParserProgramFromFrontendPlan,
   type StrictIslandParserProgram,
-} from "./island_parser.ts";
+} from "./island_plan.ts";
 import { decodeGpuFrontendPlanMetadata } from "./webgpu/frontend_plan.ts";
 import {
   WASM_ABI_VERSION,
@@ -392,16 +392,19 @@ export interface RuleCursor {
 export type SyntaxCursor = RuleCursor | TokenCursor;
 
 export type CursorParseResult<Root extends RuleCursor = RuleCursor> =
+  ExternalCursorParseResult<Root, string>;
+
+type ExternalCursorParseResult<Root extends RuleCursor, Source> =
   | {
     readonly ok: true;
     readonly cursor: Root;
-    readonly source: string;
+    readonly source: Source;
     readonly diagnostics: readonly [];
   }
   | {
     readonly ok: false;
     readonly cursor: null;
-    readonly source: string;
+    readonly source: Source;
     readonly diagnostics: readonly ParseDiagnostic[];
   };
 
@@ -2847,11 +2850,13 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     if (islandProgram === undefined) {
       throw new Error("Incremental parsing has no strict island parser.");
     }
+    const snapshot = this.#snapshot;
+    const { version } = snapshot;
     if (reusedCounts !== undefined) {
       this.#validateResult = {
         ok: true,
-        version: this.#snapshot.version,
-        snapshot: this.#snapshot,
+        version,
+        snapshot,
         diagnostics: [],
       };
       if (this.goal === "validate") {
@@ -2864,15 +2869,15 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
           throw new Error("Incremental parse result has no owned cursor tape.");
         }
         const cursor = tape.rebindIncrementalTokens(
-          this.#snapshot,
+          snapshot,
           this.#cursorTokens(),
           reuseCursorCoordinates,
         );
         if (cursor !== undefined) {
           this.#parseResult = {
             ok: true,
-            version: this.#snapshot.version,
-            snapshot: this.#snapshot,
+            version,
+            snapshot,
             cursor: cursor as Root,
             diagnostics: [],
           };
@@ -2886,47 +2891,61 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       wasm,
       this.planByteLength,
       this.sourceCache,
-      this.#snapshot,
+      snapshot,
       this.#maxParserActions,
       this.#lexState,
       reusedCounts,
     );
-    this.#analysisCounts = undefined;
-    if (analysis.ok) {
-      this.#analysisCounts = {
-        structuralTokenCount: analysis.structuralTokenCount,
-        regionCount: analysis.regionCount,
-        transitionFieldCount: analysis.transitionFieldCount,
-      };
-    }
-    this.#validateResult = externalIncrementalValidateResult(
-      this.#snapshot,
-      analysis,
-    );
-    if (this.goal === "parse") {
-      if (!analysis.ok) {
+    if (!analysis.ok) {
+      this.#analysisCounts = undefined;
+      const { diagnostics } = analysis;
+      this.#validateResult = { ok: false, version, snapshot, diagnostics };
+      if (this.goal === "parse") {
         this.#parseResult = {
           ok: false,
-          version: this.#snapshot.version,
-          snapshot: this.#snapshot,
+          version,
+          snapshot,
           cursor: null,
-          diagnostics: analysis.diagnostics,
+          diagnostics,
         };
-        return;
       }
-      const parsed = parseExternalIslandAnalysis<Root>(
-        this.metadata,
-        islandProgram,
-        wasm,
-        this.#snapshot.text(),
-        this.#preserveTrivia,
-        analysis,
-        this.#cursorTokens(),
-      );
-      this.#parseResult = externalIncrementalParseResult(
-        this.#snapshot,
-        parsed,
-      );
+      return;
+    }
+    this.#analysisCounts = {
+      structuralTokenCount: analysis.structuralTokenCount,
+      regionCount: analysis.regionCount,
+      transitionFieldCount: analysis.transitionFieldCount,
+    };
+    this.#validateResult = { ok: true, version, snapshot, diagnostics: [] };
+    if (this.goal === "validate") return;
+
+    // Rust needs only the length. Keep piece-backed text lazy even when
+    // changing the terminal sequence forces a full cursor rebuild.
+    const parsed = parseExternalIslandAnalysis<Root, ExternalSourceSnapshot>(
+      this.metadata,
+      islandProgram,
+      wasm,
+      snapshot,
+      this.#preserveTrivia,
+      analysis,
+      this.#cursorTokens(),
+    );
+    if (parsed.ok) {
+      this.#parseResult = {
+        ok: true,
+        version,
+        snapshot,
+        cursor: parsed.cursor,
+        diagnostics: [],
+      };
+    } else {
+      this.#parseResult = {
+        ok: false,
+        version,
+        snapshot,
+        cursor: null,
+        diagnostics: parsed.diagnostics,
+      };
     }
   }
 
@@ -2937,48 +2956,6 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     }
     return wasm;
   }
-}
-
-function externalIncrementalValidateResult(
-  snapshot: SourceSnapshot,
-  result: ExternalRustIslandAnalysis,
-): IncrementalValidateResult {
-  if (result.ok) {
-    return {
-      ok: true,
-      version: snapshot.version,
-      snapshot,
-      diagnostics: [],
-    };
-  }
-  return {
-    ok: false,
-    version: snapshot.version,
-    snapshot,
-    diagnostics: result.diagnostics,
-  };
-}
-
-function externalIncrementalParseResult<Root extends RuleCursor>(
-  snapshot: SourceSnapshot,
-  result: CursorParseResult<Root>,
-): IncrementalParseResult<Root> {
-  if (result.ok) {
-    return {
-      ok: true,
-      version: snapshot.version,
-      snapshot,
-      cursor: result.cursor,
-      diagnostics: [],
-    };
-  }
-  return {
-    ok: false,
-    version: snapshot.version,
-    snapshot,
-    cursor: null,
-    diagnostics: result.diagnostics,
-  };
 }
 
 function lexExternalWasmTape(
@@ -3232,15 +3209,18 @@ function parseExternalIsland<Root extends RuleCursor>(
   );
 }
 
-function parseExternalIslandAnalysis<Root extends RuleCursor>(
+function parseExternalIslandAnalysis<
+  Root extends RuleCursor,
+  Source extends string | ExternalSourceSnapshot,
+>(
   metadata: ExternalRuntimeMetadata,
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
-  source: string,
+  source: Source,
   preserveTrivia: boolean,
   analysis: ExternalRustIslandAnalysis,
   incremental?: ExternalIncrementalCursorTokens,
-): CursorParseResult<Root> {
+): ExternalCursorParseResult<Root, Source> {
   if (!analysis.ok) {
     return {
       ok: false,
@@ -3638,7 +3618,7 @@ function materializeExternalIslandCursorInRust(
   metadata: ExternalRuntimeMetadata,
   program: StrictIslandParserProgram,
   wasm: ExternalParserWasmExports,
-  source: string,
+  source: string | ExternalSourceSnapshot,
   analysis: Extract<ExternalRustIslandAnalysis, { readonly ok: true }>,
   preserveTrivia: boolean,
   incremental?: ExternalIncrementalCursorTokens,

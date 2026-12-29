@@ -1,9 +1,9 @@
-import type { GpuFrontendPlan } from "../../compiler/gpu_frontend.ts";
 import { decodeCombinedWasmParserPlan } from "../wasm_plan.ts";
 import {
   GPU_FRONTEND_FORMAT,
   GPU_FRONTEND_PLAN_VERSION,
   GPU_FRONTEND_SEMANTICS,
+  type GpuFrontendPlan,
 } from "./frontend_contract.ts";
 
 export interface GpuFrontendPlanInspection {

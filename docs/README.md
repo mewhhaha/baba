@@ -36,31 +36,13 @@ grammar.baba + baba.json -> generated/wasm/
                          -> generated/grammar.js with --target tree-sitter
 ```
 
-The generated `wasm/` directory contains:
+The [Wasm target guide](wasm.md) describes the generated files, loading,
+parsing, validation, token tapes and incremental documents. See the
+[compatibility table](stability.md) for the current plan and ABI versions.
 
-- `parser.wasm`: the prebuilt generic DFA lexer engine;
-- `parser.plan`: grammar-specific DFA and optional GPU island data with runtime
-  metadata v5;
-- `mod.ts`: the generated TypeScript entrypoint;
-- `syntax.ts`: generated cursor, token tape, diagnostic, and result types;
-- `abi.json`: the machine-readable low-level Wasm ABI descriptor;
-- `manifest.json`: generated output metadata.
-
-The generated `queries/` directory contains non-empty Tree-sitter query
-fragments named `generated-*.scm`, such as generated highlights, locals, folds,
-tags, textobjects, rainbows, and injections. They are emitted as editor assets
-alongside the Wasm parser bundle.
-
-The public parser instance surface is:
-
-- `parse(source, options?)`: returns a cursor parse result;
-- `lex(source, options?)`: returns a lazy token tape result;
-- `validate(source, options?)`: runs output-free validation and returns
-  diagnostics;
-- `reset()`;
-- `dispose()`.
-
-The methods above are the complete generated parser instance API.
+Baba writes non-empty Tree-sitter query fragments to `queries/generated-*.scm`
+alongside the Wasm bundle. They cover highlights, locals, folds, tags,
+textobjects, rainbows and injections.
 
 ## Common Commands
 

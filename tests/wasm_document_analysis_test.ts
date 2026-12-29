@@ -1104,6 +1104,17 @@ Deno.test("Wasm cursor coordinates retain fresh text and isolated spans across u
         JSON.stringify(shape(movedFresh.cursor)),
       );
       retained.push({ cursor: moved.cursor, source });
+
+      // Rebuild the cursor for a longer tree and defer reading its pieces
+      // until the document and its Wasm buffers have been released.
+      for (const suffix of ["let tail = 4;", "\nlet last = 5;"]) {
+        const end = source.length;
+        document.applyEdits([{ start: end, oldEnd: end, newText: suffix }]);
+        source += suffix;
+        const appended = document.parse();
+        assert(appended.ok);
+        retained.push({ cursor: appended.cursor, source });
+      }
       document.dispose();
       parser.reset();
       parser.lex("let overwrite = 2;\n".repeat(16384));

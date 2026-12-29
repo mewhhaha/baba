@@ -1,6 +1,5 @@
 import {
   COMPACT_PLAN_VERSION,
-  PARSER_PLAN_RUNTIME_METADATA_VERSION,
 } from "../targets/runtime/parser_plan_contract.ts";
 
 const MAGIC = new Uint8Array([66, 65, 66, 65, 95, 80, 76, 65, 78, 0]);
@@ -17,20 +16,6 @@ type CompactValue =
   | readonly CompactValue[]
   | { readonly [key: string]: CompactValue };
 
-export interface CompactPlanBinaryInfo {
-  readonly format: "baba-compact-plan";
-  readonly version: typeof COMPACT_PLAN_VERSION;
-  readonly stringCount: number;
-  readonly bytes: number;
-  readonly jsonBytes: number;
-  readonly rootKind: string;
-  readonly metadata?: {
-    readonly runtimeMetadataVersion?: number;
-    readonly parserPlanVersion?: number;
-    readonly runtimeImplementationHash?: string;
-  };
-}
-
 class ByteWriter {
   buffer: Uint8Array;
   length = 0;
@@ -44,6 +29,10 @@ class ByteWriter {
     if (needed <= this.buffer.length) {
       return;
     }
+    this.grow(needed);
+  }
+
+  grow(needed: number): void {
     let nextCapacity = this.buffer.length * 2;
     while (nextCapacity < needed) {
       nextCapacity *= 2;
@@ -74,14 +63,26 @@ class ByteWriter {
     this.length += values.length;
   }
 
-  varUint(value: number): void {
+  varUint(value: number, tag?: number): void {
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new RangeError("Expected non-negative safe integer.");
     }
-    if (value < 0x80) {
-      this.u8(value);
-      return;
+    // Most tags and their operands fit in three bytes. Reserve once and
+    // leave the division loop to large values.
+    this.ensure(3);
+    const buffer = this.buffer;
+    if (tag !== undefined) buffer[this.length++] = tag;
+    if (value < 128) {
+      buffer[this.length++] = value;
+    } else if (value < 16384) {
+      buffer[this.length++] = value | 128;
+      buffer[this.length++] = value >>> 7;
+    } else {
+      this.longVarUint(value);
     }
+  }
+
+  longVarUint(value: number): void {
     this.ensure(8);
     let current = value;
     const buffer = this.buffer;
@@ -100,10 +101,10 @@ class ByteWriter {
       throw new RangeError("Expected safe integer.");
     }
     if (value >= 0) {
-      this.varUint(value * 2);
+      this.varUint(value * 2, 3);
       return;
     }
-    this.varUint(-value * 2 - 1);
+    this.varUint(-value * 2 - 1, 3);
   }
 
   utf8String(value: string): void {
@@ -204,74 +205,6 @@ function decodeCompactPlanBinaryFiltered(
   return value;
 }
 
-export function inspectCompactPlanBinary(
-  bytes: Uint8Array,
-): CompactPlanBinaryInfo {
-  const value = decodeCompactPlanBinary(bytes);
-  const strings = new Set<string>();
-  collectStringSet(value, strings);
-  const metadata = compactMetadata(value);
-  let rootKind: string = typeof value;
-  if (Array.isArray(value)) {
-    rootKind = "array";
-  }
-  const baseInfo: CompactPlanBinaryInfo = {
-    format: "baba-compact-plan",
-    version: COMPACT_PLAN_VERSION,
-    stringCount: strings.size,
-    bytes: bytes.length,
-    jsonBytes: TEXT_ENCODER.encode(JSON.stringify(value)).length,
-    rootKind,
-  };
-  if (metadata !== undefined) {
-    return { ...baseInfo, metadata };
-  }
-  return baseInfo;
-}
-
-function compactMetadata(value: unknown): CompactPlanBinaryInfo["metadata"] {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return;
-  const meta = (value as { m?: unknown }).m;
-  if (Array.isArray(meta)) {
-    if (meta[0] === PARSER_PLAN_RUNTIME_METADATA_VERSION) {
-      const metadata: {
-        runtimeMetadataVersion: number;
-        parserPlanVersion?: number;
-        runtimeImplementationHash?: string;
-      } = {
-        runtimeMetadataVersion: PARSER_PLAN_RUNTIME_METADATA_VERSION,
-      };
-      if (typeof meta[2] === "number") {
-        metadata.parserPlanVersion = meta[2];
-      }
-      if (typeof meta[7] === "string") {
-        metadata.runtimeImplementationHash = meta[7];
-      }
-      return metadata;
-    }
-  }
-}
-
-function collectStringSet(value: unknown, strings: Set<string>): void {
-  if (typeof value === "string") {
-    strings.add(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (let index = 0; index < value.length; index += 1) {
-      collectStringSet(value[index], strings);
-    }
-    return;
-  }
-  if (!value || typeof value !== "object") return;
-  const record = value as Record<string, unknown>;
-  for (const key in record) {
-    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
-    strings.add(key);
-    collectStringSet(record[key], strings);
-  }
-}
-
 function internString(
   value: string,
   stringIds: Map<string, number>,
@@ -295,48 +228,77 @@ function writeValue(
   } else if (value === true) {
     writer.u8(2);
   } else if (typeof value === "number") {
-    writer.u8(3);
     writer.zigZag(value);
   } else if (typeof value === "string") {
-    writer.u8(4);
-    writer.varUint(internString(value, stringIds));
+    writer.varUint(internString(value, stringIds), 4);
   } else if (Array.isArray(value)) {
-    writer.u8(5);
-    writer.varUint(value.length);
+    writer.varUint(value.length, 5);
     let index = 0;
     // Large transition arrays are predominantly one- and two-byte zigzags.
     // Encode the integer prefix directly, then resume generic value encoding.
     if (value.length >= 16 && typeof value[0] === "number") {
-      writer.ensure(value.length * 3);
-      const buffer = writer.buffer;
-      let offset = writer.length;
-      for (; index < value.length; index++) {
-        const item = value[index];
-        if (!Number.isInteger(item) || item < -8192 || item >= 8192) break;
-        const raw = (item << 1) ^ (item >> 31);
-        buffer[offset++] = 3;
-        if (raw >= 128) {
-          buffer[offset++] = raw | 128;
-          buffer[offset++] = raw >>> 7;
-        } else {
-          buffer[offset++] = raw;
-        }
-      }
-      writer.length = offset;
+      index = writeIntegerPrefix(writer, value);
     }
     for (; index < value.length; index++) {
       writeValue(writer, value[index], stringIds);
     }
   } else {
-    const record = value as Record<string, CompactValue>;
-    const keys = Object.keys(record);
-    writer.u8(6);
-    writer.varUint(keys.length);
-    for (let index = 0; index < keys.length; index += 1) {
-      const key = keys[index];
-      writer.varUint(internString(key, stringIds));
-      writeValue(writer, record[key], stringIds);
+    writeRecord(writer, value as Record<string, CompactValue>, stringIds);
+  }
+}
+
+function writeIntegerPrefix(
+  writer: ByteWriter,
+  value: readonly CompactValue[],
+): number {
+  let index = 0;
+  writer.ensure(value.length * 3);
+  const buffer = writer.buffer;
+  const view = new DataView(buffer.buffer);
+  let offset = writer.length;
+  for (; index < value.length; index++) {
+    const item = value[index];
+    if (
+      typeof item !== "number" || !Number.isInteger(item) || item < -8192 ||
+      item >= 8192
+    ) break;
+    const raw = (item << 1) ^ (item >> 31);
+    // Dense tables repeat small sentinels. Four equal elements fit
+    // in two little-endian words, even at unaligned byte offsets.
+    if (
+      raw < 128 && index + 3 < value.length && value[index + 1] === item &&
+      value[index + 2] === item && value[index + 3] === item
+    ) {
+      const pair = 0x00030003 | (raw << 8) | (raw << 24);
+      view.setUint32(offset, pair, true);
+      view.setUint32(offset + 4, pair, true);
+      offset += 8;
+      index += 3;
+      continue;
     }
+    buffer[offset++] = 3;
+    if (raw >= 128) {
+      buffer[offset++] = raw | 128;
+      buffer[offset++] = raw >>> 7;
+    } else {
+      buffer[offset++] = raw;
+    }
+  }
+  writer.length = offset;
+  return index;
+}
+
+function writeRecord(
+  writer: ByteWriter,
+  record: Record<string, CompactValue>,
+  stringIds: Map<string, number>,
+): void {
+  const keys = Object.keys(record);
+  writer.varUint(keys.length, 6);
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index];
+    writer.varUint(internString(key, stringIds));
+    writeValue(writer, record[key], stringIds);
   }
 }
 

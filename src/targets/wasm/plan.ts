@@ -65,10 +65,8 @@ import {
   encodeCombinedWasmParserPlan,
   parserPlanRuntimeMetadataVersion,
 } from "../../runtime/wasm_plan.ts";
-import {
-  compileGpuFrontendPlan,
-  type GpuFrontendPlan,
-} from "../../compiler/gpu_frontend.ts";
+import { compileGpuFrontendPlan } from "../../compiler/gpu_frontend.ts";
+import type { GpuFrontendPlan } from "../../runtime/webgpu/frontend_contract.ts";
 
 export interface WasmRuntimeMetadata {
   readonly runtimeImplementation: typeof RUNTIME_IMPLEMENTATION_METADATA;

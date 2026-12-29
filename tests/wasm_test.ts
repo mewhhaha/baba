@@ -10,10 +10,10 @@ import {
   parsePublicGrammar,
 } from "./helpers.ts";
 import {
-  hashRuntimeImplementationManifest,
-  hashRuntimeImplementationSource,
-  RUNTIME_IMPLEMENTATION_METADATA,
-} from "../src/targets/runtime/implementation.ts";
+  RUNTIME_SOURCES,
+  runtimeIdentity,
+} from "../scripts/build_runtime_identity.ts";
+import { RUNTIME_IMPLEMENTATION_METADATA } from "../src/targets/runtime/implementation.ts";
 import {
   WASM_I32_BYTES,
   WASM_ISLAND_RESULT_CHILD_COUNT,
@@ -86,25 +86,33 @@ const STRICT_ITEM_METADATA: BabaMetadata = {
   },
 };
 
-Deno.test("Wasm compilation does not load the reference parser", async () => {
+Deno.test("generated parsers and WebGPU keep compiler code out of the runtime graph", async () => {
   const result = compile(STATEMENT_GRAMMAR, {
     targets: ["wasm"],
     metadata: STRICT_STATEMENT_METADATA,
   });
 
   assert(result.bundle);
-  const graph = await runCommand(Deno.execPath(), [
-    "info",
-    "--json",
-    "src/mod.ts",
-  ]);
-  assert(graph.success, graph.stderr);
-  const { modules } = JSON.parse(graph.stdout);
-  for (const { specifier } of modules) {
-    assert(
-      !/\/(bnf|lr1|portable_plan|portable_plan_shared)\.ts$/.test(specifier),
-      specifier,
-    );
+  for (
+    const root of [
+      "src/mod.ts",
+      "src/runtime/generated_wasm.ts",
+      "src/runtime/webgpu/mod.ts",
+    ]
+  ) {
+    const graph = await runCommand(Deno.execPath(), ["info", "--json", root]);
+    assert(graph.success, graph.stderr);
+    const { modules } = JSON.parse(graph.stdout);
+    for (const { specifier } of modules) {
+      if (root.startsWith("src/runtime/")) {
+        assert(!specifier.includes("/src/compiler/"), specifier);
+      }
+      assert(
+        !/\/(bnf|lr1|portable_plan|portable_plan_shared|grammar_reference|build_runtime_identity|island_parser|island_parser_wasm_bytes)\.ts$/
+          .test(specifier),
+        specifier,
+      );
+    }
   }
 });
 
@@ -563,10 +571,7 @@ Deno.test("Wasm target emits Tree-sitter query fragments from metadata", () => {
 });
 
 Deno.test("runtime manifest contains only active Wasm sources", async () => {
-  assertEquals(RUNTIME_IMPLEMENTATION_METADATA.sources.length, 23);
-  const roles = RUNTIME_IMPLEMENTATION_METADATA.sources.map((source) =>
-    source.role
-  );
+  const roles = Object.values(RUNTIME_SOURCES);
   assertEquals(
     roles.join("\n"),
     [
@@ -577,35 +582,20 @@ Deno.test("runtime manifest contains only active Wasm sources", async () => {
       "island-parser-loader",
       "island-frontend-plan-decoder",
       "island-frontend-shared-contract",
-      "island-parser-embedded-bytes",
       "parser-diagnostic-codes",
       "wasm-abi-constants",
       "wasm-core-runtime",
       "wasm-core-runtime-build-script",
-      "island-parser-build-script",
       "wasm-core-runtime-rust-manifest",
       "wasm-core-runtime-rust-lockfile",
       "wasm-core-runtime-rust-build-config",
       "wasm-core-runtime-rust-source",
       "wasm-core-runtime-embedded-bytes",
-      "island-parser-rust-manifest",
-      "island-parser-rust-lockfile",
-      "island-parser-rust-build-config",
-      "island-parser-rust-source",
       "generated-source-provenance",
     ].join("\n"),
   );
 
-  const sources = [];
-  for (const source of RUNTIME_IMPLEMENTATION_METADATA.sources) {
-    const content = await Deno.readTextFile(source.path);
-    assertEquals(hashRuntimeImplementationSource(content), source.hash);
-    sources.push(source);
-  }
-  assertEquals(
-    hashRuntimeImplementationManifest(sources),
-    RUNTIME_IMPLEMENTATION_METADATA.hash,
-  );
+  assertEquals(await runtimeIdentity(), RUNTIME_IMPLEMENTATION_METADATA.hash);
 });
 
 Deno.test("Wasm core and wrapper are stable across grammars", () => {

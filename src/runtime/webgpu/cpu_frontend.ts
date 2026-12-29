@@ -1,7 +1,3 @@
-import type {
-  GpuFrontendBoundaryPlan,
-  GpuFrontendPlan,
-} from "../../compiler/gpu_frontend.ts";
 import {
   assertFrontendAllocationLimits,
   type CompactFrontendProgram,
@@ -22,7 +18,9 @@ import {
   GPU_FRONTEND_EDGE_WORDS as EDGE_WORDS,
   GPU_FRONTEND_NODE_WORDS as NODE_WORDS,
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
+  type GpuFrontendBoundaryPlan,
   type GpuFrontendDiagnosticRecord as RawDiagnostic,
+  type GpuFrontendPlan,
 } from "./frontend_contract.ts";
 import {
   ASCII_CLASS_LIMIT,

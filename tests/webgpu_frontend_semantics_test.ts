@@ -182,6 +182,9 @@ Deno.test("compact integer bounds retain signs, leading zeros, and i32 limits", 
       ["+", 0, false],
       ["123x", 0, false],
       ["999999999999999999999999999999999999x", 0, false],
+      ["9".repeat(131072), 0, true],
+      ["9".repeat(131072) + "x", 0, false],
+      ["0".repeat(131072) + "2147483647", 0, false],
     ] as const
   ) {
     const diagnostics: GpuFrontendDiagnosticRecord[] = [];
@@ -334,4 +337,57 @@ Deno.test("compact reference ownership preserves definition order across span sh
       JSON.stringify(expectedCycles),
     );
   }
+});
+
+Deno.test("compact cycle detection handles a deep chain without exhausting the JS stack", () => {
+  const definition = plan.semanticRecipes.find((r) => r.opcode === "define");
+  const reference = plan.semanticRecipes.find((r) => r.opcode === "reference");
+  const binder = definition?.fields.find((field) => field.target === "binder");
+  const name = reference?.fields.find((field) => field.target === "name");
+  assert(definition && reference && binder && name);
+
+  const count = 20_000;
+  const tokens = new Int32Array(count * 8);
+  const nodes = new Int32Array(count * 16);
+  const edges = new Int32Array(count * 8);
+  const names: string[] = [];
+  for (let index = 0; index < count; index++) {
+    // Each definition names the next. The final reference closes the cycle.
+    names.push(
+      String(index).padStart(5, "0"),
+      String((index + 1) % count).padStart(5, "0"),
+    );
+    const start = index * 12;
+    const def = index * 2;
+    const ref = def + 1;
+    tokens.set([0, start, start + 5, 0, 0, start + 6, start + 11, 0], def * 4);
+    nodes.set(
+      [definition.ruleId, 0, start, start + 11, def, 1, -1, -1],
+      def * 8,
+    );
+    nodes.set(
+      [reference.ruleId, 0, start + 6, start + 11, ref, 1, -1, -1],
+      ref * 8,
+    );
+    edges.set([binder.field, 0, 0, def, name.field, 0, 0, ref], def * 4);
+  }
+  const diagnostics: GpuFrontendDiagnosticRecord[] = [];
+  const symbols = executeCompactSemanticRecipes(
+    {
+      tokens,
+      nodes,
+      edges,
+      symbols: new Int32Array(),
+      types: new Int32Array([0]),
+    },
+    plan,
+    names.join(" "),
+    diagnostics,
+  );
+  assertEquals(symbols.length, count * 6);
+  assertEquals(diagnostics.length, 1);
+  assertEquals(diagnostics[0].code, 9);
+  assertEquals(diagnostics[0].subjectId, 0);
+  assertEquals(diagnostics[0].start, 0);
+  assertEquals(diagnostics[0].end, 11);
 });

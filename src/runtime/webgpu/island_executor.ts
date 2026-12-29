@@ -1,4 +1,3 @@
-import type { GpuFrontendPlan } from "../../compiler/gpu_frontend.ts";
 import type { CompactFrontendProgram } from "./frontend.ts";
 import { GpuFrontendCapacityError } from "./frontend_capacity.ts";
 import {
@@ -14,6 +13,7 @@ import {
   GPU_FRONTEND_NODE_WORDS as NODE_WORDS,
   GPU_FRONTEND_STATUS_SUCCESS as STATUS_SUCCESS,
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
+  type GpuFrontendPlan,
 } from "./frontend_contract.ts";
 import { GPU_LEX_STAGE_LABELS, type WebGpuLexer } from "./lexer.ts";
 
@@ -91,7 +91,18 @@ interface SizedExecutionBuffer {
   readonly bytes: number;
 }
 
+interface DispatchSchedule {
+  readonly tokenCapacity: number;
+  readonly candidateSlots: number;
+  readonly rounds: number;
+  readonly longRegions: number;
+  readonly rootChain: boolean;
+  readonly scratchWords: number;
+  readonly dispatches: readonly IslandDispatch[];
+}
+
 interface ExecutionSlot {
+  schedule?: DispatchSchedule;
   arena: SizedExecutionBuffer | null;
   candidates: SizedExecutionBuffer | null;
   candidateTail: SizedExecutionBuffer | null;
@@ -144,10 +155,9 @@ interface StructuralLayout {
   readonly words: number;
 }
 
-function scanLayout(count: number): ScanLayout {
+function scanLayout(count: number, firstOutputOffset = 0): ScanLayout {
   const levels: ScanLevel[] = [];
-  let words = count;
-  const firstOutputOffset = 0;
+  let words = firstOutputOffset + count;
   let levelCount = count;
   let inputOffset = -1;
   let outputOffset = firstOutputOffset;
@@ -197,24 +207,52 @@ function structuralLayout(
   };
 }
 
-function offsetScanLayout(scan: ScanLayout, offset: number): ScanLayout {
-  return {
-    levels: scan.levels.map((level) => {
-      let inputOffset = level.inputOffset;
-      if (inputOffset >= 0) {
-        inputOffset += offset;
-      }
-      return {
-        count: level.count,
-        inputOffset,
-        outputOffset: level.outputOffset + offset,
-        blockSumsOffset: level.blockSumsOffset + offset,
-      };
-    }),
-    firstOutputOffset: scan.firstOutputOffset + offset,
-    totalOffset: scan.totalOffset + offset,
-    words: scan.words + offset,
-  };
+// Each prefix scan walks up the block-sum levels, then propagates offsets
+// down from the parent. Modes 0 and 1 use the indirect allocation grid.
+function appendScan(
+  dispatches: IslandDispatch[],
+  label: string,
+  scan: ScanLayout,
+  mode: 0 | 1 | 3 | 4 | 5,
+): void {
+  const allocation = mode === 0 || mode === 1;
+  for (let level = 0; level < scan.levels.length; level++) {
+    const { count, inputOffset, outputOffset, blockSumsOffset } =
+      scan.levels[level];
+    let scanMode = 2;
+    let indirectOffset: number | undefined;
+    if (level === 0) {
+      scanMode = mode;
+      if (allocation) indirectOffset = INDIRECT_ALLOCATION_SCAN_OFFSET;
+    } else if (allocation && level === 1) {
+      scanMode = 6;
+    }
+    dispatches.push({
+      entryPoint: "scan_level",
+      label: `${label}_scan_${level}`,
+      workgroups: Math.max(1, Math.ceil(count / SCAN_BLOCK_SIZE)),
+      params: [0, count, inputOffset, outputOffset, blockSumsOffset, scanMode],
+      indirectOffset,
+    });
+  }
+  for (let level = scan.levels.length - 2; level >= 0; level--) {
+    const { count, outputOffset } = scan.levels[level];
+    const parentOffset = scan.levels[level + 1].outputOffset;
+    let addMode: number = mode;
+    let indirectOffset: number | undefined;
+    if (allocation) {
+      if (level === 0) indirectOffset = INDIRECT_ALLOCATION_SCAN_OFFSET;
+      else if (level === 1) addMode = 6;
+      else addMode = 2;
+    }
+    dispatches.push({
+      entryPoint: "add_scan_offsets",
+      label: `${label}_add_${level}`,
+      workgroups: Math.max(1, Math.ceil(count / SCAN_BLOCK_SIZE)),
+      params: [0, count, 0, outputOffset, 0, addMode, parentOffset],
+      indirectOffset,
+    });
+  }
 }
 
 function islandDispatchLabels(
@@ -244,48 +282,7 @@ function islandDispatchLabels(
     },
   ];
   if (matchesDelimiters) {
-    for (let level = 0; level < structural.scan.levels.length; level += 1) {
-      const scanLevel = structural.scan.levels[level];
-      let scanMode = 2;
-      if (level === 0) {
-        scanMode = 3;
-      }
-      dispatches.push({
-        entryPoint: "scan_level",
-        label: `structure_scan_${level}`,
-        workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-        params: [
-          0,
-          scanLevel.count,
-          scanLevel.inputOffset,
-          scanLevel.outputOffset,
-          scanLevel.blockSumsOffset,
-          scanMode,
-        ],
-      });
-    }
-    for (
-      let level = structural.scan.levels.length - 2;
-      level >= 0;
-      level -= 1
-    ) {
-      const scanLevel = structural.scan.levels[level];
-      const parent = structural.scan.levels[level + 1];
-      dispatches.push({
-        entryPoint: "add_scan_offsets",
-        label: `structure_add_${level}`,
-        workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-        params: [
-          0,
-          scanLevel.count,
-          0,
-          scanLevel.outputOffset,
-          0,
-          3,
-          parent.outputOffset,
-        ],
-      });
-    }
+    appendScan(dispatches, "structure", structural.scan, 3);
     dispatches.push({
       entryPoint: "structure_tree_leaves",
       label: "structure_tree_leaves",
@@ -346,90 +343,8 @@ function islandDispatchLabels(
       params: [0],
     },
   );
-  for (let level = 0; level < structural.scan.levels.length; level += 1) {
-    const scanLevel = structural.scan.levels[level];
-    let scanMode = 2;
-    if (level === 0) {
-      scanMode = 4;
-    }
-    dispatches.push({
-      entryPoint: "scan_level",
-      label: `syntax_scan_${level}`,
-      workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-      params: [
-        0,
-        scanLevel.count,
-        scanLevel.inputOffset,
-        scanLevel.outputOffset,
-        scanLevel.blockSumsOffset,
-        scanMode,
-      ],
-    });
-  }
-  for (
-    let level = structural.scan.levels.length - 2;
-    level >= 0;
-    level -= 1
-  ) {
-    const scanLevel = structural.scan.levels[level];
-    const parent = structural.scan.levels[level + 1];
-    dispatches.push({
-      entryPoint: "add_scan_offsets",
-      label: `syntax_add_${level}`,
-      workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-      params: [
-        0,
-        scanLevel.count,
-        0,
-        scanLevel.outputOffset,
-        0,
-        4,
-        parent.outputOffset,
-      ],
-    });
-  }
-  for (let level = 0; level < candidateScan.levels.length; level += 1) {
-    const scanLevel = candidateScan.levels[level];
-    let scanMode = 2;
-    if (level === 0) {
-      scanMode = 5;
-    }
-    dispatches.push({
-      entryPoint: "scan_level",
-      label: `candidate_scan_${level}`,
-      workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-      params: [
-        0,
-        scanLevel.count,
-        scanLevel.inputOffset,
-        scanLevel.outputOffset,
-        scanLevel.blockSumsOffset,
-        scanMode,
-      ],
-    });
-  }
-  for (
-    let level = candidateScan.levels.length - 2;
-    level >= 0;
-    level -= 1
-  ) {
-    const scanLevel = candidateScan.levels[level];
-    const parent = candidateScan.levels[level + 1];
-    dispatches.push({
-      entryPoint: "add_scan_offsets",
-      label: `candidate_add_${level}`,
-      workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-      params: [
-        0,
-        scanLevel.count,
-        0,
-        scanLevel.outputOffset,
-        0,
-        5,
-        parent.outputOffset,
-      ],
-    });
-  }
+  appendScan(dispatches, "syntax", structural.scan, 4);
+  appendScan(dispatches, "candidate", candidateScan, 5);
   dispatches.push({
     entryPoint: "regions",
     label: "regions",
@@ -538,67 +453,12 @@ function islandDispatchLabels(
       indirectOffset: INDIRECT_CANDIDATE_DOMAIN_OFFSET,
     });
   }
-  for (const mode of [0, 1]) {
+  for (const mode of [0, 1] as const) {
     let subject = "nodes";
     if (mode === 1) {
       subject = "edges";
     }
-    for (let level = 0; level < allocationScan.levels.length; level += 1) {
-      const scanLevel = allocationScan.levels[level];
-      let scanMode = 2;
-      let indirectOffset: number | undefined;
-      if (level === 0) {
-        scanMode = mode;
-        indirectOffset = INDIRECT_ALLOCATION_SCAN_OFFSET;
-      } else if (level === 1) {
-        scanMode = 6;
-      }
-      dispatches.push({
-        entryPoint: "scan_level",
-        label: `allocation_${subject}_scan_${level}`,
-        workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-        params: [
-          0,
-          scanLevel.count,
-          scanLevel.inputOffset,
-          scanLevel.outputOffset,
-          scanLevel.blockSumsOffset,
-          scanMode,
-        ],
-        indirectOffset,
-      });
-    }
-    for (
-      let level = allocationScan.levels.length - 2;
-      level >= 0;
-      level -= 1
-    ) {
-      const scanLevel = allocationScan.levels[level];
-      const parent = allocationScan.levels[level + 1];
-      let addMode = 2;
-      let indirectOffset: number | undefined;
-      if (level === 0) {
-        addMode = mode;
-        indirectOffset = INDIRECT_ALLOCATION_SCAN_OFFSET;
-      } else if (level === 1) {
-        addMode = 6;
-      }
-      dispatches.push({
-        entryPoint: "add_scan_offsets",
-        label: `allocation_${subject}_add_${level}`,
-        workgroups: Math.max(1, Math.ceil(scanLevel.count / SCAN_BLOCK_SIZE)),
-        params: [
-          0,
-          scanLevel.count,
-          0,
-          scanLevel.outputOffset,
-          0,
-          addMode,
-          parent.outputOffset,
-        ],
-        indirectOffset,
-      });
-    }
+    appendScan(dispatches, `allocation_${subject}`, allocationScan, mode);
     dispatches.push({
       entryPoint: "finalize_offsets",
       label: `allocation_${subject}_finalize`,
@@ -896,35 +756,62 @@ export class GpuIslandExecutor {
         `GPU frontend contraction round bound ${contractionRounds} is outside [1, ${MAX_CONTRACTION_ROUNDS}].`,
       );
     }
-    const tokenWorkgroups = Math.max(
-      1,
-      Math.ceil(tokenCapacity / 256),
-    );
-    const chainRounds = Math.max(
-      1,
-      Math.ceil(Math.log2(Math.max(2, tokenCapacity)) / 4),
-    );
-    const structural = structuralLayout(tokenCapacity, this.#matchesDelimiters);
-    const candidateScan = offsetScanLayout(
-      scanLayout(Math.max(1, tokenCapacity)),
-      structural.words,
-    );
-    const allocationScan = scanLayout(candidateCount);
-    const candidateWorkgroups = Math.max(1, Math.ceil(candidateCount / 256));
-    const dispatches = islandDispatchLabels(
-      contractionRounds,
-      chainRounds,
-      tokenWorkgroups,
-      Math.max(1, Math.ceil(Math.max(1, candidateSlots) / 256)),
-      Math.max(1, candidateSlots),
-      candidateWorkgroups,
-      this.plan.execution.longRegions.length,
-      candidateScan,
-      allocationScan,
-      structural,
-      this.#matchesDelimiters,
-      this.plan.execution.rootLoop !== null,
-    );
+    let slot = this.#slots.get(lexer);
+    let schedule = slot?.schedule;
+    const longRegions = this.plan.execution.longRegions.length;
+    const rootChain = this.plan.execution.rootLoop !== null;
+    // The scan hierarchy and dispatch uniforms depend on capacity, never
+    // source contents. Retain one schedule per worker alongside its scratch.
+    if (
+      schedule === undefined || schedule.tokenCapacity !== tokenCapacity ||
+      schedule.candidateSlots !== candidateSlots ||
+      schedule.rounds !== contractionRounds ||
+      schedule.longRegions !== longRegions || schedule.rootChain !== rootChain
+    ) {
+      const tokenWorkgroups = Math.max(
+        1,
+        Math.ceil(tokenCapacity / 256),
+      );
+      const chainRounds = Math.max(
+        1,
+        Math.ceil(Math.log2(Math.max(2, tokenCapacity)) / 4),
+      );
+      const structural = structuralLayout(
+        tokenCapacity,
+        this.#matchesDelimiters,
+      );
+      const candidateScan = scanLayout(tokenCapacity, structural.words);
+      const allocationScan = scanLayout(candidateCount);
+      const candidateWorkgroups = Math.max(1, Math.ceil(candidateCount / 256));
+      const dispatches = islandDispatchLabels(
+        contractionRounds,
+        chainRounds,
+        tokenWorkgroups,
+        Math.max(1, Math.ceil(Math.max(1, candidateSlots) / 256)),
+        Math.max(1, candidateSlots),
+        candidateWorkgroups,
+        longRegions,
+        candidateScan,
+        allocationScan,
+        structural,
+        this.#matchesDelimiters,
+        rootChain,
+      );
+      schedule = {
+        tokenCapacity,
+        candidateSlots,
+        rounds: contractionRounds,
+        longRegions,
+        rootChain,
+        dispatches,
+        scratchWords: Math.max(
+          candidateScan.words,
+          allocationScan.words,
+          structural.words + tokenCapacity,
+        ),
+      };
+    }
+    const { dispatches, scratchWords } = schedule;
     if (
       GPU_LEX_STAGE_LABELS.length + dispatches.length >
         MAX_EXECUTION_DISPATCHES
@@ -950,11 +837,6 @@ export class GpuIslandExecutor {
       (candidateCount - candidateSplit) * CANDIDATE_WORDS *
         Uint32Array.BYTES_PER_ELEMENT,
     );
-    const scratchWords = Math.max(
-      candidateScan.words,
-      allocationScan.words,
-      structural.words + tokenCapacity,
-    );
     const scratchBytes = scratchWords * Uint32Array.BYTES_PER_ELEMENT;
     const deviceStagingBytes = layout.stagingWords *
       Uint32Array.BYTES_PER_ELEMENT;
@@ -972,7 +854,6 @@ export class GpuIslandExecutor {
       this.#assertBufferLimit("islandStaging", stagingBytes, false);
     }
 
-    let slot = this.#slots.get(lexer);
     if (slot === undefined) {
       slot = {
         arena: null,
@@ -1115,18 +996,21 @@ export class GpuIslandExecutor {
       this.device.queue.writeBuffer(arenaBuffer, 0, header);
       this.device.queue.writeBuffer(candidateBuffer, 0, ERROR_SENTINEL);
       const dispatchParams = slot.dispatchParamsScratch;
-      const paramStrideWords = DISPATCH_PARAM_BYTES /
-        Uint32Array.BYTES_PER_ELEMENT;
-      for (let index = 0; index < dispatches.length; index += 1) {
-        const offset = index * paramStrideWords;
-        const params = dispatches[index].params;
-        for (let word = 0; word < 8; word += 1) {
-          if (word < params.length) {
-            dispatchParams[offset + word] = params[word] >>> 0;
-          } else {
-            dispatchParams[offset + word] = 0;
+      if (slot.schedule !== schedule) {
+        const paramStrideWords = DISPATCH_PARAM_BYTES /
+          Uint32Array.BYTES_PER_ELEMENT;
+        for (let index = 0; index < dispatches.length; index += 1) {
+          const offset = index * paramStrideWords;
+          const params = dispatches[index].params;
+          for (let word = 0; word < 8; word += 1) {
+            if (word < params.length) {
+              dispatchParams[offset + word] = params[word] >>> 0;
+            } else {
+              dispatchParams[offset + word] = 0;
+            }
           }
         }
+        slot.schedule = schedule;
       }
       this.device.queue.writeBuffer(
         paramsBuffer,
@@ -1326,12 +1210,9 @@ export class GpuIslandExecutor {
           tokenCapacity: layout.tokenCapacity,
           nodeCapacity: layout.nodeCapacity,
           edgeCapacity: layout.edgeCapacity,
-          tokenOffsetWords: HEADER_WORDS,
-          nodeOffsetWords: HEADER_WORDS +
-            layout.tokenCapacity * TOKEN_WORDS,
-          edgeOffsetWords: HEADER_WORDS +
-            layout.tokenCapacity * TOKEN_WORDS +
-            layout.nodeCapacity * NODE_WORDS,
+          tokenOffsetWords: layout.tokenOffset,
+          nodeOffsetWords: layout.nodeOffset,
+          edgeOffsetWords: layout.edgeOffset,
           submitMs: finished - started,
           release: () => {
             if (released) {
@@ -1374,33 +1255,15 @@ export class GpuIslandExecutor {
 
   destroy(): void {
     for (const slot of this.#slots.values()) {
-      if (slot.arena !== null) {
-        slot.arena.buffer.destroy();
-      }
-      if (slot.candidates !== null) {
-        slot.candidates.buffer.destroy();
-      }
-      if (slot.scratch !== null) {
-        slot.scratch.buffer.destroy();
-      }
-      if (slot.candidateTail !== null) {
-        slot.candidateTail.buffer.destroy();
-      }
-      if (slot.staging !== null) {
-        slot.staging.buffer.destroy();
-      }
-      if (slot.params !== null) {
-        slot.params.buffer.destroy();
-      }
-      if (slot.indirect !== null) {
-        slot.indirect.buffer.destroy();
-      }
-      if (slot.queryResolve !== null) {
-        slot.queryResolve.destroy();
-      }
-      if (slot.querySet !== null) {
-        slot.querySet.destroy();
-      }
+      slot.arena?.buffer.destroy();
+      slot.candidates?.buffer.destroy();
+      slot.scratch?.buffer.destroy();
+      slot.candidateTail?.buffer.destroy();
+      slot.staging?.buffer.destroy();
+      slot.params?.buffer.destroy();
+      slot.indirect?.buffer.destroy();
+      slot.queryResolve?.destroy();
+      slot.querySet?.destroy();
     }
     this.#slots.clear();
     this.#planBuffer.destroy();

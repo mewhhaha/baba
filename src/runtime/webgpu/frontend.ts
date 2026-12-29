@@ -1,4 +1,3 @@
-import type { GpuFrontendPlan } from "../../compiler/gpu_frontend.ts";
 import { decodeGpuFrontendPlan } from "./frontend_plan.ts";
 export {
   decodeGpuFrontendPlan,
@@ -29,6 +28,7 @@ import {
   GPU_FRONTEND_NODE_WORDS as NODE_WORDS,
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
   type GpuFrontendDiagnosticRecord as RawDiagnostic,
+  type GpuFrontendPlan,
 } from "./frontend_contract.ts";
 
 export interface CompactFrontendProgram {
@@ -799,7 +799,7 @@ export function executeCompactSemanticRecipes(
   let defCap = 0;
   let defStarts = EMPTY_I32;
   let defEnds = EMPTY_I32;
-  let defNodeIds = EMPTY_I32;
+  let orderedDefinitionSpans = true;
   let symWords = EMPTY_I32;
   const definitionByName = new Map<string, number>();
 
@@ -839,23 +839,17 @@ export function executeCompactSemanticRecipes(
         continue;
       }
       if (defCount === defCap) {
-        let nextCap = defCap * 2;
-        if (nextCap === 0) {
-          nextCap = 64;
-        }
+        const nextCap = Math.min(nodeCount, Math.max(64, defCap * 2));
         const nextStarts = new Int32Array(nextCap);
         const nextEnds = new Int32Array(nextCap);
-        const nextNodeIds = new Int32Array(nextCap);
         const nextSymWords = new Int32Array(nextCap * 6);
         if (defCount > 0) {
           nextStarts.set(defStarts);
           nextEnds.set(defEnds);
-          nextNodeIds.set(defNodeIds);
           nextSymWords.set(symWords);
         }
         defStarts = nextStarts;
         defEnds = nextEnds;
-        defNodeIds = nextNodeIds;
         symWords = nextSymWords;
         defCap = nextCap;
       }
@@ -863,10 +857,10 @@ export function executeCompactSemanticRecipes(
       definitionByName.set(name, symbol);
       defStarts[symbol] = nodes[nodeOffset + 2];
       defEnds[symbol] = nodes[nodeOffset + 3];
-      defNodeIds[symbol] = nodeId;
+      if (symbol > 0 && defStarts[symbol] < defEnds[symbol - 1]) {
+        orderedDefinitionSpans = false;
+      }
       const symOffset = symbol * 6;
-      symWords[symOffset] = 0;
-      symWords[symOffset + 1] = 0;
       symWords[symOffset + 2] = tokenIndex;
       symWords[symOffset + 3] = -1;
       symWords[symOffset + 4] = -1;
@@ -876,17 +870,9 @@ export function executeCompactSemanticRecipes(
   }
 
   let referencesByDefinition: (number[] | undefined)[] | undefined;
-  let hasReferences = false;
   if (prepared.hasReference) {
     const referenceFieldByRule = prepared.referenceFieldByRule;
     const primitiveNames = prepared.primitiveNames;
-    let orderedDefinitionSpans = true;
-    for (let index = 1; index < defCount; index += 1) {
-      if (defStarts[index] < defEnds[index - 1]) {
-        orderedDefinitionSpans = false;
-        break;
-      }
-    }
     let defCursor = 0;
     for (
       let nodeId = 0, nodeOffset = 0;
@@ -921,9 +907,6 @@ export function executeCompactSemanticRecipes(
             parameter1: 0,
           });
         }
-        continue;
-      }
-      if (defCount === 0) {
         continue;
       }
       const nodeStart = nodes[nodeOffset + 2];
@@ -980,7 +963,6 @@ export function executeCompactSemanticRecipes(
       if (referencesByDefinition === undefined) {
         referencesByDefinition = new Array(defCount);
       }
-      hasReferences = true;
       const references = referencesByDefinition[ownerSymbol];
       if (references === undefined) {
         referencesByDefinition[ownerSymbol] = [target];
@@ -990,12 +972,12 @@ export function executeCompactSemanticRecipes(
     }
   }
 
-  if (hasReferences && referencesByDefinition !== undefined) {
+  if (referencesByDefinition !== undefined) {
     reportReferenceCycles(
       defCount,
       defStarts,
       defEnds,
-      defNodeIds,
+      symWords,
       referencesByDefinition,
       diagnostics,
     );
@@ -1008,31 +990,15 @@ export function executeCompactSemanticRecipes(
   ) {
     const tokenStart = tokens[tokenOffset + 1];
     const tokenEnd = tokens[tokenOffset + 2];
-    const spanLength = tokenEnd - tokenStart;
-    // No decimal spelling below ten units can exceed the signed i32 bounds.
-    if (spanLength < 10) {
-      continue;
-    }
-    const firstCode = source.charCodeAt(tokenStart);
-    let digits = spanLength;
-    if (firstCode === 45) {
-      digits -= 1;
-      if (digits < 10) {
-        continue;
-      }
-    } else if (firstCode < 48 || firstCode > 57) {
-      continue;
-    }
-    if (!isDecimalIntegerSpan(source, tokenStart, tokenEnd)) {
-      continue;
-    }
-    const integer = BigInt(source.slice(tokenStart, tokenEnd));
-    const isI32MinimumMagnitude = integer === 2147483648n &&
+    // A shorter decimal cannot exceed either signed i32 bound.
+    if (tokenEnd - tokenStart < 10) continue;
+    const integer = boundedDecimal(source, tokenStart, tokenEnd);
+    const isI32MinimumMagnitude = integer === 2147483648 &&
       tokenStart > 0 &&
       source.charCodeAt(tokenStart - 1) === 45;
     if (
-      integer < -2147483648n ||
-      (integer > 2147483647n && !isI32MinimumMagnitude)
+      integer < -2147483648 ||
+      (integer > 2147483647 && !isI32MinimumMagnitude)
     ) {
       diagnostics.push({
         code: DIAGNOSTIC_INTEGER_BOUNDS,
@@ -1067,8 +1033,12 @@ export function executeCompactSemanticRecipes(
       const tokenOffset = tokenIndex * TOKEN_WORDS;
       const tokenStart = tokens[tokenOffset + 1];
       const tokenEnd = tokens[tokenOffset + 2];
-      const count = BigInt(source.slice(tokenStart, tokenEnd));
-      if (count < 0n || count > 1_000_000n) {
+      let count = boundedDecimal(source, tokenStart, tokenEnd);
+      if (Number.isNaN(count)) {
+        // Preserve the accepted non-decimal forms and syntax errors.
+        count = Number(BigInt(source.slice(tokenStart, tokenEnd)));
+      }
+      if (count < 0 || count > 1_000_000) {
         diagnostics.push({
           code: DIAGNOSTIC_REPEAT_LIMIT,
           start: tokenStart,
@@ -1114,69 +1084,65 @@ function compactTokenForField(
   return -1;
 }
 
-function isDecimalIntegerSpan(
-  source: string,
-  start: number,
-  end: number,
-): boolean {
-  if (start >= end) {
-    return false;
+// Keep enough magnitude for both bounds checks without constructing a
+// BigInt for a user-sized decimal. A trailing non-digit still invalidates it.
+function boundedDecimal(source: string, start: number, end: number): number {
+  const negative = source.charCodeAt(start) === 45;
+  if (negative) start++;
+  if (start >= end) return NaN;
+  let value = 0;
+  for (let index = start; index < end; index++) {
+    const digit = source.charCodeAt(index) - 48;
+    if (!(digit >= 0 && digit <= 9)) return NaN;
+    if (value <= 2147483648) value = value * 10 + digit;
   }
-  let cursor = start;
-  if (source.charCodeAt(cursor) === 45) {
-    cursor += 1;
-  }
-  if (cursor >= end) {
-    return false;
-  }
-  while (cursor < end) {
-    const code = source.charCodeAt(cursor);
-    if (code < 48 || code > 57) {
-      return false;
-    }
-    cursor += 1;
-  }
-  return true;
+  if (negative) return -value;
+  return value;
 }
 
 function reportReferenceCycles(
   defCount: number,
   defStarts: Int32Array,
   defEnds: Int32Array,
-  defNodeIds: Int32Array,
+  symbols: Int32Array,
   referencesByDefinition: readonly (readonly number[] | undefined)[],
   diagnostics: RawDiagnostic[],
 ): void {
+  // Preserve DFS diagnostic order without consuming a call frame per edge.
+  const active = 1;
+  const reported = 2;
+  const done = 3;
   const states = new Uint8Array(defCount);
-  const visit = (symbol: number): void => {
-    const state = states[symbol];
-    if ((state & 2) !== 0) {
-      return;
-    }
-    if ((state & 1) !== 0) {
-      if ((state & 4) === 0) {
+  const stack = new Int32Array(defCount);
+  const nextEdge = new Uint32Array(defCount);
+  for (let root = 0; root < defCount; root++) {
+    if (states[root] !== 0) continue;
+    let depth = 1;
+    stack[0] = root;
+    states[root] = active;
+    while (depth > 0) {
+      const symbol = stack[depth - 1];
+      const references = referencesByDefinition[symbol];
+      if (references === undefined || nextEdge[symbol] === references.length) {
+        states[symbol] = done;
+        depth--;
+        continue;
+      }
+      const target = references[nextEdge[symbol]++];
+      if (states[target] === 0) {
+        stack[depth++] = target;
+        states[target] = active;
+      } else if (states[target] === active) {
         diagnostics.push({
           code: DIAGNOSTIC_REFERENCE_CYCLE,
-          start: defStarts[symbol],
-          end: defEnds[symbol],
-          subjectId: defNodeIds[symbol],
-          parameter0: symbol,
+          start: defStarts[target],
+          end: defEnds[target],
+          subjectId: symbols[target * 6 + 5],
+          parameter0: target,
           parameter1: 0,
         });
-        states[symbol] = state | 4;
-      }
-      return;
-    }
-    states[symbol] = state | 1;
-    const references = referencesByDefinition[symbol];
-    if (references !== undefined) {
-      for (let index = 0; index < references.length; index += 1) {
-        visit(references[index]);
+        states[target] = reported;
       }
     }
-    states[symbol] = (states[symbol] & ~1) | 2;
-  };
-  for (let symbol = 0; symbol < defCount; symbol += 1) {
-    visit(symbol);
   }
 }

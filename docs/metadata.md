@@ -21,17 +21,13 @@ longer accepted. Schema version `2` is the current stable metadata schema.
 Additive fields may be accepted in compatible releases; incompatible selector or
 default changes need a new schema version or a documented breaking release.
 
-## Portable Runtime Metadata
+## Runtime Metadata
 
-The Wasm target consumes the portable parser plan. Metadata that affects parser
-semantics must lower into that plan deterministically. External scanner metadata
-is rejected at the metadata boundary rather than silently changing runtime
-semantics.
-
-Tree-sitter grammar metadata affects only `grammar.js`; it does not change Wasm
-runtime behavior. External scanner metadata remains unsupported. Use contextual
-tokens for syntax-sensitive lexing and account for the target-specific trailing
-guard limitation described in the grammar guide.
+The Wasm compiler builds a lexer plan directly from the analyzed grammar. The
+optional `gpuFrontend` section describes the islands used for parsing.
+Tree-sitter rule metadata shapes the generated grammar independently. Baba
+rejects external scanner metadata. Use contextual tokens and check the trailing
+guard limitations in the [grammar guide](grammar.md).
 
 ### GPU Frontend Profile
 

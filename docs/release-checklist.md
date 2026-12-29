@@ -35,10 +35,11 @@ Manual review:
 - Wasm cold start and small-file parse numbers are present in the benchmark
   report;
 - embedded Rust `parser.wasm` bytes match `src/targets/runtime/wasm_engine_rs`;
-- runtime implementation manifest rebuild sources remain intentionally private
-  while their embedded Wasm artifacts are included in the publish payload;
+- the package includes the embedded grammar parser and production engine, and
+  excludes the private build manifest and standalone SIMD benchmark;
 - README and target docs match the actual generated output shape;
 - generated parser APIs in README, docs, and examples mention only the current
-  cursor parse, lazy lex tape, validation trace, reset, and dispose surface;
+  cursor parse, lazy lex tape, validation, incremental document, reset and
+  dispose methods;
 - docs describe current behavior only and do not include stale migration labels
   or historical design notes.

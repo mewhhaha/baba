@@ -29,16 +29,11 @@ runners consume the current island frontend and generated Wasm lexer APIs.
 
 ## Publish Policy
 
-Generated example outputs are not published. The package includes example inputs
-and user-owned runners:
-
-- `examples/README.md`;
-- each example `README.md`, `deno.json`, `grammar.baba`, and `baba.json`;
-- sample programs under `examples/*/programs`;
-- example runners such as `interpreter.ts` and `demo.ts`.
-
-Consumers that want generated artifacts should regenerate them from the example
-source files.
+Use the
+[repository examples](https://github.com/mewhhaha/baba/tree/main/examples) for
+the grammars, metadata, sample programs and runners. The published package
+excludes the entire examples directory. Regenerate the parser locally before
+running an example.
 
 ## Reproducing Examples
 

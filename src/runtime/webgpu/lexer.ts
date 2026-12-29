@@ -31,7 +31,17 @@ import {
 } from "./kernel_wgsl.ts";
 import type { WebGpuRuntime, WebGpuRuntimeLease } from "./context.ts";
 
+interface LexerWorkgroups {
+  readonly passX: number;
+  readonly passZ: number;
+  readonly passB: number;
+  readonly passDf: number;
+  readonly passE1: number;
+  readonly single: number;
+}
+
 interface KernelStage {
+  readonly grid: keyof LexerWorkgroups;
   /** Reporting name; the key used in `GpuLexTimings.stagesMs`. */
   readonly label: string;
   /** WGSL entry point in the generated kernel source. */
@@ -47,15 +57,15 @@ interface KernelStage {
  * as a pipeline-creation failure instead of a wrong-table error here.
  */
 const STAGES: readonly KernelStage[] = [
-  { label: "pass_x_sweep", entryPoint: "pass_x" },
-  { label: "pass_y_segscan", entryPoint: "pass_y" },
-  { label: "pass_z_finalize", entryPoint: "pass_z" },
-  { label: "pass_b_double", entryPoint: "pass_b" },
-  { label: "pass_c_entries", entryPoint: "pass_c" },
-  { label: "pass_d_counts", entryPoint: "pass_d" },
-  { label: "pass_e1_blockscan", entryPoint: "pass_e1" },
-  { label: "pass_e2_blockoffsets", entryPoint: "pass_e2" },
-  { label: "pass_f_emit", entryPoint: "pass_f" },
+  { label: "pass_x_sweep", entryPoint: "pass_x", grid: "passX" },
+  { label: "pass_y_segscan", entryPoint: "pass_y", grid: "single" },
+  { label: "pass_z_finalize", entryPoint: "pass_z", grid: "passZ" },
+  { label: "pass_b_double", entryPoint: "pass_b", grid: "passB" },
+  { label: "pass_c_entries", entryPoint: "pass_c", grid: "single" },
+  { label: "pass_d_counts", entryPoint: "pass_d", grid: "passDf" },
+  { label: "pass_e1_blockscan", entryPoint: "pass_e1", grid: "passE1" },
+  { label: "pass_e2_blockoffsets", entryPoint: "pass_e2", grid: "single" },
+  { label: "pass_f_emit", entryPoint: "pass_f", grid: "passDf" },
 ];
 
 export const GPU_LEX_STAGE_LABELS = STAGES.map((stage) => stage.label);
@@ -221,6 +231,19 @@ export interface GpuLexerOptions {
   readonly debugMaxWorkgroupsPerDimension?: number;
 }
 
+interface LexerLayout {
+  readonly totalStart: number;
+  readonly n: number;
+  readonly capacityRecords: number;
+  readonly srcBytes: number;
+  readonly posBytes: number;
+  readonly auxU32: number;
+  readonly compactRecordBytes: number;
+  readonly stagingBytes: number;
+  readonly segmentLog2: number;
+  readonly workgroups: LexerWorkgroups;
+}
+
 interface SizedBuffer {
   buffer: GPUBuffer;
   size: number;
@@ -367,14 +390,6 @@ export class WebGpuLexer {
   #records: SizedBuffer | null = null;
   #staging: SizedBuffer | null = null;
   #bindGroup: GPUBindGroup | null = null;
-  #bindGroupKey = "";
-  /**
-   * Bumped whenever any bound buffer object is replaced. The bind-group cache
-   * key includes it, so a cached bind group can never outlive the buffers it
-   * points at (sizes alone are not enough: `destroy()` followed by a re-lex of
-   * the same input reproduces identical sizes).
-   */
-  #bufferGeneration = 0;
   #lexInFlight = false;
   #destroyed = false;
   readonly #paramsScratch = new Uint32Array(13);
@@ -974,7 +989,8 @@ export class WebGpuLexer {
     if (current !== null) {
       current.buffer.destroy();
     }
-    this.#bufferGeneration += 1;
+    // Every replacement invalidates the group that referenced the old buffer.
+    this.#bindGroup = null;
     return replacement;
   }
 
@@ -1041,22 +1057,16 @@ export class WebGpuLexer {
       compactRecordBytes: number;
       stagingBytes: number;
     },
-    dispatches: {
-      passX: number;
-      passZ: number;
-      passB: number;
-      passDf: number;
-      passE1: number;
-    },
+    workgroups: LexerWorkgroups,
   ): void {
     const binding = this.limits.maxStorageBufferBindingSize;
-    const bindings: readonly [string, number][] = [
+    const buffers: [string, number][] = [
       ["src", sizes.srcBytes],
       ["nextPos/packedRec/exitPos", sizes.posBytes],
       ["aux", sizes.auxBytes],
       ["compactRecords", sizes.compactRecordBytes],
     ];
-    for (const [name, bytes] of bindings) {
+    for (const [name, bytes] of buffers) {
       if (bytes > binding) {
         throw new GpuLexerCapacityError(
           "maxStorageBufferBindingSize",
@@ -1066,13 +1076,7 @@ export class WebGpuLexer {
         );
       }
     }
-    const buffers: readonly [string, number][] = [
-      ["src", sizes.srcBytes],
-      ["nextPos/packedRec/exitPos", sizes.posBytes],
-      ["aux", sizes.auxBytes],
-      ["compactRecords", sizes.compactRecordBytes],
-      ["staging", sizes.stagingBytes],
-    ];
+    buffers.push(["staging", sizes.stagingBytes]);
     for (const [name, bytes] of buffers) {
       if (bytes > this.limits.maxBufferSize) {
         throw new GpuLexerCapacityError(
@@ -1090,11 +1094,11 @@ export class WebGpuLexer {
     // surface as a dropped command buffer rather than an error.
     const perDimension = this.limits.maxComputeWorkgroupsPerDimension;
     const grids: readonly [string, number][] = [
-      ["pass_x", dispatches.passX],
-      ["pass_z", dispatches.passZ],
-      ["pass_b", dispatches.passB],
-      ["pass_d/pass_f", dispatches.passDf],
-      ["pass_e1", dispatches.passE1],
+      ["pass_x", workgroups.passX],
+      ["pass_z", workgroups.passZ],
+      ["pass_b", workgroups.passB],
+      ["pass_d/pass_f", workgroups.passDf],
+      ["pass_e1", workgroups.passE1],
     ];
     for (const [name, workgroups] of grids) {
       if (workgroups > perDimension) {
@@ -1108,10 +1112,7 @@ export class WebGpuLexer {
     }
   }
 
-  async lex(
-    units: Uint16Array,
-    options: GpuLexerOptions = {},
-  ): Promise<GpuLexResult> {
+  #assertUsable(): void {
     if (this.#destroyed) {
       throw new Error("This WebGpuLexer has been destroyed.");
     }
@@ -1123,6 +1124,13 @@ export class WebGpuLexer {
         `WebGPU device was lost: ${this.#kernel.deviceLost.reason}`,
       );
     }
+  }
+
+  async lex(
+    units: Uint16Array,
+    options: GpuLexerOptions = {},
+  ): Promise<GpuLexResult> {
+    this.#assertUsable();
     if (options.borrowRecords === true) {
       throw new TypeError(
         "borrowRecords is unsupported because compact GPU records must be expanded into the public four-word layout.",
@@ -1157,17 +1165,7 @@ export class WebGpuLexer {
     units: Uint16Array,
     options: GpuLexerOptions = {},
   ): Promise<GpuCompactLexResult> {
-    if (this.#destroyed) {
-      throw new Error("This WebGpuLexer has been destroyed.");
-    }
-    if (this.#runtime !== undefined) {
-      this.#runtime.assertUsable();
-    }
-    if (this.#kernel.deviceLost.reason !== null) {
-      throw new Error(
-        `WebGPU device was lost: ${this.#kernel.deviceLost.reason}`,
-      );
-    }
+    this.#assertUsable();
     if (options.borrowRecords === true) {
       throw new TypeError(
         "lexCompact() returns owned records and does not support borrowRecords.",
@@ -1206,256 +1204,33 @@ export class WebGpuLexer {
     units: Uint16Array,
     options: GpuLexerOptions = {},
   ): GpuIntegratedLexEncoding {
-    if (this.#destroyed) {
-      throw new Error("This WebGpuLexer has been destroyed.");
-    }
-    if (this.#runtime !== undefined) {
-      this.#runtime.assertUsable();
-    }
-    if (this.#kernel.deviceLost.reason !== null) {
-      throw new Error(
-        `WebGPU device was lost: ${this.#kernel.deviceLost.reason}`,
-      );
-    }
+    this.#assertUsable();
     if (this.#lexInFlight) {
       throw new Error(
         "WebGpuLexer.prepareIntegratedLex() does not support concurrent calls.",
       );
     }
-    let requestedCapacity: number | undefined;
-    if (options.capacityRecords !== undefined) {
-      requestedCapacity = requirePositiveSafeInteger(
-        options.capacityRecords,
-        "capacityRecords",
-      );
-    }
-    let debugWorkgroupLimit: number | undefined;
-    if (options.debugMaxWorkgroupsPerDimension !== undefined) {
-      debugWorkgroupLimit = requirePositiveSafeInteger(
-        options.debugMaxWorkgroupsPerDimension,
-        "debugMaxWorkgroupsPerDimension",
-      );
-    }
-
     this.#lexInFlight = true;
     try {
-      const n = units.length;
-      const numChunks = Math.ceil(n / this.chunkSize);
-      const numBlocks = Math.ceil(numChunks / SCAN_WORKGROUP);
-      const numChunksAlloc = Math.max(1, numChunks);
-      const numBlocksAlloc = Math.max(1, numBlocks);
-      const segmentLog2 = chooseSegmentLog2(n);
-      const numSeg = Math.ceil(n / (1 << segmentLog2));
-      const numSegAlloc = Math.max(1, numSeg);
-      let capacityRecords = n;
-      if (requestedCapacity !== undefined) {
-        capacityRecords = Math.min(n, requestedCapacity);
-      }
-      capacityRecords = Math.max(1, capacityRecords);
-
-      const srcBytes = Math.max(4, Math.ceil(n / 2) * 4);
-      const posBytes = Math.max(4, n * 4);
-      const segSumOff = AUX_HEADER_U32 + 2 * numChunksAlloc +
-        2 * numBlocksAlloc;
-      const auxU32 = segSumOff +
-        numSegAlloc * this.plan.stateCount * SEG_SUMMARY_U32_PER_STATE;
-      const compactRecordBytes = capacityRecords * COMPACT_RECORD_BYTES;
-
-      let perDimension = this.limits.maxComputeWorkgroupsPerDimension;
-      if (debugWorkgroupLimit !== undefined) {
-        perDimension = Math.max(1, Math.min(perDimension, debugWorkgroupLimit));
-      }
-      const passXWorkgroups = Math.min(perDimension, Math.max(1, numSeg));
-      const passZWorkgroups = Math.min(
-        perDimension,
-        Math.max(1, Math.ceil(n / PASS_Z_WORKGROUP)),
-      );
-      const passBWorkgroups = Math.min(
-        perDimension,
-        Math.max(1, numChunks),
-      );
-      const passDfWorkgroups = Math.min(
-        perDimension,
-        Math.max(1, numChunks),
-      );
-      const passE1Workgroups = Math.max(1, numBlocks);
-      this.#checkLimits(
-        n,
-        capacityRecords,
-        {
-          srcBytes,
-          posBytes,
-          auxBytes: auxU32 * 4,
-          compactRecordBytes,
-          stagingBytes: 0,
-        },
-        {
-          passX: passXWorkgroups,
-          passZ: passZWorkgroups,
-          passB: passBWorkgroups,
-          passDf: passDfWorkgroups,
-          passE1: passE1Workgroups,
-        },
-      );
-
-      this.#src = this.#ensure(
-        this.#src,
-        srcBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        "src",
-      );
-      this.#nextPos = this.#ensure(
-        this.#nextPos,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "nextPos",
-      );
-      this.#packedRec = this.#ensure(
-        this.#packedRec,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "packedRec",
-      );
-      this.#exitPos = this.#ensure(
-        this.#exitPos,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "exitPos",
-      );
-      this.#aux = this.#ensure(
-        this.#aux,
-        auxU32 * 4,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        "aux",
-      );
-      this.#records = this.#ensure(
-        this.#records,
-        compactRecordBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        "compactRecords",
-      );
-
-      const key = [
-        this.#bufferGeneration,
-        this.#src.size,
-        this.#nextPos.size,
-        this.#packedRec.size,
-        this.#exitPos.size,
-        this.#aux.size,
-        this.#records.size,
-      ].join(":");
-      if (this.#bindGroup === null || this.#bindGroupKey !== key) {
-        this.#bindGroup = this.device.createBindGroup({
-          layout: this.#kernel.layout,
-          entries: [
-            { binding: 0, resource: { buffer: this.#paramsBuffer } },
-            { binding: 1, resource: { buffer: this.#src.buffer } },
-            { binding: 2, resource: { buffer: this.#kernel.tablesBuffer } },
-            { binding: 3, resource: { buffer: this.#nextPos.buffer } },
-            { binding: 4, resource: { buffer: this.#packedRec.buffer } },
-            { binding: 5, resource: { buffer: this.#exitPos.buffer } },
-            { binding: 6, resource: { buffer: this.#aux.buffer } },
-            { binding: 7, resource: { buffer: this.#records.buffer } },
-          ],
-        });
-        this.#bindGroupKey = key;
-      }
-
-      const wholeWords = n >> 1;
-      if (wholeWords > 0) {
-        this.device.queue.writeBuffer(
-          this.#src.buffer,
-          0,
-          units.buffer as ArrayBuffer,
-          units.byteOffset,
-          wholeWords * 4,
-        );
-      }
-      if ((n & 1) === 1) {
-        this.#tailUnitScratch[0] = units[n - 1];
-        this.device.queue.writeBuffer(
-          this.#src.buffer,
-          wholeWords * 4,
-          this.#tailUnitScratch,
-        );
-      }
-      const params = this.#paramsScratch;
-      params[0] = n;
-      params[1] = numChunks;
-      params[2] = numBlocks;
-      params[3] = capacityRecords;
-      params[4] = AUX_HEADER_U32;
-      params[5] = AUX_HEADER_U32 + numChunksAlloc;
-      params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
-      params[7] = numSeg;
-      params[8] = segSumOff;
-      params[9] = passXWorkgroups;
-      params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
-      params[11] = passBWorkgroups;
-      params[12] = passDfWorkgroups;
-      this.device.queue.writeBuffer(this.#paramsBuffer, 0, params);
-
-      const bindGroup = this.#bindGroup;
-      const sourceBuffer = this.#src.buffer;
-      const recordsBuffer = this.#records.buffer;
-      const metadataBuffer = this.#aux.buffer;
-      const dispatches: readonly [string, number, string][] = [
-        ["pass_x_sweep", passXWorkgroups, `pass_x_sweep:${segmentLog2}`],
-        ["pass_y_segscan", 1, "pass_y_segscan"],
-        ["pass_z_finalize", passZWorkgroups, `pass_z_finalize:${segmentLog2}`],
-        ["pass_b_double", passBWorkgroups, "pass_b_double"],
-        ["pass_c_entries", 1, "pass_c_entries"],
-        ["pass_d_counts", passDfWorkgroups, "pass_d_counts"],
-        ["pass_e1_blockscan", passE1Workgroups, "pass_e1_blockscan"],
-        ["pass_e2_blockoffsets", 1, "pass_e2_blockoffsets"],
-        ["pass_f_emit", passDfWorkgroups, "pass_f_emit"],
-      ];
+      const layout = this.#layout(units, options, false);
+      const { sourceBuffer, recordsBuffer, metadataBuffer, bindGroup } = this
+        .#upload(units, layout);
       let released = false;
       return {
         sourceBuffer,
         recordsBuffer,
         metadataBuffer,
-        capacityRecords,
-        stageCount: dispatches.length,
+        capacityRecords: layout.capacityRecords,
+        stageCount: STAGES.length,
         encode: (encoder, querySet, firstQuery) => {
-          if (querySet === null) {
-            // Each compute dispatch has its own WebGPU usage scope, which keeps
-            // dependent storage-buffer stages ordered inside this pass.
-            const pass = encoder.beginComputePass({
-              label: "baba integrated lexer",
-            });
-            pass.setBindGroup(0, bindGroup);
-            for (const [, workgroups, pipelineKey] of dispatches) {
-              const pipeline = this.#kernel.pipelines.get(pipelineKey);
-              if (pipeline === undefined) {
-                throw new Error(`Missing compute pipeline ${pipelineKey}.`);
-              }
-              pass.setPipeline(pipeline);
-              pass.dispatchWorkgroups(workgroups);
-            }
-            pass.end();
-            return;
-          }
-          for (let index = 0; index < dispatches.length; index += 1) {
-            const [stage, workgroups, pipelineKey] = dispatches[index];
-            const pipeline = this.#kernel.pipelines.get(pipelineKey);
-            if (pipeline === undefined) {
-              throw new Error(`Missing compute pipeline ${pipelineKey}.`);
-            }
-            const descriptor: GPUComputePassDescriptor = { label: stage };
-            if (querySet !== null) {
-              descriptor.timestampWrites = {
-                querySet,
-                beginningOfPassWriteIndex: firstQuery + index * 2,
-                endOfPassWriteIndex: firstQuery + index * 2 + 1,
-              };
-            }
-            const pass = encoder.beginComputePass(descriptor);
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, bindGroup);
-            pass.dispatchWorkgroups(workgroups);
-            pass.end();
-          }
+          this.#encode(
+            encoder,
+            bindGroup,
+            layout,
+            querySet,
+            firstQuery,
+            true,
+          );
         },
         release: () => {
           if (released) {
@@ -1471,11 +1246,11 @@ export class WebGpuLexer {
     }
   }
 
-  async #lexInternal(
+  #layout(
     units: Uint16Array,
-    recordFormat: "expanded" | "compact",
-    options: GpuLexerOptions = {},
-  ): Promise<GpuLexExecutionResult> {
+    options: GpuLexerOptions,
+    readback: boolean,
+  ): LexerLayout {
     let requestedCapacity: number | undefined;
     if (options.capacityRecords !== undefined) {
       requestedCapacity = requirePositiveSafeInteger(
@@ -1490,10 +1265,10 @@ export class WebGpuLexer {
         "debugMaxWorkgroupsPerDimension",
       );
     }
-    const totalStart = performance.now();
+    let totalStart = 0;
+    if (readback) totalStart = performance.now();
     const n = units.length;
-    const chunkSize = this.chunkSize;
-    const numChunks = Math.ceil(n / chunkSize);
+    const numChunks = Math.ceil(n / this.chunkSize);
     const numBlocks = Math.ceil(numChunks / SCAN_WORKGROUP);
     const numChunksAlloc = Math.max(1, numChunks);
     const numBlocksAlloc = Math.max(1, numBlocks);
@@ -1520,7 +1295,8 @@ export class WebGpuLexer {
     const auxU32 = segSumOff +
       numSegAlloc * this.plan.stateCount * SEG_SUMMARY_U32_PER_STATE;
     const compactRecordBytes = capacityRecords * COMPACT_RECORD_BYTES;
-    const stagingBytes = STAGING_RECORDS_OFFSET + compactRecordBytes;
+    let stagingBytes = 0;
+    if (readback) stagingBytes = STAGING_RECORDS_OFFSET + compactRecordBytes;
 
     let perDimension = this.limits.maxComputeWorkgroupsPerDimension;
     if (debugWorkgroupLimit !== undefined) {
@@ -1529,18 +1305,23 @@ export class WebGpuLexer {
         Math.min(perDimension, debugWorkgroupLimit),
       );
     }
-    const passXWorkgroups = Math.min(perDimension, Math.max(1, numSeg));
+    const passXWorkgroups = Math.min(perDimension, numSegAlloc);
     const passZWorkgroups = Math.min(
       perDimension,
       Math.max(1, Math.ceil(n / PASS_Z_WORKGROUP)),
     );
-    const passBWorkgroups = Math.min(perDimension, Math.max(1, numChunks));
-    const passDfWorkgroups = Math.min(
-      perDimension,
-      Math.max(1, numChunks),
-    );
-    const passE1Workgroups = Math.max(1, numBlocks);
+    const passBWorkgroups = Math.min(perDimension, numChunksAlloc);
+    const passDfWorkgroups = passBWorkgroups;
+    const passE1Workgroups = numBlocksAlloc;
 
+    const workgroups = {
+      passX: passXWorkgroups,
+      passZ: passZWorkgroups,
+      passB: passBWorkgroups,
+      passDf: passDfWorkgroups,
+      passE1: passE1Workgroups,
+      single: 1,
+    };
     this.#checkLimits(
       n,
       capacityRecords,
@@ -1551,15 +1332,192 @@ export class WebGpuLexer {
         compactRecordBytes,
         stagingBytes,
       },
-      {
-        passX: passXWorkgroups,
-        passZ: passZWorkgroups,
-        passB: passBWorkgroups,
-        passDf: passDfWorkgroups,
-        passE1: passE1Workgroups,
-      },
+      workgroups,
     );
 
+    const params = this.#paramsScratch;
+    params[0] = n;
+    params[1] = numChunks;
+    params[2] = numBlocks;
+    params[3] = capacityRecords;
+    params[4] = AUX_HEADER_U32;
+    params[5] = AUX_HEADER_U32 + numChunksAlloc;
+    params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
+    params[7] = numSeg;
+    params[8] = segSumOff;
+    params[9] = passXWorkgroups;
+    params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
+    params[11] = passBWorkgroups;
+    params[12] = passDfWorkgroups;
+    return {
+      totalStart,
+      n,
+      capacityRecords,
+      srcBytes,
+      posBytes,
+      auxU32,
+      compactRecordBytes,
+      stagingBytes,
+      workgroups,
+      segmentLog2,
+    };
+  }
+
+  #upload(units: Uint16Array, layout: LexerLayout) {
+    const { n, srcBytes, posBytes, auxU32, compactRecordBytes, stagingBytes } =
+      layout;
+    this.#src = this.#ensure(
+      this.#src,
+      srcBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      "src",
+    );
+    this.#nextPos = this.#ensure(
+      this.#nextPos,
+      posBytes,
+      GPUBufferUsage.STORAGE,
+      "nextPos",
+    );
+    this.#packedRec = this.#ensure(
+      this.#packedRec,
+      posBytes,
+      GPUBufferUsage.STORAGE,
+      "packedRec",
+    );
+    this.#exitPos = this.#ensure(
+      this.#exitPos,
+      posBytes,
+      GPUBufferUsage.STORAGE,
+      "exitPos",
+    );
+    this.#aux = this.#ensure(
+      this.#aux,
+      auxU32 * 4,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      "aux",
+    );
+    this.#records = this.#ensure(
+      this.#records,
+      compactRecordBytes,
+      GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      "compactRecords",
+    );
+    if (stagingBytes > 0) {
+      this.#staging = this.#ensure(
+        this.#staging,
+        stagingBytes,
+        GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        "staging",
+      );
+    }
+    if (this.#bindGroup === null) {
+      this.#bindGroup = this.device.createBindGroup({
+        layout: this.#kernel.layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.#paramsBuffer } },
+          { binding: 1, resource: { buffer: this.#src.buffer } },
+          { binding: 2, resource: { buffer: this.#kernel.tablesBuffer } },
+          { binding: 3, resource: { buffer: this.#nextPos.buffer } },
+          { binding: 4, resource: { buffer: this.#packedRec.buffer } },
+          { binding: 5, resource: { buffer: this.#exitPos.buffer } },
+          { binding: 6, resource: { buffer: this.#aux.buffer } },
+          { binding: 7, resource: { buffer: this.#records.buffer } },
+        ],
+      });
+    }
+    // --- upload -------------------------------------------------------------
+    let uploadStart = 0;
+    if (stagingBytes > 0) uploadStart = performance.now();
+    const wholeWords = n >> 1;
+    if (wholeWords > 0) {
+      this.device.queue.writeBuffer(
+        this.#src.buffer,
+        0,
+        units.buffer as ArrayBuffer,
+        units.byteOffset,
+        wholeWords * 4,
+      );
+    }
+    if ((n & 1) === 1) {
+      this.#tailUnitScratch[0] = units[n - 1];
+      this.device.queue.writeBuffer(
+        this.#src.buffer,
+        wholeWords * 4,
+        this.#tailUnitScratch,
+      );
+    }
+
+    this.device.queue.writeBuffer(this.#paramsBuffer, 0, this.#paramsScratch);
+    return {
+      bindGroup: this.#bindGroup,
+      sourceBuffer: this.#src.buffer,
+      recordsBuffer: this.#records.buffer,
+      metadataBuffer: this.#aux.buffer,
+      uploadStart,
+    };
+  }
+
+  #encode(
+    encoder: GPUCommandEncoder,
+    bindGroup: GPUBindGroup,
+    layout: LexerLayout,
+    querySet: GPUQuerySet | null,
+    firstQuery: number,
+    integrated: boolean,
+  ): void {
+    // When integrated without timestamps all stages share one compute pass.
+    // Dispatches still have distinct WebGPU usage scopes.
+    let batch: GPUComputePassEncoder | undefined;
+    if (integrated && querySet === null) {
+      batch = encoder.beginComputePass({ label: "baba integrated lexer" });
+      batch.setBindGroup(0, bindGroup);
+    }
+    for (let index = 0; index < STAGES.length; index++) {
+      const { label, entryPoint, grid } = STAGES[index];
+      const workgroups = layout.workgroups[grid];
+      let pipelineKey = label;
+      if (entryPoint === "pass_x" || entryPoint === "pass_z") {
+        pipelineKey = `${label}:${layout.segmentLog2}`;
+      }
+      const pipeline = this.#kernel.pipelines.get(pipelineKey);
+      if (pipeline === undefined) {
+        throw new Error(`Missing compute pipeline ${pipelineKey}.`);
+      }
+      if (batch !== undefined) {
+        batch.setPipeline(pipeline);
+        batch.dispatchWorkgroups(workgroups);
+        continue;
+      }
+      const descriptor: GPUComputePassDescriptor = { label };
+      if (querySet !== null) {
+        descriptor.timestampWrites = {
+          querySet,
+          beginningOfPassWriteIndex: firstQuery + index * 2,
+          endOfPassWriteIndex: firstQuery + index * 2 + 1,
+        };
+      }
+      const pass = encoder.beginComputePass(descriptor);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(workgroups);
+      pass.end();
+    }
+    batch?.end();
+  }
+
+  async #lexInternal(
+    units: Uint16Array,
+    recordFormat: "expanded" | "compact",
+    options: GpuLexerOptions = {},
+  ): Promise<GpuLexExecutionResult> {
+    const layout = this.#layout(units, options, true);
+    const {
+      n,
+      totalStart,
+      capacityRecords,
+      stagingBytes,
+      compactRecordBytes,
+    } = layout;
     // Everything from here on is guarded: a validation or OOM fault would
     // otherwise drop the whole command buffer and leave the host reading the
     // PREVIOUS submit's staging contents with overflow === false.
@@ -1576,150 +1534,24 @@ export class WebGpuLexer {
     let mapping: Promise<void> | null = null;
     let gpuOperationFailure: { readonly cause: unknown } | null = null;
     try {
-      this.#src = this.#ensure(
-        this.#src,
-        srcBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        "src",
-      );
-      this.#nextPos = this.#ensure(
-        this.#nextPos,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "nextPos",
-      );
-      this.#packedRec = this.#ensure(
-        this.#packedRec,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "packedRec",
-      );
-      this.#exitPos = this.#ensure(
-        this.#exitPos,
-        posBytes,
-        GPUBufferUsage.STORAGE,
-        "exitPos",
-      );
-      this.#aux = this.#ensure(
-        this.#aux,
-        auxU32 * 4,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        "aux",
-      );
-      this.#records = this.#ensure(
-        this.#records,
-        compactRecordBytes,
-        GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-        "compactRecords",
-      );
-      this.#staging = this.#ensure(
-        this.#staging,
-        stagingBytes,
-        GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-        "staging",
-      );
-
-      const key = [
-        this.#bufferGeneration,
-        this.#src.size,
-        this.#nextPos.size,
-        this.#packedRec.size,
-        this.#exitPos.size,
-        this.#aux.size,
-        this.#records.size,
-      ].join(":");
-      if (this.#bindGroup === null || this.#bindGroupKey !== key) {
-        this.#bindGroup = this.device.createBindGroup({
-          layout: this.#kernel.layout,
-          entries: [
-            { binding: 0, resource: { buffer: this.#paramsBuffer } },
-            { binding: 1, resource: { buffer: this.#src.buffer } },
-            { binding: 2, resource: { buffer: this.#kernel.tablesBuffer } },
-            { binding: 3, resource: { buffer: this.#nextPos.buffer } },
-            { binding: 4, resource: { buffer: this.#packedRec.buffer } },
-            { binding: 5, resource: { buffer: this.#exitPos.buffer } },
-            { binding: 6, resource: { buffer: this.#aux.buffer } },
-            { binding: 7, resource: { buffer: this.#records.buffer } },
-          ],
-        });
-        this.#bindGroupKey = key;
-      }
-
-      // --- upload -------------------------------------------------------------
-      uploadStart = performance.now();
-      const wholeWords = n >> 1;
-      if (wholeWords > 0) {
-        this.device.queue.writeBuffer(
-          this.#src.buffer,
-          0,
-          units.buffer as ArrayBuffer,
-          units.byteOffset,
-          wholeWords * 4,
-        );
-      }
-      if ((n & 1) === 1) {
-        this.#tailUnitScratch[0] = units[n - 1];
-        this.device.queue.writeBuffer(
-          this.#src.buffer,
-          wholeWords * 4,
-          this.#tailUnitScratch,
-        );
-      }
-
-      const params = this.#paramsScratch;
-      params[0] = n;
-      params[1] = numChunks;
-      params[2] = numBlocks;
-      params[3] = capacityRecords;
-      params[4] = AUX_HEADER_U32;
-      params[5] = AUX_HEADER_U32 + numChunksAlloc;
-      params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
-      params[7] = numSeg;
-      params[8] = segSumOff;
-      params[9] = passXWorkgroups;
-      params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
-      params[11] = passBWorkgroups;
-      params[12] = passDfWorkgroups;
-      this.device.queue.writeBuffer(this.#paramsBuffer, 0, params);
+      const uploaded = this.#upload(units, layout);
+      uploadStart = uploaded.uploadStart;
       uploadEnd = performance.now();
 
       // --- encode -------------------------------------------------------------
       encodeStart = performance.now();
       const encoder = this.device.createCommandEncoder();
-      const dispatches: readonly [string, number, string][] = [
-        ["pass_x_sweep", passXWorkgroups, `pass_x_sweep:${segmentLog2}`],
-        ["pass_y_segscan", 1, "pass_y_segscan"],
-        ["pass_z_finalize", passZWorkgroups, `pass_z_finalize:${segmentLog2}`],
-        ["pass_b_double", passBWorkgroups, "pass_b_double"],
-        ["pass_c_entries", 1, "pass_c_entries"],
-        ["pass_d_counts", passDfWorkgroups, "pass_d_counts"],
-        ["pass_e1_blockscan", passE1Workgroups, "pass_e1_blockscan"],
-        ["pass_e2_blockoffsets", 1, "pass_e2_blockoffsets"],
-        ["pass_f_emit", passDfWorkgroups, "pass_f_emit"],
-      ];
-      for (let index = 0; index < dispatches.length; index += 1) {
-        const [stage, workgroups, pipelineKey] = dispatches[index];
-        const pipeline = this.#kernel.pipelines.get(pipelineKey);
-        if (pipeline === undefined) {
-          throw new Error(`Missing compute pipeline ${pipelineKey}.`);
-        }
-        const descriptor: GPUComputePassDescriptor = { label: stage };
-        if (this.#querySet !== null) {
-          descriptor.timestampWrites = {
-            querySet: this.#querySet,
-            beginningOfPassWriteIndex: index * 2,
-            endOfPassWriteIndex: index * 2 + 1,
-          };
-        }
-        const pass = encoder.beginComputePass(descriptor);
-        pass.setPipeline(pipeline);
-        pass.setBindGroup(0, this.#bindGroup);
-        pass.dispatchWorkgroups(workgroups);
-        pass.end();
-      }
-
+      this.#encode(
+        encoder,
+        uploaded.bindGroup,
+        layout,
+        this.#querySet,
+        0,
+        false,
+      );
+      expect(this.#staging, "GPU lex needs a staging buffer.");
       encoder.copyBufferToBuffer(
-        this.#aux.buffer,
+        uploaded.metadataBuffer,
         0,
         this.#staging.buffer,
         0,
@@ -1742,7 +1574,7 @@ export class WebGpuLexer {
         );
       }
       encoder.copyBufferToBuffer(
-        this.#records.buffer,
+        uploaded.recordsBuffer,
         0,
         this.#staging.buffer,
         STAGING_RECORDS_OFFSET,
@@ -1787,7 +1619,6 @@ export class WebGpuLexer {
       if (this.#staging !== null) {
         this.#staging.buffer.unmap();
       }
-      this.#bindGroupKey = "";
       this.#bindGroup = null;
       throw new Error(
         `GPU lex of ${n} UTF-16 units failed before readback: ${
@@ -1806,7 +1637,6 @@ export class WebGpuLexer {
       stagingBuffer.unmap();
       // A faulted submit leaves stale bytes in the staging buffer; the cached
       // bind group may also be invalid. Force a rebuild rather than reusing it.
-      this.#bindGroupKey = "";
       this.#bindGroup = null;
       const parts: string[] = [];
       if (scopes.validation !== null) {
@@ -1998,12 +1828,7 @@ export class WebGpuLexer {
     this.#aux = null;
     this.#records = null;
     this.#staging = null;
-    // The bind group points at the buffers just destroyed. Sizes alone are not a
-    // safe cache key here: re-lexing the same input reproduces identical sizes,
-    // which would match a stale key and reuse a bind group over dead buffers.
     this.#bindGroup = null;
-    this.#bindGroupKey = "";
-    this.#bufferGeneration += 1;
     this.#kernel.users -= 1;
     if (this.#kernel.users === 0) {
       this.#kernel.tablesBuffer.destroy();
