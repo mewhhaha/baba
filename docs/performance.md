@@ -17,13 +17,20 @@ reads every field pay for different parts of the parser.
 
 Use the same machine, Deno and V8 versions, fixtures, sample counts and warmups.
 Keep each compiler with its own generated files and loader. The paired
-benchmarks load both checkouts and alternate the order of the measurements.
+benchmarks load both checkouts and alternate the order each round. The first
+warmup can affect how V8 optimizes later calls. Run each comparison twice in
+fresh processes, once with the default `--first before` and once with
+`--first current`. The JSON header records the starting target. If a small
+difference reverses with the order, repeat with two copies of the same commit to
+estimate the measurement noise.
 
 ```sh
 previous=/path/to/previous/checkout
-deno task bench:wasm-setup --before-root "$previous"
-deno task bench:document --before-root "$previous" --warmups 24 --samples 80
-deno task bench:tokens --before-root "$previous" --warmups 12 --samples 50
+for first in before current; do
+  deno task bench:wasm-setup --before-root "$previous" --first "$first"
+  deno task bench:document --before-root "$previous" --first "$first" --warmups 24 --samples 80
+  deno task bench:tokens --before-root "$previous" --first "$first" --warmups 12 --samples 50
+done
 ```
 
 For separate runtime reports, run the first command in each checkout with a

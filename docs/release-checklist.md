@@ -1,8 +1,16 @@
 # Release Checklist
 
-Run these checks before publishing:
+Install the [test prerequisites](contributing.md#prerequisites), including both
+Wasm tools. The repository pins Rust 1.94.0 and the `wasm32-unknown-unknown`
+target. Add `rustfmt` and `clippy` with `rustup component add rustfmt clippy`
+from the checkout.
+
+Run the following checks before publishing. Stop if a command fails.
 
 ```sh
+tree-sitter --version
+wasm-tools --version
+wasmtime --version
 deno fmt --check
 deno lint
 for crate in src/compiler/*_rs src/targets/runtime/*_rs; do
@@ -15,13 +23,13 @@ deno task build:wasm-engine:check
 deno task build:grammar-parser:check
 deno task check
 deno task test
-deno task test:fuzz -- --seed 12345 --max-time-ms 30000 --artifacts tmp/fuzz-artifacts
+deno task test:fuzz --seed 12345 --max-time-ms 30000 --artifacts tmp/fuzz-artifacts
 deno task bootstrap
 deno task bootstrap:check
 for d in examples/funcfuck examples/gpu-duck; do (cd "$d" && deno task test); done
 mkdir -p tmp
 deno task bench:compiler --json tmp/compiler-bench.json
-deno task bench:runtime -- --json runtime-bench.json
+deno task bench:runtime --json tmp/runtime-bench.json
 deno task size:check
 deno task inspect-plan examples/funcfuck/generated/wasm/parser.plan
 deno task publish:dry-run

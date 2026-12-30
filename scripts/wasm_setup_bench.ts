@@ -1,5 +1,9 @@
-import * as compiler from "../src/mod.ts";
-import { createParser } from "../src/runtime/generated_wasm.ts";
+import {
+  benchmarkTargets,
+  buildTargets,
+  distribution,
+} from "./paired_bench.ts";
+import type { createParser } from "../src/runtime/generated_wasm.ts";
 import type {
   CursorParseResult,
   LexTapeResult,
@@ -7,8 +11,6 @@ import type {
   ValidateParseResult,
 } from "../src/runtime/generated_wasm.ts";
 
-const warmups = 20;
-const samples = 100;
 const fixtures = [
   {
     name: "island-statements",
@@ -29,12 +31,6 @@ const fixtures = [
     operations: ["lex"],
   },
 ] as const;
-
-interface Target {
-  readonly name: string;
-  readonly compiler: typeof compiler;
-  readonly factory: typeof createParser;
-}
 
 interface PreparedTarget {
   readonly name: string;
@@ -105,88 +101,23 @@ function measure(
   }
 }
 
-function distribution(values: readonly number[]): {
-  p25Ms: number;
-  medianMs: number;
-} {
-  if (values.length !== samples) {
-    throw new Error(`Expected ${samples} Wasm setup samples.`);
-  }
-  const sorted = [...values].sort((left, right) => left - right);
-  return {
-    p25Ms: sorted[Math.floor(samples / 4)],
-    medianMs: (sorted[samples / 2 - 1] + sorted[samples / 2]) / 2,
-  };
-}
-
-const targets: Target[] = [{
-  name: "current",
-  compiler,
-  factory: createParser,
-}];
-if (Deno.args.length !== 0) {
-  if (Deno.args.length !== 2 || Deno.args[0] !== "--before-root") {
-    throw new Error("Usage: wasm_setup_bench.ts [--before-root PROJECT]");
-  }
-  const cwd = new URL("file:///");
-  cwd.pathname = `${Deno.cwd()}/`;
-  const previousRoot = new URL(`${Deno.args[1]}/`, cwd);
-  const previousCompiler = await import(
-    new URL("src/mod.ts", previousRoot).href
-  ) as typeof compiler;
-  const previousRuntime = await import(
-    new URL("src/runtime/generated_wasm.ts", previousRoot).href
-  ) as typeof import("../src/runtime/generated_wasm.ts");
-  targets.unshift({
-    name: "before",
-    compiler: previousCompiler,
-    factory: previousRuntime.createParser,
-  });
-}
-
+const { targets, settings } = await benchmarkTargets(20, 100);
+const { warmups, samples } = settings;
 console.log(JSON.stringify({
-  deno: Deno.version.deno,
-  v8: Deno.version.v8,
-  warmups,
-  samples,
+  ...settings,
   moduleCompilation: "excluded; precompiled module reused",
 }));
 
 for (const fixture of fixtures) {
   const directory = new URL(`../${fixture.directory}`, import.meta.url);
-  const grammar = await Deno.readTextFile(new URL("grammar.baba", directory));
-  const metadata = await Deno.readTextFile(new URL("baba.json", directory));
   const source = await Deno.readTextFile(new URL(fixture.input, directory));
-  const prepared: PreparedTarget[] = [];
-  for (const target of targets) {
-    const built = target.compiler.compile(grammar, {
-      name: fixture.name,
-      rootRule: "module",
-      targets: ["wasm"],
-      metadata: target.compiler.parseMetadata(metadata),
-    });
-    if (built.bundle === undefined) {
-      throw new Error(JSON.stringify(built.diagnostics));
-    }
-    const wasm = built.bundle.files.find((file) =>
-      file.path === "wasm/parser.wasm"
-    );
-    const plan = built.bundle.files.find((file) =>
-      file.path === "wasm/parser.plan"
-    );
-    if (
-      wasm === undefined || wasm.encoding !== "binary" || plan === undefined ||
-      plan.encoding !== "binary"
-    ) {
-      throw new Error(`Missing ${fixture.name} Wasm artifacts.`);
-    }
-    prepared.push({
-      name: target.name,
-      factory: target.factory,
-      module: new WebAssembly.Module(new Uint8Array(wasm.content).buffer),
-      plan: plan.content,
-    });
-  }
+  const built = await buildTargets(targets, directory, fixture.name);
+  const prepared = built.map(({ name, factory, bytes, plan }) => ({
+    name,
+    factory,
+    module: new WebAssembly.Module(new Uint8Array(bytes).buffer),
+    plan,
+  }));
   for (const operation of fixture.operations) {
     const timings = prepared.map(() => [] as Timing[]);
     for (let round = 0; round < warmups + samples; round++) {

@@ -1,5 +1,4 @@
-import { compile, parseMetadata } from "../src/mod.ts";
-import { createParser } from "../src/runtime/generated_wasm.ts";
+import { benchmarkParsers, type Operation } from "./paired_bench.ts";
 import type {
   IncrementalLexDocument,
   IncrementalParseDocument,
@@ -8,47 +7,10 @@ import type {
   RuleCursor,
 } from "../src/runtime/generated_wasm.ts";
 
-let warmups = 8;
-let samples = 40;
-let beforeRoot: string | undefined;
-for (let index = 0; index < Deno.args.length; index += 2) {
-  const flag = Deno.args[index];
-  const value = Deno.args[index + 1];
-  if (value === undefined) {
-    throw new Error(`Missing value for ${flag}.`);
-  }
-  if (flag === "--before-root") {
-    beforeRoot = value;
-  } else if (flag === "--warmups" || flag === "--samples") {
-    const count = Number(value);
-    if (!Number.isSafeInteger(count) || count < 4) {
-      throw new Error(`${flag} must be an integer of at least 4.`);
-    }
-    if (flag === "--warmups") warmups = count;
-    else samples = count;
-  } else {
-    throw new Error(
-      "Usage: document_bench.ts [--before-root PROJECT] [--warmups COUNT] [--samples COUNT]",
-    );
-  }
-}
-const fixture = new URL(
-  "../fixtures/perf/wasm/island-statements/",
-  import.meta.url,
-);
-const grammar = await Deno.readTextFile(new URL("grammar.baba", fixture));
-const metadata = await Deno.readTextFile(new URL("baba.json", fixture));
 const statement = "let value = other;\n";
 const source = statement.repeat(Math.ceil(512 * 1024 / statement.length));
 const tokenSource = statement.repeat(4096);
 const editAt = source.indexOf("\n", Math.floor(source.length / 2));
-
-interface Operation {
-  readonly name: string;
-  readonly codeUnits: number;
-  readonly run: () => void;
-  readonly verify?: () => void;
-}
 
 function operations(parser: ParserInstance): Operation[] {
   const parsed = parser.createDocument(source, { goal: "parse" });
@@ -454,96 +416,4 @@ function sourcePieceOperations(
   return operations;
 }
 
-function parserFrom(
-  compiler: typeof compile,
-  metadataParser: typeof parseMetadata,
-  factory: typeof createParser,
-): ParserInstance {
-  const built = compiler(grammar, {
-    targets: ["wasm"],
-    metadata: metadataParser(metadata),
-  });
-  if (built.bundle === undefined) {
-    throw new Error(JSON.stringify(built.diagnostics));
-  }
-  const wasm = built.bundle.files.find((file) =>
-    file.path === "wasm/parser.wasm"
-  );
-  const plan = built.bundle.files.find((file) =>
-    file.path === "wasm/parser.plan"
-  );
-  if (
-    wasm === undefined || wasm.encoding !== "binary" || plan === undefined ||
-    plan.encoding !== "binary"
-  ) {
-    throw new Error("Document benchmark fixture has no Wasm runtime or plan.");
-  }
-  return factory({ bytes: wasm.content, plan: plan.content });
-}
-
-const targets = [{
-  name: "current",
-  parser: parserFrom(compile, parseMetadata, createParser),
-}];
-if (beforeRoot !== undefined) {
-  const cwd = new URL("file:///");
-  cwd.pathname = `${Deno.cwd()}/`;
-  const previousRoot = new URL(`${beforeRoot}/`, cwd);
-  const previousCompiler = await import(
-    new URL("src/mod.ts", previousRoot).href
-  ) as typeof import("../src/mod.ts");
-  const previousRuntime = await import(
-    new URL("src/runtime/generated_wasm.ts", previousRoot).href
-  ) as typeof import("../src/runtime/generated_wasm.ts");
-  targets.unshift({
-    name: "before",
-    parser: parserFrom(
-      previousCompiler.compile,
-      previousCompiler.parseMetadata,
-      previousRuntime.createParser,
-    ),
-  });
-}
-
-try {
-  const workloads = targets.map((target) => operations(target.parser));
-  console.log(
-    JSON.stringify({
-      deno: Deno.version.deno,
-      v8: Deno.version.v8,
-      warmups,
-      samples,
-      fragmentedInsertions: 128,
-    }),
-  );
-  for (let operation = 0; operation < workloads[0].length; operation++) {
-    const times = targets.map(() => [] as number[]);
-    for (let warmup = 0; warmup < warmups; warmup++) {
-      for (const workload of workloads) workload[operation].run();
-    }
-    for (let sample = 0; sample < samples; sample++) {
-      let order = targets.map((_, index) => index);
-      if (sample % 2 !== 0) order = order.reverse();
-      for (const target of order) {
-        const started = performance.now();
-        workloads[target][operation].run();
-        times[target].push(performance.now() - started);
-      }
-    }
-    for (let target = 0; target < targets.length; target++) {
-      const verify = workloads[target][operation].verify;
-      if (verify !== undefined) verify();
-      times[target].sort((left, right) => left - right);
-      console.log(JSON.stringify({
-        target: targets[target].name,
-        operation: workloads[target][operation].name,
-        codeUnits: workloads[target][operation].codeUnits,
-        p25Ms: times[target][Math.floor(samples / 4)],
-        medianMs: times[target][Math.floor(samples / 2)],
-        p95Ms: times[target][Math.floor(samples * 0.95)],
-      }));
-    }
-  }
-} finally {
-  for (const target of targets) target.parser.dispose();
-}
+await benchmarkParsers(8, 40, [operations], { fragmentedInsertions: 128 });

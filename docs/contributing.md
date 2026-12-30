@@ -1,6 +1,12 @@
 # Contributing
 
-Status: current contributor workflow.
+## Prerequisites
+
+CI uses Deno 2.9.4. The full test suite also needs Node.js, a C compiler and the
+Tree-sitter CLI on `PATH`. Install the version used by CI with
+`npm install --global tree-sitter-cli@0.25.8`. Install `wasm-tools` and
+`wasmtime` to run the independent Wasm checks. The suite skips those two checks
+when their tools are missing.
 
 ## Local Checks
 
