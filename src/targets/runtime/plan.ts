@@ -390,7 +390,7 @@ function runtimeLexerSpecs(
   }
   for (const literal of literals) {
     specs.push({
-      ast: literalAst(literal.value),
+      ast: literal.value,
       type: "literal",
       priority: 0,
       order: literal.sourceOrder,
@@ -1036,16 +1036,6 @@ function countDfaTransitions(dfa: Dfa): number {
   let count = 0;
   for (const state of dfa.states) count += state.transitions.length;
   return count;
-}
-
-function literalAst(value: string): RegexAst {
-  const items: RegexAst[] = [];
-  for (const char of value) {
-    items.push({ kind: "literal", codePoint: char.codePointAt(0)! });
-  }
-  if (items.length === 0) return { kind: "empty" };
-  if (items.length === 1) return items[0];
-  return { kind: "sequence", items };
 }
 
 function tokenLabel(token: AnalyzedToken): string {

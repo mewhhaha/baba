@@ -39,7 +39,8 @@
   validation. Parse contextual token patterns once.
 - Size lexer edges to their contents, reuse recurring closures and refine sparse
   transition ranges directly. Revisit only the predecessors affected by a
-  partition split.
+  partition split. Link literal code points directly in the combined lexer
+  while preserving existing state limits.
 - Speed up grammar parsing, lexer minimization, cursor type generation, rule
   analysis and batched edits. Keep the portable LR reference planner out of the
   package.

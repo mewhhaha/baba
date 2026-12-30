@@ -1,4 +1,5 @@
 import { buildDfa, minimizeDfa } from "../src/compiler/regex/dfa.ts";
+import { buildLexerDfa } from "../src/compiler/regex/lexer.ts";
 import { buildRegexNfa } from "../src/compiler/regex/nfa.ts";
 import { parsePortableRegex } from "../src/compiler/regex/parser.ts";
 import { assertEquals, assertThrowsIncludes } from "./helpers.ts";
@@ -95,4 +96,43 @@ Deno.test("packed range events reject missing NFA targets", () => {
   const nfa = buildRegexNfa(parsePortableRegex("z"));
   nfa.states[0].transitions[0].target = nfa.states.length;
   assertThrowsIncludes(() => buildDfa(nfa), "NFA state 2 does not exist.");
+});
+
+Deno.test("direct literal chains preserve candidate sets, prefix states and limits", () => {
+  const words = ["😀ab", "a", "ab", "abc", "cab", "😀a", "ab"].map((
+    ast,
+    order,
+  ) => ({
+    type: "literal" as const,
+    ast,
+    order,
+    priority: 0,
+    contextual: false,
+  }));
+  const token = {
+    ...words[0],
+    type: "named" as const,
+    priority: 1,
+    ast: parsePortableRegex("([a-z]+|😀ab)"),
+  };
+  const direct = buildLexerDfa([token, ...words]);
+  const regex = buildLexerDfa([
+    token,
+    ...words.map((word) => ({ ...word, ast: parsePortableRegex(word.ast) })),
+  ]);
+  const shape = (dfa: typeof direct) =>
+    JSON.stringify(dfa, (key, value) => {
+      if (key !== "nfaStates") return value;
+    });
+  assertEquals(shape(direct), shape(regex));
+
+  // One start plus two charged states per Unicode code point.
+  assertEquals(
+    buildLexerDfa([words[0]], { nfaStateLimit: 7 }).states.length,
+    4,
+  );
+  assertThrowsIncludes(
+    () => buildLexerDfa([words[0]], { nfaStateLimit: 6 }),
+    "Regex NFA state limit exceeded (6).",
+  );
 });

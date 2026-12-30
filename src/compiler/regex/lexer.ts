@@ -4,7 +4,8 @@ import type { RegexCompilerLimits } from "./limits.ts";
 import { buildCombinedNfa } from "./nfa.ts";
 
 export interface LexerRegexSpec {
-  ast: RegexAst;
+  /** A token regex or the exact literal text. */
+  ast: RegexAst | string;
   type: "named" | "literal";
   priority: number;
   order: number;
@@ -15,16 +16,13 @@ export function buildLexerDfa(
   specs: readonly LexerRegexSpec[],
   limits: RegexCompilerLimits = {},
 ): Dfa {
-  const nfa = buildCombinedNfa(
-    specs.map((spec, index) => ({ ast: spec.ast, accept: index })),
-    limits,
-  );
+  const nfa = buildCombinedNfa(specs, limits);
   const dfa = buildDfa(
     nfa,
     (accepts) => chooseAccept(specs, accepts),
     limits,
   );
-  return minimizeDfa(dfa);
+  return minimizeDfa(dfa, nfa.literalStart);
 }
 
 function chooseAccept(

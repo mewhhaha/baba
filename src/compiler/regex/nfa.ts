@@ -42,28 +42,51 @@ export function buildRegexNfa(
   return { start: fragment.start, states: builder.states };
 }
 
+/** Accept ids are the input indices. Only the trailing literal chains
+ * have state ids at or above literalStart. */
 export function buildCombinedNfa(
-  specs: readonly { ast: RegexAst; accept: number }[],
+  specs: readonly { ast: RegexAst | string }[],
   limits: RegexCompilerLimits = {},
-): Nfa {
+): Nfa & { literalStart: number } {
   const builder = new NfaBuilder(limits);
   const start = builder.state();
-  for (const spec of specs) {
-    const fragment = builder.build(spec.ast);
-    builder.states[start].epsilon.push(fragment.start);
-    builder.states[fragment.end].accepts = [spec.accept];
+  let literalStart = builder.states.length;
+  for (let accept = 0; accept < specs.length; accept++) {
+    let { ast } = specs[accept];
+    if (ast === "") ast = { kind: "empty" };
+    if (typeof ast !== "string") {
+      const fragment = builder.build(ast);
+      builder.states[start].epsilon.push(fragment.start);
+      builder.states[fragment.end].accepts = [accept];
+      literalStart = builder.states.length;
+      continue;
+    }
+    let from = start;
+    for (const char of ast) {
+      // Link code points directly while charging the same two NFA states
+      // per character as a sequence of literal regex nodes.
+      const target = builder.state(2);
+      const cp = char.codePointAt(0)!;
+      const edge = { ranges: [{ start: cp, end: cp }], target };
+      if (from === start) builder.states[from].transitions.push(edge);
+      else builder.states[from].transitions = [edge];
+      from = target;
+    }
+    builder.states[from].accepts = [accept];
   }
-  return { start, states: builder.states };
+  return { start, states: builder.states, literalStart };
 }
 
 class NfaBuilder {
   readonly states: NfaState[] = [];
+  private charged = 0;
 
   constructor(private readonly limits: RegexCompilerLimits) {}
 
-  state(): number {
+  state(cost = 1): number {
     const limit = this.limits.nfaStateLimit;
-    if (limit !== undefined && this.states.length >= limit) {
+    this.charged += cost;
+    if (limit !== undefined && this.charged > limit) {
       throw new RegexResourceLimitError(
         "REGEX_NFA_STATE_LIMIT",
         `Regex NFA state limit exceeded (${limit}).`,

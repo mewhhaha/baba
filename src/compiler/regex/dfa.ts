@@ -298,7 +298,7 @@ function createDfa(start: number, states: readonly DfaState[]): Dfa {
  * consumes it after lexing. Partitioning only by `selectedAccept` would therefore
  * change parser behavior even when ordinary maximal-munch lexing stayed intact.
  */
-export function minimizeDfa(dfa: Dfa): Dfa {
+export function minimizeDfa(dfa: Dfa, literalStart?: number): Dfa {
   const stateCount = dfa.states.length;
   if (stateCount < 2) {
     return dfa;
@@ -313,11 +313,21 @@ export function minimizeDfa(dfa: Dfa): Dfa {
   const initial = new Map<number | string, number>();
   let blockCount = 0;
   for (let state = 0; state < stateCount; state++) {
-    const key = acceptingSignature(dfa.states[state]);
-    let part = initial.get(key);
-    if (part === undefined) {
+    // A literal prefix has exactly one continuation to its own accept id.
+    // No other subset can accept that id on the same suffix.
+    const members = dfa.states[state].nfaStates;
+    let part;
+    if (
+      literalStart !== undefined && members[members.length - 1] >= literalStart
+    ) {
       part = blockCount++;
-      initial.set(key, part);
+    } else {
+      const key = acceptingSignature(dfa.states[state]);
+      part = initial.get(key);
+      if (part === undefined) {
+        part = blockCount++;
+        initial.set(key, part);
+      }
     }
     partitionByState[state] = part;
     sizes[part]++;
