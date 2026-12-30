@@ -2136,11 +2136,23 @@ class ExternalTokenTape implements TokenTape {
     }
     // Keep sparse reads on large documents cheap. A full lex is commonly
     // scanned from the start, so reserve that cache on its first read.
-    const cache = this.cache ??= this.keptCount < 65536 ||
+    let cache = this.cache;
+    if (cache === undefined) {
+      if (
+        this.keptCount < 65536 ||
         (index === 0 && this.state instanceof Int32Array)
-      ? new Array(this.keptCount + 1)
-      : [];
-    return cache[index] ??= this.materialize(index);
+      ) {
+        cache = new Array(this.keptCount + 1);
+      } else {
+        cache = [];
+      }
+      this.cache = cache;
+    }
+    const cached = cache[index];
+    if (cached !== undefined) return cached;
+    const token = this.materialize(index);
+    cache[index] = token;
+    return token;
   }
 
   private materialize(index: number): Token {
@@ -2148,7 +2160,8 @@ class ExternalTokenTape implements TokenTape {
       return externalEofToken(this.source.length);
     }
     const { state, source, metadata } = this;
-    const record = this.keptRecordIndices?.[index] ?? index;
+    let record = index;
+    if (this.keptRecordIndices !== null) record = this.keptRecordIndices[index];
     let specIndex: number, start: number, end: number;
     if (state instanceof Int32Array) {
       const base = record * 2;
@@ -3156,10 +3169,12 @@ function lexExternalWasmTape(
   // Raw tokens cover all input, including trivia and errors. The next
   // start is the current end. Own both words before Wasm reuses its arena.
   const records = new Int32Array(rawTokenCount * 2 + 1);
-  const kept = preserveTrivia || !metadata.hasTrivia
-    ? null
-    : new Int32Array(rawTokenCount);
-  let count = 0;
+  let kept: Int32Array | null = null;
+  let count = rawTokenCount;
+  if (!preserveTrivia && metadata.hasTrivia) {
+    kept = new Int32Array(rawTokenCount);
+    count = 0;
+  }
   const specIsTrivia = metadata.specIsTrivia;
   const diagnostics: ExternalLexDiagnostic[] = [];
   for (
@@ -3189,7 +3204,7 @@ function lexExternalWasmTape(
       source,
       records,
       kept,
-      kept === null ? rawTokenCount : count,
+      count,
     ),
     diagnostics,
   };

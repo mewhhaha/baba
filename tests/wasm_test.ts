@@ -1747,6 +1747,12 @@ Deno.test("lex tapes stay correct across later lex calls", async () => {
     assertEquals(nameToken.span.end, 5);
     assertEquals(first.tokenTape.token(firstLength - 1)?.type, "eof");
 
+    // Start at EOF to exercise a sparse cache on the large tape.
+    const last = second.tokenTape.length - 1;
+    const eof = second.tokenTape.token(last);
+    assertEquals(eof?.type, "eof");
+    assertEquals(eof?.span.start, large.length);
+
     // A third, smaller lex reuses the same region again.
     const third = parser.lex("if z;");
     assertEquals(third.tokenTape.token(0)?.text, "if");
@@ -1754,6 +1760,9 @@ Deno.test("lex tapes stay correct across later lex calls", async () => {
     assertEquals(second.tokenTape.token(2)?.text, "y");
     assertEquals(first.tokenTape.length, firstLength);
     parser.dispose();
+    assertEquals(first.tokenTape.token(2), nameToken);
+    assertEquals(second.tokenTape.token(last), eof);
+    assertEquals(second.tokenTape.token(0)?.text, "let");
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
