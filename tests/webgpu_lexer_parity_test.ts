@@ -12,7 +12,7 @@
  * `--grammar gpu-duck` for the other shipped example. Software-adapter runs
  * establish correctness, not hardware throughput.
  *
- * The three host-side tests at the end run in CI: create-option validation,
+ * The host-side tests include sweep selection, create-option validation,
  * plan decoding with a dense alphabet cross-check, and guard detection.
  *
  * This file never reads `examples/<name>/generated/wasm/*`: that directory is
@@ -625,6 +625,15 @@ Deno.test({
   },
 });
 
+Deno.test("WebGPU lexer doubles the sweep after 512 segments up to 4096 units", () => {
+  for (const size of [256, 512, 1024, 2048]) {
+    const boundary = 512 * size;
+    assertEquals(1 << chooseSegmentLog2(boundary), size);
+    assertEquals(1 << chooseSegmentLog2(boundary + 1), size * 2);
+  }
+  assertEquals(1 << chooseSegmentLog2(512 * 4096 + 1), 4096);
+});
+
 Deno.test({
   name:
     "WebGPU lexer preserves surrogate boundaries and long tokens at every sweep segment size",
@@ -640,6 +649,8 @@ Deno.test({
         { units: 262145, segmentSize: 1024 },
         { units: 524289, segmentSize: 2048 },
         { units: 1048577, segmentSize: 4096 },
+        // Reuse the largest buffers with the shortest shift.
+        { units: 259, segmentSize: 256 },
       ];
       for (const input of inputs) {
         assertEquals(1 << chooseSegmentLog2(input.units), input.segmentSize);

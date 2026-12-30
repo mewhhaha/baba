@@ -3,7 +3,9 @@
 Install the [test prerequisites](contributing.md#prerequisites), including both
 Wasm tools. The repository pins Rust 1.94.0 and the `wasm32-unknown-unknown`
 target. Add `rustfmt` and `clippy` with `rustup component add rustfmt clippy`
-from the checkout.
+from the checkout. For the
+[shader check](contributing.md#webgpu-tests-on-linux), install Chromium or pass
+`google-chrome` as the task argument.
 
 Run the following checks before publishing. Stop if a command fails.
 
@@ -22,6 +24,7 @@ deno task build:island-parser:check
 deno task build:wasm-engine:check
 deno task build:grammar-parser:check
 deno task check
+deno task check:webgpu-shaders
 deno task test
 deno task test:fuzz --seed 12345 --max-time-ms 30000 --artifacts tmp/fuzz-artifacts
 deno task bootstrap

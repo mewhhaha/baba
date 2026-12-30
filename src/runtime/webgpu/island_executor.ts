@@ -19,34 +19,41 @@ import {
 import { GPU_LEX_STAGE_LABELS, type WebGpuLexer } from "./lexer.ts";
 
 const DISPATCH_PARAM_BYTES = 256;
+const GRID_WIDTH = 65_535;
 const MAX_EXECUTION_DISPATCHES = 256;
-const PIPELINE_ENTRY_POINTS = [
-  "classify",
-  "structure_tree_leaves",
-  "structure_tree_level",
-  "match_delimiters",
-  "validate_delimiters",
-  "structure",
-  "regions",
-  "contract_regions",
-  "contract_long_regions",
-  "root_chain_init",
-  "root_chain_start",
-  "root_chain_link",
-  "root_chain_finalize",
-  "root_chain_jump",
-  "root_chain_aggregate",
-  "contract_root",
-  "validate_root",
-  "select_root_chain",
-  "reachability",
-  "scan_level",
-  "add_scan_offsets",
-  "finalize_offsets",
-  "emit_root_events",
-  "emit",
-  "emit_long_regions",
-] as const;
+const PIPELINE_FEATURES = {
+  classify: "core",
+  structure_tree_leaves: "delimiters",
+  structure_tree_level: "delimiters",
+  match_delimiters: "delimiters",
+  validate_delimiters: "delimiters",
+  structure: "core",
+  regions: "core",
+  contract_regions: "core",
+  contract_long_regions: "longRegions",
+  root_chain_init: "rootChain",
+  root_chain_start: "rootChain",
+  root_chain_link: "rootChain",
+  root_chain_finalize: "rootChain",
+  root_chain_jump: "rootChain",
+  root_chain_aggregate: "rootChain",
+  contract_root: "core",
+  validate_root: "core",
+  select_root_chain: "rootChain",
+  reachability: "nested",
+  scan_level: "core",
+  add_scan_offsets: "core",
+  finalize_offsets: "core",
+  emit_root_events: "core",
+  emit: "core",
+  emit_long_regions: "longRegions",
+} as const;
+type PipelineFeatures = Readonly<
+  Record<
+    (typeof PIPELINE_FEATURES)[keyof typeof PIPELINE_FEATURES],
+    boolean
+  >
+>;
 const INDIRECT_CANDIDATE_DOMAIN_OFFSET = 0;
 const INDIRECT_CANDIDATE_WORKGROUP_OFFSET = 3 * Uint32Array.BYTES_PER_ELEMENT;
 const INDIRECT_ROOT_CHAIN_OFFSET = 6 * Uint32Array.BYTES_PER_ELEMENT;
@@ -90,10 +97,6 @@ interface SizedExecutionBuffer {
 
 interface DispatchSchedule {
   readonly tokenCapacity: number;
-  readonly candidateSlots: number;
-  readonly rounds: number;
-  readonly longRegions: number;
-  readonly rootChain: boolean;
   readonly scratchWords: number;
   readonly dispatches: readonly IslandDispatch[];
 }
@@ -124,7 +127,7 @@ interface ExecutionSlot {
 }
 
 interface IslandDispatch {
-  readonly entryPoint: typeof PIPELINE_ENTRY_POINTS[number];
+  readonly entryPoint: keyof typeof PIPELINE_FEATURES;
   readonly label: string;
   readonly workgroups: number;
   readonly params: readonly number[];
@@ -259,15 +262,13 @@ function islandDispatchLabels(
   regionWorkgroups: number,
   candidateSlots: number,
   candidateWorkgroups: number,
-  longRegionIslandCount: number,
   candidateScan: ScanLayout,
   allocationScan: ScanLayout,
   structural: StructuralLayout,
-  matchesDelimiters: boolean,
-  rootChain: boolean,
+  features: PipelineFeatures,
 ): readonly IslandDispatch[] {
   let classifyMode = 0;
-  if (matchesDelimiters) {
+  if (features.delimiters) {
     classifyMode = 1;
   }
   const dispatches: IslandDispatch[] = [
@@ -278,7 +279,7 @@ function islandDispatchLabels(
       params: [0, 0, 0, 0, 0, classifyMode],
     },
   ];
-  if (matchesDelimiters) {
+  if (features.delimiters) {
     appendScan(dispatches, "structure", structural.scan, 3);
     dispatches.push({
       entryPoint: "structure_tree_leaves",
@@ -354,7 +355,7 @@ function islandDispatchLabels(
       candidateScan.totalOffset,
     ],
   });
-  if (longRegionIslandCount > 0) {
+  if (features.longRegions) {
     dispatches.push({
       entryPoint: "contract_long_regions",
       label: "long_contraction",
@@ -372,7 +373,7 @@ function islandDispatchLabels(
       indirectOffset: INDIRECT_CANDIDATE_DOMAIN_OFFSET,
     });
   }
-  if (rootChain) {
+  if (features.rootChain) {
     const chainOffset = structural.words;
     dispatches.push({
       entryPoint: "root_chain_init",
@@ -432,7 +433,7 @@ function islandDispatchLabels(
     workgroups: 1,
     params: [rounds - 1],
   });
-  if (rootChain) {
+  if (features.rootChain) {
     dispatches.push({
       entryPoint: "select_root_chain",
       label: "select_root_chain",
@@ -441,7 +442,7 @@ function islandDispatchLabels(
       indirectOffset: INDIRECT_ROOT_CHAIN_OFFSET,
     });
   }
-  for (let round = 0; round < rounds; round += 1) {
+  for (let round = 0; features.nested && round < rounds; round += 1) {
     dispatches.push({
       entryPoint: "reachability",
       label: `reachability_${round}`,
@@ -486,7 +487,7 @@ function islandDispatchLabels(
       indirectOffset: INDIRECT_CANDIDATE_DOMAIN_OFFSET,
     },
   );
-  if (longRegionIslandCount > 0) {
+  if (features.longRegions) {
     dispatches.push({
       entryPoint: "emit_long_regions",
       label: "emit_long_regions",
@@ -521,7 +522,7 @@ export class GpuIslandExecutor {
   readonly #pipelines: ReadonlyMap<string, GPUComputePipeline>;
   readonly #bindGroupLayout: GPUBindGroupLayout;
   readonly #planBuffer: GPUBuffer;
-  readonly #matchesDelimiters: boolean;
+  readonly #features: PipelineFeatures;
   readonly #contractionRounds: number;
   readonly #slots = new Map<WebGpuLexer, ExecutionSlot>();
 
@@ -531,16 +532,19 @@ export class GpuIslandExecutor {
     pipelines: ReadonlyMap<string, GPUComputePipeline>,
     bindGroupLayout: GPUBindGroupLayout,
     planBuffer: GPUBuffer,
+    features: PipelineFeatures,
   ) {
     this.device = device;
     this.plan = plan;
     this.#pipelines = pipelines;
     this.#bindGroupLayout = bindGroupLayout;
     this.#planBuffer = planBuffer;
-    this.#contractionRounds = plan.statistics.contractionRounds;
-    this.#matchesDelimiters = plan.boundaries.some((boundary) =>
-      boundary.kind === "paired" || boundary.kind === "separated"
-    );
+    this.#features = features;
+    // Without grandchildren the root already selects every reachable node.
+    this.#contractionRounds = 1;
+    if (features.nested) {
+      this.#contractionRounds = plan.statistics.contractionRounds;
+    }
   }
 
   static async create(
@@ -557,64 +561,46 @@ export class GpuIslandExecutor {
     const module = device.createShaderModule({
       code: buildIslandExecutorWgsl(plan.execution.bounds.candidatesPerToken),
     });
+    const bindings: GPUBufferBindingLayout[] = [
+      { type: "read-only-storage" }, // compact records
+      { type: "read-only-storage" }, // source units
+      { type: "read-only-storage" }, // plan
+      { type: "storage" }, // arena
+      { type: "read-only-storage" }, // lexer metadata
+      { type: "storage" }, // candidates
+      { type: "storage" }, // scan scratch
+      { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 },
+      { type: "storage" }, // candidate tail
+    ];
     const bindGroupLayout = device.createBindGroupLayout({
-      entries: [
-        {
-          binding: 0,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" },
-        },
-        {
-          binding: 1,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" },
-        },
-        {
-          binding: 2,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" },
-        },
-        {
-          binding: 3,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" },
-        },
-        {
-          binding: 4,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "read-only-storage" },
-        },
-        {
-          binding: 5,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" },
-        },
-        {
-          binding: 6,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" },
-        },
-        {
-          binding: 7,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: {
-            type: "uniform",
-            hasDynamicOffset: true,
-            minBindingSize: 32,
-          },
-        },
-        {
-          binding: 8,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type: "storage" },
-        },
-      ],
+      entries: bindings.map((buffer, binding) => ({
+        binding,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer,
+      })),
     });
     const pipelineLayout = device.createPipelineLayout({
       bindGroupLayouts: [bindGroupLayout],
     });
+    const enabled = {
+      core: true,
+      delimiters: plan.boundaries.some((boundary) =>
+        boundary.kind === "paired" || boundary.kind === "separated"
+      ),
+      longRegions: plan.execution.longRegions.length > 0,
+      rootChain: plan.execution.rootLoop !== null,
+      nested: plan.islands.some((island) =>
+        island.id !== plan.rootIsland &&
+        island.states.some((state) =>
+          state.transitions.some((transition) =>
+            transition.inputKind === "island"
+          )
+        )
+      ),
+    };
     const pipelines = new Map<string, GPUComputePipeline>();
-    for (const entryPoint of PIPELINE_ENTRY_POINTS) {
+    for (const [entryPoint, feature] of Object.entries(PIPELINE_FEATURES)) {
+      if (!enabled[feature]) continue;
       pipelines.set(
         entryPoint,
         await device.createComputePipelineAsync({
@@ -653,6 +639,7 @@ export class GpuIslandExecutor {
       pipelines,
       bindGroupLayout,
       planBuffer,
+      enabled,
     );
   }
 
@@ -749,16 +736,9 @@ export class GpuIslandExecutor {
     const contractionRounds = this.#contractionRounds;
     let slot = this.#slots.get(lexer);
     let schedule = slot?.schedule;
-    const longRegions = this.plan.execution.longRegions.length;
-    const rootChain = this.plan.execution.rootLoop !== null;
     // The scan hierarchy and dispatch uniforms depend on capacity, never
     // source contents. Retain one schedule per worker alongside its scratch.
-    if (
-      schedule === undefined || schedule.tokenCapacity !== tokenCapacity ||
-      schedule.candidateSlots !== candidateSlots ||
-      schedule.rounds !== contractionRounds ||
-      schedule.longRegions !== longRegions || schedule.rootChain !== rootChain
-    ) {
+    if (schedule?.tokenCapacity !== tokenCapacity) {
       const tokenWorkgroups = Math.max(
         1,
         Math.ceil(tokenCapacity / 256),
@@ -769,7 +749,7 @@ export class GpuIslandExecutor {
       );
       const structural = structuralLayout(
         tokenCapacity,
-        this.#matchesDelimiters,
+        this.#features.delimiters,
       );
       const candidateScan = scanLayout(tokenCapacity, structural.words);
       const allocationScan = scanLayout(candidateCount);
@@ -781,19 +761,13 @@ export class GpuIslandExecutor {
         Math.max(1, Math.ceil(Math.max(1, candidateSlots) / 256)),
         Math.max(1, candidateSlots),
         candidateWorkgroups,
-        longRegions,
         candidateScan,
         allocationScan,
         structural,
-        this.#matchesDelimiters,
-        rootChain,
+        this.#features,
       );
       schedule = {
         tokenCapacity,
-        candidateSlots,
-        rounds: contractionRounds,
-        longRegions,
-        rootChain,
         dispatches,
         scratchWords: Math.max(
           candidateScan.words,
@@ -1091,7 +1065,7 @@ export class GpuIslandExecutor {
             dispatch.indirectOffset,
           );
         } else {
-          const workgroupsX = Math.min(dispatch.workgroups, 65_535);
+          const workgroupsX = Math.min(dispatch.workgroups, GRID_WIDTH);
           const workgroupsY = Math.ceil(dispatch.workgroups / workgroupsX);
           if (
             workgroupsY > this.device.limits.maxComputeWorkgroupsPerDimension
@@ -1383,7 +1357,8 @@ function executionLayout(
   maximumNodes: number | undefined,
   maximumEdges: number | undefined,
 ): ExecutionLayout {
-  let nodeCapacity = tokenCapacity * plan.capacity.nodesPerToken;
+  // The root has no starting token of its own.
+  let nodeCapacity = 1 + tokenCapacity * plan.capacity.nodesPerToken;
   if (maximumNodes !== undefined && maximumNodes < nodeCapacity) {
     nodeCapacity = maximumNodes;
   }
@@ -1715,7 +1690,7 @@ function decodeExecution(
   };
 }
 
-function buildIslandExecutorWgsl(candidateMultiplicity: number): string {
+export function buildIslandExecutorWgsl(candidateMultiplicity: number): string {
   return String.raw`
 const TOKEN_WORDS: u32 = ${TOKEN_WORDS}u;
 const NODE_WORDS: u32 = ${NODE_WORDS}u;
@@ -1749,13 +1724,24 @@ var<workgroup> long_ends: array<u32, 1792>;
 var<workgroup> long_entries: array<u32, 256>;
 var<workgroup> rc_count: atomic<u32>;
 var<workgroup> rc_base: u32;
+var<workgroup> group_value: u32;
+var<workgroup> long_mask: atomic<u32>;
+
+// Both direct and indirect dispatches wrap at the portable X-axis limit.
+const GRID_WIDTH: u32 = ${GRID_WIDTH}u;
+
+fn write_dispatch(offset: u32, groups: u32) {
+  arena[offset] = min(groups, GRID_WIDTH);
+  arena[offset + 1u] = max(1u, (groups + GRID_WIDTH - 1u) / GRID_WIDTH);
+  arena[offset + 2u] = 1u;
+}
 
 fn linear_invocation_index(invocation: vec3<u32>) -> u32 {
-  return invocation.x + invocation.y * 65535u * 256u;
+  return invocation.x + invocation.y * GRID_WIDTH * 256u;
 }
 
 fn linear_workgroup_index(workgroup: vec3<u32>) -> u32 {
-  return workgroup.x + workgroup.y * 65535u;
+  return workgroup.x + workgroup.y * GRID_WIDTH;
 }
 
 fn candidate_word(candidate: u32, word: u32) -> u32 {
@@ -1829,10 +1815,7 @@ fn source_unit(index: u32) -> u32 {
 
 fn next_syntax(initial: u32, limit: u32) -> u32 {
   var cursor = initial;
-  loop {
-    if (cursor >= limit || terminal(cursor) >= 0) {
-      return cursor;
-    }
+  while (cursor < limit && terminal(cursor) < 0i) {
     cursor += 1u;
   }
   return cursor;
@@ -2003,10 +1986,7 @@ fn structure_range_min(begin: u32, end: u32) -> u32 {
   var left = begin + tree_leaves;
   var right = end + tree_leaves;
   var result = 0xffffffffu;
-  loop {
-    if (left >= right) {
-      return result;
-    }
+  while (left < right) {
     if ((left & 1u) == 1u) {
       result = min(result, scan_scratch[tree_offset + left]);
       left += 1u;
@@ -2142,9 +2122,9 @@ struct RegionSummary {
   stable: u32,
 }
 
-fn summary_base(bank: u32) -> u32 {
-  return 5u + bank * 5u;
-}
+// Root-chain linking reuses candidate words 3 through 9. Always leave the
+// last contraction result in words 10 through 14, even for an even round count.
+const FINAL_SUMMARY = 10u;
 
 fn diagnostic_value(island: u32, state: u32) -> u32 {
   return (island << 16u) | (state - island_word(island, 1u));
@@ -2159,10 +2139,7 @@ fn candidate_at_token_term(
   let lookup_offset = arena[26u];
   let slot_limit = arena[27u];
   var slot = 0u;
-  loop {
-    if (slot >= CANDIDATE_MULTIPLICITY) {
-      return 0xffffffffu;
-    }
+  while (slot < CANDIDATE_MULTIPLICITY) {
     let located = plan[locator_base + slot];
     if (located == 0u) {
       return 0xffffffffu;
@@ -2199,12 +2176,11 @@ fn candidate_for_island_term(
   island: u32,
   token_index: u32,
   token_terminal: u32,
-  bank: u32,
 ) -> u32 {
   let candidate = candidate_at_token_term(island, token_index, token_terminal);
   if (
     candidate != 0xffffffffu &&
-    candidate_word(candidate, summary_base(bank)) == 1u
+    candidate_word(candidate, FINAL_SUMMARY) == 1u
   ) {
     return candidate;
   }
@@ -2214,12 +2190,11 @@ fn candidate_for_island_term(
 fn candidate_for_island(
   island: u32,
   initial: u32,
-  bank: u32,
 ) -> u32 {
   let candidate = located_candidate_for_island(island, initial);
   if (
     candidate != 0xffffffffu &&
-    candidate_word(candidate, summary_base(bank)) == 1u
+    candidate_word(candidate, FINAL_SUMMARY) == 1u
   ) {
     return candidate;
   }
@@ -2241,7 +2216,7 @@ fn region_limit_term(island: u32, start: u32, token_terminal: u32) -> u32 {
   return arena[1u];
 }
 
-fn summarize_region(candidate: u32, read_bank: u32) -> RegionSummary {
+fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
   let split = arena[24u];
   var island = 0u;
   var cursor = 0u;
@@ -2263,7 +2238,6 @@ fn summarize_region(candidate: u32, read_bank: u32) -> RegionSummary {
   var diagnostic_context = diagnostic_value(island, state);
   var dependencies_stable = 1u;
   let terminal_symbols = plan[11u];
-  let child_base = summary_base(read_bank);
   let is_root = candidate == 0u;
   let root_loop_id = plan[14u];
   let root_loop_state = plan[15u];
@@ -2388,36 +2362,19 @@ fn summarize_region(candidate: u32, read_bank: u32) -> RegionSummary {
       }
     }
 
-    var accepted = state_word(state, 0u);
-    let kind = island_word(island, 2u);
-    if (
-      accepted == 1u &&
-      (kind == 1u || kind == 3u) &&
-      next_syntax(cursor, limit) != limit
-    ) {
-      accepted = 0u;
-    }
-    if (accepted == 1u) {
-      return RegionSummary(
-        accepted,
-        cursor,
-        events,
-        farthest,
-        diagnostic_context,
-        dependencies_stable,
-      );
-    }
-    return RegionSummary(
-      0u,
-      cursor,
-      events,
-      farthest,
-      diagnostic_context,
-      dependencies_stable,
-    );
+    break;
+  }
+  var accepted = state_word(state, 0u);
+  let kind = island_word(island, 2u);
+  if (
+    accepted == 1u &&
+    (kind == 1u || kind == 3u) &&
+    next_syntax(cursor, limit) != limit
+  ) {
+    accepted = 0u;
   }
   return RegionSummary(
-    0u,
+    accepted,
     cursor,
     events,
     farthest,
@@ -2438,7 +2395,14 @@ fn is_parallel_long_candidate(candidate: u32) -> bool {
   if (island_word(island, 7u) == 0u) {
     return false;
   }
-  return limit - candidate_word(candidate, 1u) > 256u;
+  let start = candidate_word(candidate, 1u);
+  if (limit - start <= 256u) {
+    return false;
+  }
+  // Terminated candidates use EOF as their upper bound. A leading terminator
+  // is cheap to recognize in the ordinary pass even far from EOF.
+  return island_word(island, 2u) != 2u ||
+    u32(terminal(start)) != island_word(island, 4u);
 }
 
 @compute @workgroup_size(256)
@@ -2456,22 +2420,14 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     atomicStore(&candidates[6u], 0u);
     if (arena[0u] != 0u) {
       arena[20u] = 0u;
-      arena[32u] = 0u;
-      arena[33u] = 1u;
-      arena[34u] = 1u;
-      arena[35u] = 0u;
-      arena[36u] = 1u;
-      arena[37u] = 1u;
+      write_dispatch(32u, 0u);
+      write_dispatch(35u, 0u);
       return;
     }
     let total_candidates = scan_scratch[dispatch_params.block_sums_offset] + 1u;
     arena[20u] = total_candidates;
-    arena[32u] = (total_candidates + 255u) / 256u;
-    arena[33u] = 1u;
-    arena[34u] = 1u;
-    arena[35u] = total_candidates;
-    arena[36u] = 1u;
-    arena[37u] = 1u;
+    write_dispatch(32u, (total_candidates + 255u) / 256u);
+    write_dispatch(35u, (total_candidates + 31u) / 32u);
     let root_start = next_syntax(0u, token_count);
     atomicStore(&candidates[0u], plan[6u]);
     atomicStore(&candidates[1u], root_start);
@@ -2579,10 +2535,9 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
   ) {
     return;
   }
-  let read_bank = round & 1u;
-  let write_bank = 1u - read_bank;
-  let read_base = summary_base(read_bank);
-  let base = summary_base(write_bank);
+  let to_final = ((round + arena[21u]) & 1u) == 1u;
+  let read_base = select(FINAL_SUMMARY, 5u, to_final);
+  let base = select(5u, FINAL_SUMMARY, to_final);
   if (stable == 0xfffffffeu) {
     if (candidate < split) {
       let cbase = candidate * ${CANDIDATE_WORDS}u;
@@ -2605,7 +2560,7 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     return;
   }
-  let summary = summarize_region(candidate, read_bank);
+  let summary = summarize_region(candidate, read_base);
   var next_stable = stable;
   if (summary.stable == 1u) {
     next_stable = 0xfffffffeu;
@@ -2665,18 +2620,70 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
   }
 }
 
+// Filter 32 candidates per group. Workgroup memory starts at zero. Broadcast
+// the mask so all lanes enter the same chunk loops and reach every barrier.
+fn parallel_mask(first: u32, lane: u32, emitting: bool) -> u32 {
+  let candidate = first + lane;
+  if (
+    lane < 32u && arena[0u] == 0u && candidate < arena[20u] &&
+    (!emitting || candidate_word(candidate, 2u) != 0u) &&
+    is_parallel_long_candidate(candidate)
+  ) {
+    atomicOr(&long_mask, 1u << lane);
+  }
+  workgroupBarrier();
+  if (lane == 0u) {
+    group_value = atomicLoad(&long_mask);
+  }
+  return workgroupUniformLoad(&group_value);
+}
+
+// Pack the transition outcome and event count alongside the stopping cursor.
+fn chunk_transition(
+  state_offset: u32, local_state: u32, begin: u32, end: u32,
+) -> vec2<u32> {
+  var state = state_offset + local_state;
+  var cursor = begin;
+  var events = 0u;
+  var flags = 0u;
+  loop {
+    cursor = next_syntax(cursor, end);
+    if (cursor >= end) {
+      break;
+    }
+    let symbol = terminal(cursor);
+    if (
+      symbol < 0i || u32(symbol) >= plan[11u] ||
+      dense_transition_word(state, u32(symbol), 9u) != 1u
+    ) {
+      flags = 0x80u;
+      if (state_word(state, 0u) == 1u) {
+        flags = 0x40u;
+      }
+      break;
+    }
+    state = dense_transition_word(state, u32(symbol), 7u);
+    cursor += 1u;
+    events += 1u;
+  }
+  return vec2<u32>((events << 8u) | flags | (state - state_offset), cursor);
+}
+
 @compute @workgroup_size(256)
 fn contract_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
 ) {
-  if (arena[0u] != 0u) {
-    return;
+  let first = linear_workgroup_index(workgroup) * 32u;
+  var mask = parallel_mask(first, lane, false);
+  while (mask != 0u) {
+    contract_long_region(first + firstTrailingBit(mask), lane);
+    mask &= mask - 1u;
+    workgroupBarrier();
   }
-  let candidate = linear_workgroup_index(workgroup);
-  if (candidate >= arena[20u] || !is_parallel_long_candidate(candidate)) {
-    return;
-  }
+}
+
+fn contract_long_region(candidate: u32, lane: u32) {
   let island = candidate_word(candidate, 0u);
   let state_count = island_word(island, 7u);
   let state_offset = island_word(island, 5u);
@@ -2687,44 +2694,11 @@ fn contract_long_regions(
   let chunk_start = min(limit, start + lane * chunk_size);
   let chunk_end = min(limit, chunk_start + chunk_size);
 
-  var local_state = 0u;
-  loop {
-    if (local_state >= state_count) {
-      break;
-    }
-    var state = state_offset + local_state;
-    var cursor = chunk_start;
-    var events = 0u;
-    var outcome = local_state;
-    loop {
-      cursor = next_syntax(cursor, chunk_end);
-      if (cursor >= chunk_end) {
-        outcome = state - state_offset;
-        break;
-      }
-      let token_terminal = terminal(cursor);
-      if (
-        token_terminal >= 0i &&
-        u32(token_terminal) < plan[11u] &&
-        dense_transition_word(state, u32(token_terminal), 9u) == 1u
-      ) {
-        state = dense_transition_word(state, u32(token_terminal), 7u);
-        cursor += 1u;
-        events += 1u;
-        continue;
-      }
-      let failure_state = state - state_offset;
-      if (state_word(state, 0u) == 1u) {
-        outcome = 0x40u | failure_state;
-      } else {
-        outcome = 0x80u | failure_state;
-      }
-      break;
-    }
+  for (var local_state = 0u; local_state < state_count; local_state += 1u) {
+    let result = chunk_transition(state_offset, local_state, chunk_start, chunk_end);
     let index = lane * ${MAX_PARALLEL_CHUNK_STATES}u + local_state;
-    long_targets[index] = (events << 8u) | (outcome & 0xffu);
-    long_ends[index] = cursor;
-    local_state += 1u;
+    long_targets[index] = result.x;
+    long_ends[index] = result.y;
   }
   workgroupBarrier();
 
@@ -2779,18 +2753,12 @@ fn contract_long_regions(
   if (!finished) {
     accepted = state_word(state, 0u);
   }
-  var bank = 0u;
-  loop {
-    let base = summary_base(bank);
+  for (var base = 5u; base <= FINAL_SUMMARY; base += 5u) {
     set_candidate_word(candidate, base, accepted);
     set_candidate_word(candidate, base + 1u, end);
     set_candidate_word(candidate, base + 2u, events);
     set_candidate_word(candidate, base + 3u, diagnostic_position);
     set_candidate_word(candidate, base + 4u, diagnostic_context);
-    if (bank == 1u) {
-      break;
-    }
-    bank += 1u;
   }
   set_candidate_word(candidate, 4u, 0xfffffffdu);
 }
@@ -2806,7 +2774,6 @@ fn root_chain_init(
   workgroupBarrier();
   var is_active = 0u;
   var candidate = 0xffffffffu;
-  var summary = 0u;
   var loop_island = 0u;
   var local_idx = 0u;
   if (arena[0u] == 0u && plan[14u] != 0u) {
@@ -2814,8 +2781,7 @@ fn root_chain_init(
     if (cand > 0u && cand < arena[20u]) {
       loop_island = plan[14u] - 1u;
       if (candidate_word(cand, 0u) == loop_island) {
-        summary = summary_base(arena[21u] & 1u);
-        if (candidate_word(cand, summary) == 1u) {
+        if (candidate_word(cand, FINAL_SUMMARY) == 1u) {
           is_active = 1u;
           candidate = cand;
           local_idx = atomicAdd(&rc_count, 1u);
@@ -2836,11 +2802,11 @@ fn root_chain_init(
   }
   let out_idx = rc_base + local_idx;
   scan_scratch[dispatch_params.input_offset + out_idx] = candidate;
-  let chain_end = candidate_word(candidate, summary + 1u);
+  let chain_end = candidate_word(candidate, FINAL_SUMMARY + 1u);
   var next_candidate = located_candidate_for_island(loop_island, chain_end);
   if (
     next_candidate == 0xffffffffu ||
-    candidate_word(next_candidate, summary) != 1u
+    candidate_word(next_candidate, FINAL_SUMMARY) != 1u
   ) {
     next_candidate = 0xffffffffu;
   }
@@ -2871,17 +2837,12 @@ fn root_chain_start() {
   let chain_count = atomicLoad(&candidates[6u]);
   if (arena[0u] != 0u || plan[14u] == 0u || chain_count == 0u) {
     arena[32u] = 0u;
-    arena[33u] = 0u;
-    arena[34u] = 1u;
-    arena[35u] = 1u;
+    write_dispatch(33u, 0u);
     return;
   }
   arena[32u] = chain_count;
-  arena[33u] = (chain_count + 255u) / 256u;
-  arena[34u] = 1u;
-  arena[35u] = 1u;
+  write_dispatch(33u, (chain_count + 255u) / 256u);
   let loop_island = plan[14u] - 1u;
-  let bank = arena[21u] & 1u;
   let root_island = candidate_word(0u, 0u);
   var cursor = candidate_word(0u, 1u);
   let limit = candidate_word(0u, 15u);
@@ -2889,7 +2850,7 @@ fn root_chain_start() {
   loop {
     cursor = next_syntax(cursor, limit);
     if (state == plan[15u]) {
-      let child = candidate_for_island(loop_island, cursor, bank);
+      let child = candidate_for_island(loop_island, cursor);
       if (child != 0xffffffffu) {
         arena[30u] = child;
       }
@@ -2917,12 +2878,11 @@ fn root_chain_start() {
           transition_word(transition, 0u),
           cursor,
           term_u,
-          bank,
         );
         if (located != 0xffffffffu) {
           let child_end = candidate_word(
             located,
-            summary_base(bank) + 1u,
+            FINAL_SUMMARY + 1u,
           );
           if (child_end > cursor && child_end <= limit) {
             child_candidate = located;
@@ -3039,7 +2999,6 @@ fn root_chain_aggregate(@builtin(global_invocation_id) invocation: vec3<u32>) {
     return;
   }
   let candidate = scan_scratch[dispatch_params.input_offset + chain_index];
-  let summary = summary_base(arena[21u] & 1u);
   let final_bank = (dispatch_params.round + 1u) & 1u;
   let final_base = 3u + final_bank * 3u;
   let root = candidate_word(candidate, final_base);
@@ -3048,7 +3007,7 @@ fn root_chain_aggregate(@builtin(global_invocation_id) invocation: vec3<u32>) {
   max_candidate_word(
     root,
     8u,
-    candidate_word(candidate, summary + 1u),
+    candidate_word(candidate, FINAL_SUMMARY + 1u),
   );
 }
 
@@ -3057,9 +3016,8 @@ fn contract_root() {
   if (arena[0u] != 0u) {
     return;
   }
-  let final_bank = arena[21u] & 1u;
-  let summary = summarize_region(0u, final_bank);
-  let base = summary_base(final_bank);
+  let summary = summarize_region(0u, FINAL_SUMMARY);
+  let base = FINAL_SUMMARY;
   set_candidate_word(0u, base, summary.accepted);
   set_candidate_word(0u, base + 1u, summary.end);
   set_candidate_word(0u, base + 2u, summary.events);
@@ -3069,14 +3027,11 @@ fn contract_root() {
 
 @compute @workgroup_size(1)
 fn validate_root() {
-  arena[33u] = (arena[20u] + 1023u) / 1024u;
-  arena[34u] = 1u;
-  arena[35u] = 1u;
+  write_dispatch(33u, (arena[20u] + 1023u) / 1024u);
   if (arena[0u] != 0u) {
     return;
   }
-  let final_bank = arena[21u] & 1u;
-  let base = summary_base(final_bank);
+  let base = FINAL_SUMMARY;
   let accepted = candidate_word(0u, base);
   let end = candidate_word(0u, base + 1u);
   if (accepted == 1u && next_syntax(end, arena[1u]) == arena[1u]) {
@@ -3139,13 +3094,12 @@ fn select_root_chain(@builtin(global_invocation_id) invocation: vec3<u32>) {
   set_candidate_word(candidate, 4u, 0xffffffffu);
 }
 
-fn mark_region_children(candidate: u32, bank: u32, round: u32) {
+fn mark_region_children(candidate: u32, round: u32) {
   let island = candidate_word(candidate, 0u);
   var cursor = candidate_word(candidate, 1u);
   let limit = candidate_word(candidate, 15u);
   var state = island_word(island, 1u);
   let terminal_symbols = plan[11u];
-  let child_base = summary_base(bank);
   loop {
     cursor = next_syntax(cursor, limit);
     if (cursor >= limit) {
@@ -3171,10 +3125,9 @@ fn mark_region_children(candidate: u32, bank: u32, round: u32) {
           transition_word(transition, 0u),
           cursor,
           term_u,
-          bank,
         );
         if (located != 0xffffffffu) {
-          let child_end = candidate_word(located, child_base + 1u);
+          let child_end = candidate_word(located, FINAL_SUMMARY + 1u);
           if (child_end > cursor && child_end <= limit) {
             child_candidate = located;
             child_target = transition_word(transition, 1u);
@@ -3223,11 +3176,7 @@ fn reachability(@builtin(global_invocation_id) invocation: vec3<u32>) {
     candidate_word(candidate, 2u) == 1u &&
     candidate_word(candidate, 3u) == 0xffffffffu
   ) {
-    mark_region_children(
-      candidate,
-      arena[21u] & 1u,
-      round,
-    );
+    mark_region_children(candidate, round);
     set_candidate_word(candidate, 3u, 0xfffffffeu);
   }
 }
@@ -3240,12 +3189,9 @@ fn candidate_span_start(candidate: u32) -> u32 {
   return 0u;
 }
 
-fn candidate_span_end(candidate: u32, bank: u32) -> u32 {
-  var cursor = candidate_word(candidate, summary_base(bank) + 1u);
-  loop {
-    if (cursor == 0u) {
-      return candidate_span_start(candidate);
-    }
+fn candidate_span_end(candidate: u32) -> u32 {
+  var cursor = candidate_word(candidate, FINAL_SUMMARY + 1u);
+  while (cursor > 0u) {
     cursor -= 1u;
     if (terminal(cursor) >= 0i) {
       return token_word(cursor, 2u);
@@ -3259,26 +3205,28 @@ fn scan_level(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
 ) {
-  if (arena[0u] != 0u) {
-    return;
-  }
   let group = linear_workgroup_index(workgroup);
   let first = group * 1024u;
   let mode = dispatch_params.mode;
-  var count = dispatch_params.count;
-  if (mode == 0u || mode == 1u) {
-    count = min(count, arena[20u]);
-  } else if (mode == 5u) {
-    count = min(count, arena[1u]);
-  } else if (mode == 6u) {
-    count = min(count, (arena[20u] + 1023u) / 1024u);
-  }
-  // Upper scan levels still consume every reserved block sum, so explicitly
-  // zero the padding block without running the scan or writing unused offsets.
-  if (first >= count) {
-    if (lane == 0u) {
+  if (lane == 0u) {
+    var count = dispatch_params.count;
+    if (arena[0u] != 0u) {
+      count = 0u;
+    } else if (mode == 0u || mode == 1u) {
+      count = min(count, arena[20u]);
+    } else if (mode == 5u) {
+      count = min(count, arena[1u]);
+    } else if (mode == 6u) {
+      count = min(count, (arena[20u] + 1023u) / 1024u);
+    }
+    // Higher levels consume padding block sums. Extra grid lanes own no block.
+    if (first >= count && first < dispatch_params.count) {
       scan_scratch[dispatch_params.block_sums_offset + group] = 0u;
     }
+    group_value = count;
+  }
+  let count = workgroupUniformLoad(&group_value);
+  if (first >= count) {
     return;
   }
   let base = first + lane * 4u;
@@ -3303,7 +3251,7 @@ fn scan_level(
       }
     } else if (mode == 1u) {
       let split = arena[24u];
-      let edge_word = summary_base(arena[21u] & 1u) + 2u;
+      let edge_word = FINAL_SUMMARY + 2u;
       if (base + 3u < count && base + 3u < split) {
         let c0 = base * ${CANDIDATE_WORDS}u;
         if (atomicLoad(&candidates[c0 + 2u]) == 1u) {
@@ -3485,7 +3433,7 @@ fn finalize_offsets(@builtin(global_invocation_id) invocation: vec3<u32>) {
       fail(
         code,
         candidate_span_start(0u),
-        candidate_span_end(0u, arena[21u] & 1u),
+        candidate_span_end(0u),
         total,
         total,
         capacity,
@@ -3522,16 +3470,16 @@ fn finalize_offsets(@builtin(global_invocation_id) invocation: vec3<u32>) {
   }
 }
 
-fn emit_region(candidate: u32, bank: u32) {
+fn emit_region(candidate: u32) {
   let node = candidate_word(candidate, 3u);
   let island = candidate_word(candidate, 0u);
-  let event_count = candidate_word(candidate, summary_base(bank) + 2u);
+  let event_count = candidate_word(candidate, FINAL_SUMMARY + 2u);
   let edge_offset = candidate_word(candidate, 4u);
   let node_base = arena[14u] + node * NODE_WORDS;
   arena[node_base] = island_word(island, 0u);
   arena[node_base + 1u] = 0u;
   arena[node_base + 2u] = candidate_span_start(candidate);
-  arena[node_base + 3u] = candidate_span_end(candidate, bank);
+  arena[node_base + 3u] = candidate_span_end(candidate);
   arena[node_base + 4u] = edge_offset;
   arena[node_base + 5u] = event_count;
   arena[node_base + 6u] = 0xffffffffu;
@@ -3544,7 +3492,6 @@ fn emit_region(candidate: u32, bank: u32) {
   let limit = candidate_word(candidate, 15u);
   var state = island_word(island, 1u);
   let terminal_symbols = plan[11u];
-  let child_base = summary_base(bank);
   let edges_arena_offset = arena[16u];
   var ordinal = 0u;
   loop {
@@ -3575,10 +3522,9 @@ fn emit_region(candidate: u32, bank: u32) {
           transition_word(transition, 0u),
           cursor,
           term_u,
-          bank,
         );
         if (located != 0xffffffffu) {
-          let child_end = candidate_word(located, child_base + 1u);
+          let child_end = candidate_word(located, FINAL_SUMMARY + 1u);
           if (child_end > cursor && child_end <= limit) {
             child_candidate = located;
             child_target = transition_word(transition, 1u);
@@ -3656,7 +3602,7 @@ fn emit(@builtin(global_invocation_id) invocation: vec3<u32>) {
   ) {
     return;
   }
-  emit_region(candidate, arena[21u] & 1u);
+  emit_region(candidate);
 }
 
 @compute @workgroup_size(256)
@@ -3664,18 +3610,16 @@ fn emit_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
 ) {
-  if (arena[0u] != 0u) {
-    return;
+  let first = linear_workgroup_index(workgroup) * 32u;
+  var mask = parallel_mask(first, lane, true);
+  while (mask != 0u) {
+    emit_long_region(first + firstTrailingBit(mask), lane);
+    mask &= mask - 1u;
+    workgroupBarrier();
   }
-  let candidate = linear_workgroup_index(workgroup);
-  if (
-    candidate >= arena[20u] ||
-    candidate_word(candidate, 2u) == 0u ||
-    !is_parallel_long_candidate(candidate)
-  ) {
-    return;
-  }
+}
 
+fn emit_long_region(candidate: u32, lane: u32) {
   let island = candidate_word(candidate, 0u);
   let state_count = island_word(island, 7u);
   let state_offset = island_word(island, 5u);
@@ -3686,41 +3630,10 @@ fn emit_long_regions(
   let chunk_start = min(limit, start + lane * chunk_size);
   let chunk_end = min(limit, chunk_start + chunk_size);
 
-  var local_state = 0u;
-  loop {
-    if (local_state >= state_count) {
-      break;
-    }
-    var state = state_offset + local_state;
-    var cursor = chunk_start;
-    var outcome = local_state;
-    loop {
-      cursor = next_syntax(cursor, chunk_end);
-      if (cursor >= chunk_end) {
-        outcome = state - state_offset;
-        break;
-      }
-      let token_terminal = terminal(cursor);
-      if (
-        token_terminal >= 0i &&
-        u32(token_terminal) < plan[11u] &&
-        dense_transition_word(state, u32(token_terminal), 9u) == 1u
-      ) {
-        state = dense_transition_word(state, u32(token_terminal), 7u);
-        cursor += 1u;
-        continue;
-      }
-      let stopped_state = state - state_offset;
-      if (state_word(state, 0u) == 1u) {
-        outcome = 0x40u | stopped_state;
-      } else {
-        outcome = 0x80u | stopped_state;
-      }
-      break;
-    }
+  for (var local_state = 0u; local_state < state_count; local_state += 1u) {
+    let result = chunk_transition(state_offset, local_state, chunk_start, chunk_end);
     let index = lane * ${MAX_PARALLEL_CHUNK_STATES}u + local_state;
-    long_targets[index] = outcome;
-    local_state += 1u;
+    long_targets[index] = result.x & 0xffu;
   }
   long_entries[lane] = 0xffffffffu;
   workgroupBarrier();
@@ -3744,14 +3657,13 @@ fn emit_long_regions(
     }
 
     let node = candidate_word(candidate, 3u);
-    let bank = arena[21u] & 1u;
-    let event_count = candidate_word(candidate, summary_base(bank) + 2u);
+    let event_count = candidate_word(candidate, FINAL_SUMMARY + 2u);
     let edge_offset = candidate_word(candidate, 4u);
     let node_base = arena[14u] + node * NODE_WORDS;
     arena[node_base] = island_word(island, 0u);
     arena[node_base + 1u] = 0u;
     arena[node_base + 2u] = candidate_span_start(candidate);
-    arena[node_base + 3u] = candidate_span_end(candidate, bank);
+    arena[node_base + 3u] = candidate_span_end(candidate);
     arena[node_base + 4u] = edge_offset;
     arena[node_base + 5u] = event_count;
     arena[node_base + 6u] = 0xffffffffu;

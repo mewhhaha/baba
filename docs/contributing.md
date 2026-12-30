@@ -31,6 +31,11 @@ deno task test:fuzz
 
 ## WebGPU tests on Linux
 
+Run `deno task check:webgpu-shaders` with Chromium on your path. For Google
+Chrome, use `deno task check:webgpu-shaders google-chrome`. This compiles both
+shaders in a temporary browser profile using SwiftShader and a loopback server.
+It checks WGSL uniformity even on machines where Deno skips GPU tests.
+
 Deno can select a software OpenGL driver such as llvmpipe. Compiling compute
 shaders on that driver can take minutes and several gigabytes of memory. To test
 Vulkan, inspect the adapter in the same shell first. If your Vulkan driver is

@@ -392,7 +392,10 @@ export function buildKernelSource(
   packed: PackedTables,
   chunkLog2: number,
   maxComputeWorkgroupStorageSize: number,
+  uniformSegments: boolean,
 ): string {
+  let segmentShift = "SEG_LOG2";
+  if (uniformSegments) segmentShift = "params.segmentLog2";
   const denseLength = packed.stateCount * packed.classCount;
   const CHUNK_SIZE = 1 << chunkLog2;
   if (SEG_SIZE > MAX_SEG_SIZE) {
@@ -634,8 +637,7 @@ const TBL_RANGES: u32 = ${packed.rangesOffset}u;
 
 const CHUNK_SIZE: u32 = ${CHUNK_SIZE}u;
 const CHUNK_LOG2: u32 = ${chunkLog2}u;
-// Specialize the shifts per pipeline so large-DFA kernels retain constant
-// segment boundaries while small inputs use shorter sweeps.
+// Hardware specializes these shifts. Software reads the same values from Params.
 override SEG_LOG2: u32 = ${SEG_LOG2}u;
 const PASS_X_WG: u32 = ${passXWg}u;
 const PASS_X_TILE: u32 = ${tileSize}u;
@@ -668,6 +670,7 @@ struct Params {
   passZStride: u32,
   passBStride: u32,
   passDfStride: u32,
+  segmentLog2: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -742,7 +745,7 @@ ${denseTransitionBody}
 // and the position that moves is still covered exactly once, by the segment on
 // its left.
 fn seg_start(k: u32, n: u32) -> u32 {
-  let s = k << SEG_LOG2;
+  let s = k << ${segmentShift};
   if (s >= n) { return n; }
   if (s == 0u) { return 0u; }
   let prev = read_unit(s - 1u);
@@ -801,7 +804,7 @@ ${
   var seg = wg.x;
   loop {
     if (seg >= params.numSeg) { break; }
-    let nominal = seg << SEG_LOG2;
+    let nominal = seg << ${segmentShift};
     let base = seg_start(seg, n);
     let limit = seg_start(seg + 1u, n);
 
@@ -953,12 +956,12 @@ fn pass_z(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // A low surrogate sitting on a nominal boundary belongs to the segment on
     // its left, which is the one that swept it.
-    var k = p >> SEG_LOG2;
+    var k = p >> ${segmentShift};
     if (p < seg_start(k, n)) { k -= 1u; }
 
     let e0 = nextPos[p];
     let e1 = packedRec[p];
-    var accPos = (k << SEG_LOG2) + (e1 & 0xFFFFu);
+    var accPos = (k << ${segmentShift}) + (e1 & 0xFFFFu);
     var accSpec = e1 >> 16u;
     var accState = e0 >> 16u;
     let exitState = e0 & 0xFFFFu;

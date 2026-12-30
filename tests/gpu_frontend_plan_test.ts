@@ -244,8 +244,8 @@ Deno.test("GPU frontend v3 is persisted and interpreted by the CPU oracle", () =
   }
 });
 
-Deno.test("CPU frontend honors the plan's contraction rounds without recursing past them", () => {
-  const grammar = 'module = group ; group = "(" (group | "x") ")" ;';
+function recursiveGroupPlan() {
+  const grammar = 'module = group+ ; group = "(" (group | "x") ")" ;';
   const metadata = parseMetadata(JSON.stringify({
     gpuFrontend: {
       version: 3,
@@ -262,6 +262,12 @@ Deno.test("CPU frontend honors the plan's contraction rounds without recursing p
     file.path === "wasm/parser.plan"
   );
   assert(plan?.encoding === "binary");
+  assertEquals(inspectGpuFrontendPlan(plan.content)?.rootLoopIsland, 1);
+  return { grammar, metadata, plan };
+}
+
+Deno.test("CPU frontend honors the plan's contraction rounds without recursing past them", () => {
+  const { grammar, metadata, plan } = recursiveGroupPlan();
   const cpu = CpuFrontend.create(plan.content);
   for (const n of [3, 10_000]) {
     const result = cpu.ingest("(".repeat(n) + "x" + ")".repeat(n));
@@ -621,20 +627,11 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       gpuLong.ok,
       gpuLong.diagnostics.map((diagnostic) => diagnostic.message).join("\n"),
     );
-    assertEquals(
-      gpuLong.program.tokens.join(","),
-      cpuLong.program.tokens.join(","),
-    );
-    assertEquals(
-      gpuLong.program.nodes.join(","),
-      cpuLong.program.nodes.join(","),
-    );
-    assertEquals(
-      gpuLong.program.edges.join(","),
-      cpuLong.program.edges.join(","),
-    );
     for (
-      const smallSource of [
+      const sample of [
+        // The long chunk starts after 65,535 other regions.
+        `${";".repeat(65_535)}${"x ".repeat(257)};`,
+        ";",
         "",
         ";\n",
         "\nx ;",
@@ -644,17 +641,23 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         `${" ".repeat(longSource.length - 3)}x ;`,
       ]
     ) {
-      const cpuSmall = cpuLongFrontend.ingest(smallSource);
-      const gpuSmall = await longFrontend.ingest(smallSource, {
+      const expected = cpuLongFrontend.ingest(sample);
+      const actual = await longFrontend.ingest(sample, {
         stageTimings: "collect",
       });
-      assert(cpuSmall.ok);
-      assert(gpuSmall.ok);
+      assert(expected.ok);
+      assert(actual.ok);
+      const stages = actual.timings.stagesMs;
+      if (stages !== null) {
+        assert("contraction_0" in stages);
+        assert(!("contraction_1" in stages));
+        assert(!("reachability_0" in stages));
+      }
       for (const section of ["tokens", "nodes", "edges"] as const) {
-        assertEquals(
-          gpuSmall.program[section].join(","),
-          cpuSmall.program[section].join(","),
-        );
+        const words = actual.program[section];
+        const reference = expected.program[section];
+        assertEquals(words.length, reference.length);
+        assert(words.every((word, i) => word === reference[i]), section);
         // Returned arrays must survive unmapping and reuse of a larger slot.
         assertEquals(
           gpuLong.program[section].join(","),
@@ -718,6 +721,29 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         gpuCapacity.diagnostics[0].record.join(","),
         cpuCapacity.diagnostics[0].record.join(","),
       );
+    }
+
+    // Even contraction budgets must preserve summaries during root linking.
+    const groups = recursiveGroupPlan().plan.content;
+    const cpuGroups = CpuFrontend.create(groups);
+    const gpuGroups = await runtime.compileFrontend(groups);
+    for (const sample of ["(x)", "(x)((x))", "(x)".repeat(300), "(((x)))"]) {
+      const expected = cpuGroups.ingest(sample);
+      const actual = await gpuGroups.ingest(sample);
+      assertEquals(actual.ok, expected.ok);
+      if (expected.ok && actual.ok) {
+        for (const field of ["tokens", "nodes", "edges"] as const) {
+          assertEquals(
+            actual.program[field].join(","),
+            expected.program[field].join(","),
+          );
+        }
+      } else {
+        assertEquals(
+          actual.diagnostics[0].record.join(","),
+          expected.diagnostics[0].record.join(","),
+        );
+      }
     }
 
     const gpuDuckPlan = await examplePlan("gpu-duck");

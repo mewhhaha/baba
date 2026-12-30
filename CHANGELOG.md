@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Make WebGPU frontend barriers uniform across each workgroup and validate the
+  shaders in Chromium. Split large indirect dispatches across rows and skip
+  pipelines the grammar cannot use. Software adapters share a single lexer
+  pipeline for each sweep stage across all five segment sizes.
+- Reserve a GPU node for the root and preserve nested results with even
+  contraction limits. Flat grammars run one contraction pass and skip
+  reachability.
 - Batch Wasm lexer scans when edits shift token boundaries. Skip untouched gaps
   between distant edits and reuse parser work across length changes. Compact
   adjacent token chunks in one pass per group.

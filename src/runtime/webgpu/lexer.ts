@@ -222,7 +222,7 @@ interface LexerLayout {
   readonly auxU32: number;
   readonly compactRecordBytes: number;
   readonly stagingBytes: number;
-  readonly segmentLog2: number;
+  readonly pipelines: readonly GPUComputePipeline[];
   readonly workgroups: LexerWorkgroups;
 }
 
@@ -237,7 +237,7 @@ interface DeviceLostBox {
 
 /** Immutable device resources shared only by one context's worker family. */
 interface SharedLexerKernel {
-  readonly pipelines: Map<string, GPUComputePipeline>;
+  readonly pipelines: readonly (readonly GPUComputePipeline[])[];
   readonly layout: GPUBindGroupLayout;
   readonly tablesBuffer: GPUBuffer;
   readonly deviceLost: DeviceLostBox;
@@ -292,7 +292,7 @@ function createMutableLexerBuffers(
   device: GPUDevice,
   wantsTimestamps: boolean,
 ): MutableLexerBuffers {
-  // 13 u32 of Params, rounded up to the 16-byte struct alignment.
+  // 14 u32 of Params, rounded up to the 16-byte struct alignment.
   const paramsBuffer = device.createBuffer({
     size: 64,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
@@ -382,7 +382,7 @@ export class WebGpuLexer {
   #bindGroup: GPUBindGroup | null = null;
   #lexInFlight = false;
   #destroyed = false;
-  readonly #paramsScratch = new Uint32Array(13);
+  readonly #paramsScratch = new Uint32Array(14);
   readonly #tailUnitScratch = new Uint32Array(1);
   readonly #ownsDevice: boolean;
   readonly #runtime: WebGpuRuntime | undefined;
@@ -468,6 +468,7 @@ export class WebGpuLexer {
     let device: GPUDevice;
     let ownsDevice = false;
     let wantsTimestamps: boolean;
+    let uniformSegments: boolean;
     let adapterStart = performance.now();
     let adapterEnd = adapterStart;
     let deviceStart = adapterStart;
@@ -475,6 +476,7 @@ export class WebGpuLexer {
     if (options.runtime !== undefined) {
       device = options.runtime.device;
       wantsTimestamps = options.runtime.capabilities.hasTimestampQueries;
+      uniformSegments = options.runtime.capabilities.isFallbackAdapter;
     } else {
       // `navigator.gpu` is absent entirely on hosts without WebGPU (a Deno
       // without --unstable-webgpu, an older runtime, or a browser that does not
@@ -493,11 +495,8 @@ export class WebGpuLexer {
         throw new Error("No WebGPU adapter is available.");
       }
       const adapterInfo = adapter.info;
-      if (
-        adapterInfo !== undefined &&
-        adapterInfo.isFallbackAdapter === true &&
-        options.allowFallbackAdapter !== true
-      ) {
+      uniformSegments = adapterInfo?.isFallbackAdapter === true;
+      if (uniformSegments && options.allowFallbackAdapter !== true) {
         throw new Error(
           `WebGPU selected the software fallback adapter "${adapterInfo.description}" ` +
             `(vendor ${adapterInfo.vendor}). Set allowFallbackAdapter=true to opt in explicitly.`,
@@ -620,10 +619,13 @@ export class WebGpuLexer {
         limits.maxComputeWorkgroupStorageSize;
 
     const buildStart = performance.now();
+    // Software drivers can spend minutes compiling five identical sweeps
+    // with different shifts. Keep the hardware specializations.
     const source = buildKernelSource(
       packed,
       chunkLog2,
       limits.maxComputeWorkgroupStorageSize,
+      uniformSegments,
     );
     const buildEnd = performance.now();
     device.pushErrorScope("validation");
@@ -661,91 +663,57 @@ export class WebGpuLexer {
     }
     const shaderEnd = performance.now();
 
-    const entries: GPUBindGroupLayoutEntry[] = [
-      {
-        binding: 0,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "uniform" },
-      },
-      {
-        binding: 1,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "read-only-storage" },
-      },
-      {
-        binding: 2,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "read-only-storage" },
-      },
-      {
-        binding: 3,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "storage" },
-      },
-      {
-        binding: 4,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "storage" },
-      },
-      {
-        binding: 5,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "storage" },
-      },
-      {
-        binding: 6,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "storage" },
-      },
-      {
-        binding: 7,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer: { type: "storage" },
-      },
+    const bindings: GPUBufferBindingType[] = [
+      "uniform",
+      "read-only-storage",
+      "read-only-storage",
+      "storage",
+      "storage",
+      "storage",
+      "storage",
+      "storage",
     ];
     device.pushErrorScope("validation");
     let layout: GPUBindGroupLayout;
-    const pipelines = new Map<string, GPUComputePipeline>();
+    // One dispatch sequence per segment size. Most stages share one pipeline.
+    const pipelines = Array.from(
+      { length: SEG_LOG2 - MIN_SEG_LOG2 + 1 },
+      () => new Array<GPUComputePipeline>(),
+    );
     let pipelineError: GPUError | null = null;
     try {
-      layout = device.createBindGroupLayout({ entries });
+      layout = device.createBindGroupLayout({
+        entries: bindings.map((type, binding) => ({
+          binding,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type },
+        })),
+      });
       const pipelineLayout = device.createPipelineLayout({
         bindGroupLayouts: [layout],
       });
 
-      for (const stage of STAGES) {
-        if (stage.entryPoint === "pass_x" || stage.entryPoint === "pass_z") {
-          // Create every supported segment specialization once per shared
-          // kernel. Dispatches keep their canonical stage names for timings.
-          for (
-            let segmentLog2 = MIN_SEG_LOG2;
-            segmentLog2 <= SEG_LOG2;
-            segmentLog2 += 1
-          ) {
-            const pipelineKey = `${stage.label}:${segmentLog2}`;
-            pipelines.set(
-              pipelineKey,
-              device.createComputePipeline({
-                layout: pipelineLayout,
-                compute: {
-                  module,
-                  entryPoint: stage.entryPoint,
-                  constants: { SEG_LOG2: segmentLog2 },
-                },
-                label: pipelineKey,
-              }),
-            );
+      for (const { label, entryPoint } of STAGES) {
+        if (
+          !uniformSegments &&
+          (entryPoint === "pass_x" || entryPoint === "pass_z")
+        ) {
+          for (const [index, sequence] of pipelines.entries()) {
+            const shift = MIN_SEG_LOG2 + index;
+            sequence.push(device.createComputePipeline({
+              layout: pipelineLayout,
+              compute: { module, entryPoint, constants: { SEG_LOG2: shift } },
+              label: `${label}:${shift}`,
+            }));
           }
           continue;
         }
-        pipelines.set(
-          stage.label,
-          device.createComputePipeline({
-            layout: pipelineLayout,
-            compute: { module, entryPoint: stage.entryPoint },
-            label: stage.label,
-          }),
-        );
+        const pipeline = device.createComputePipeline({
+          layout: pipelineLayout,
+          compute: { module, entryPoint },
+          label,
+        });
+        for (const sequence of pipelines) sequence.push(pipeline);
       }
     } finally {
       pipelineError = await device.popErrorScope();
@@ -1341,6 +1309,12 @@ export class WebGpuLexer {
     params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
     params[11] = passBWorkgroups;
     params[12] = passDfWorkgroups;
+    params[13] = segmentLog2;
+    const pipelines = this.#kernel.pipelines[segmentLog2 - MIN_SEG_LOG2];
+    expect(
+      pipelines?.length === STAGES.length,
+      "Missing lexer pipeline sequence.",
+    );
     return {
       totalStart,
       n,
@@ -1351,7 +1325,7 @@ export class WebGpuLexer {
       compactRecordBytes,
       stagingBytes,
       workgroups,
-      segmentLog2,
+      pipelines,
     };
   }
 
@@ -1465,16 +1439,9 @@ export class WebGpuLexer {
       batch.setBindGroup(0, bindGroup);
     }
     for (let index = 0; index < STAGES.length; index++) {
-      const { label, entryPoint, grid } = STAGES[index];
+      const { label, grid } = STAGES[index];
       const workgroups = layout.workgroups[grid];
-      let pipelineKey = label;
-      if (entryPoint === "pass_x" || entryPoint === "pass_z") {
-        pipelineKey = `${label}:${layout.segmentLog2}`;
-      }
-      const pipeline = this.#kernel.pipelines.get(pipelineKey);
-      if (pipeline === undefined) {
-        throw new Error(`Missing compute pipeline ${pipelineKey}.`);
-      }
+      const pipeline = layout.pipelines[index];
       if (batch !== undefined) {
         batch.setPipeline(pipeline);
         batch.dispatchWorkgroups(workgroups);

@@ -173,9 +173,10 @@ for a fixed grammar, including a source that contains one enormous token:
    segments until the 4096-unit maximum is reached: 16 KiB uses 256-unit
    segments, 1 MiB uses 2048-unit segments, and larger inputs use the measured
    4096-unit preference. `pass_y` composes their suffix summaries, and `pass_z`
-   reconstructs exact token successors. The sweep and finalize pipelines each
-   have five upfront WGSL override variants, so segment shifts remain constants
-   in the compiled shaders.
+   reconstructs exact token successors. Hardware adapters use five WGSL override
+   variants for each of the sweep and finalize stages to keep shifts constant.
+   Fallback adapters take the same shift from a uniform on each call, so each
+   stage compiles just once.
 3. `pass_b` finds each offset's exit from its chunk by pointer doubling. It
    alternates shared arrays instead of copying them each round. `pass_c`
    prefetches short entry windows for 64 chunks at a time, then follows the
@@ -198,17 +199,18 @@ worst-case output allocation.
 
 `WebGpuRuntime.compileLexer()` caches equivalent plan bytes and supplies a
 bounded pool of workers through `context.lex()` and `context.lexCompact()`. The
-first worker decodes and packs the plan once. Additional workers share its 17
-pipelines, bind-group layout, and immutable table buffer; mutable source,
-result, parameter, and query buffers remain private. The last worker destroys
-the shared table. Equal copied plans and views with a nonzero byte offset reuse
-one context; distinct plan bytes remain distinct.
+first worker decodes and packs the plan once. Additional workers share its
+pipelines (17 on hardware, nine on fallback adapters), bind-group layout and
+immutable table buffer. Each worker owns its source, result, parameter and query
+buffers. The last worker destroys the shared table. Equal copied plans and views
+with a nonzero byte offset reuse one context; distinct plan bytes remain
+distinct.
 
-The extra eight sweep/finalize pipeline variants add about 3 ms to warmed setup.
-Twelve alternating pairs after eight warmup pairs measured fresh GPU Duck
-contexts on an initialized device. Each sample holds its first worker while
-acquiring three more concurrently; device initialization, lexing and teardown
-are excluded. Cells show medians and full ranges in milliseconds.
+On the RTX 4080 SUPER, the eight extra hardware variants added about 3 ms to
+warmed setup. Twelve alternating pairs after eight warmup pairs measured fresh
+GPU Duck contexts on an initialized device. Each sample holds its first worker
+while acquiring three more concurrently; device initialization, lexing and
+teardown are excluded. Cells show medians and full ranges in milliseconds.
 
 | operation             | previous GPU setup   | current GPU setup    |
 | --------------------- | -------------------- | -------------------- |

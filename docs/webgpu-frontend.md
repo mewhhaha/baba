@@ -66,8 +66,9 @@ Neither operation is allowed while an ingestion or resident result is active.
 
 `ingest()` sizes its device buffers before submission. An input that exceeds a
 buffer, binding, or dispatch limit raises `GpuFrontendCapacityError` naming the
-buffer and adapter limit. `lexerCapacityRecords`, `maxNodes`, and `maxEdges`
-allow a caller with tighter proven bounds to avoid worst-case allocation.
+buffer and adapter limit. The default node budget reserves the root in addition
+to one node per token. Use `lexerCapacityRecords`, `maxNodes` and `maxEdges` to
+supply tighter bounds. An explicit `maxNodes` includes the root.
 
 ### Keeping the Syntax IR on the GPU
 
@@ -204,13 +205,15 @@ repetition of one terminated region. See the [Wasm constraints](wasm.md). The
 general profile remains available for roots such as Funcfuck's that do not have
 one repeated-island loop.
 
-Strict deployments can set `limits.maxContractionRounds` below the default 33.
-Each omitted round removes one contraction dispatch and one reachability
-dispatch, while also excluding source inputs with a deeper nested-island chain.
-This is an input contract, not a heuristic: choose it from corpus parity tests
-that include the deepest accepted nesting. GPU Duck retains the default because
-its mutually recursive expression, type, and pattern islands need the complete
-budget even for ordinary declarations.
+The runtime detects flat grammars whose non-root islands contain no child
+islands. These need one contraction pass and no reachability pass. Plan
+inspection still reports the configured limit.
+
+For nested grammars, each round of `limits.maxContractionRounds` schedules one
+contraction and one reachability dispatch. Lowering the default of 33 excludes
+inputs with deeper island chains. Test the deepest supported input when choosing
+this limit. GPU Duck uses the full budget for its mutually recursive expression,
+type and pattern islands.
 
 ## Grammar Shape for Throughput
 
@@ -251,7 +254,9 @@ GPU Duck currently has candidate multiplicity 9. The reusable buffers still
 reserve that worst-case capacity because the actual token terminals are not
 known until the one submission is running. Recognition now flags those slots,
 scans real locators into dense candidate IDs, and uses indirect dispatches sized
-from the device count. The remaining affine cost is reserved capacity plus a
+from the device count. Both direct and indirect work wrap at 65,535 workgroups
+per row. Workgroups share a single decision about whether to skip a parallel
+region or scan block. The remaining affine cost is reserved capacity plus a
 one-word lookup per candidate slot of a live token. First-level candidate and
 allocation scans skip inactive capacity padding after clearing its block sums,
 so upper scan levels remain correct when grow-only scratch buffers are reused.
@@ -349,6 +354,8 @@ speedups. The cleanup removes a redundant staging shader and one GPU buffer: 80
 MiB at 1 MiB of input units, or 320 MiB at 4 MiB for this profile. Resident
 results retain their public buffer layout through a hardware copy. Plans without
 paired delimiters or a repeated root loop skip the corresponding dispatches.
+Setup also skips compilation of those pipelines and the two long-region
+pipelines when their respective features are absent.
 
 The shared plan decoder now loads independently of the GPU executor. The normal
 Wasm loader's runtime graph drops from 23 modules / 548,568 source bytes to 11
@@ -526,11 +533,10 @@ choices; it does not establish a cross-system speed ranking.
 8. **Queue-ordered resident work.** Resident ingestion returns after submit and
    accepts pre-encoded UTF-16 units. Slot reuse waits for completion before
    recycling its buffers.
-9. **Explicit contraction budget.** Flat strict grammars can lower
-   `maxContractionRounds` and remove two dispatches per round. GPU Duck cannot:
-   its mutually recursive island graph needs all 33 rounds on the shipped
-   corpus. Reducing that tax requires flattening expression, type, and pattern
-   islands or giving them distinct non-recursive boundaries.
+9. **Contraction budget.** Flat grammars skip 65 dispatches at the default
+   limit. GPU Duck needs all 33 rounds on the shipped corpus. Reducing that cost
+   requires flattening expression, type and pattern islands or giving them
+   distinct non-recursive boundaries.
 
 Transfer streaming and device semantic/lowering passes remain separate future
 work. The principal owned-result cost is now the required one-map round trip and

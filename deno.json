@@ -127,6 +127,7 @@
     "build:island-parser:check": "deno run --allow-read --allow-run scripts/build_island_parser.ts --check",
     "build:grammar-parser": "deno run --allow-read --allow-write --allow-run scripts/build_grammar_parser.ts",
     "build:grammar-parser:check": "deno run --allow-read --allow-run scripts/build_grammar_parser.ts --check",
+    "check:webgpu-shaders": "deno run --allow-net=127.0.0.1 --allow-write --allow-run=chromium,google-chrome scripts/check_webgpu_shaders.ts",
     "check:grammar-rs": "cargo test --manifest-path src/compiler/grammar_rs/Cargo.toml",
     "inspect-plan": "deno run --allow-read scripts/inspect_plan.ts",
     "size:report": "deno run --allow-read --allow-write scripts/size_report.ts",

@@ -57,6 +57,9 @@ jobs:
           deno task check:grammar-rs
           deno task test
 
+      - name: Validate WebGPU shaders in Chromium
+        run: deno task check:webgpu-shaders google-chrome
+
       - name: Short deterministic fuzz seeds
         run: deno task test:fuzz
 
