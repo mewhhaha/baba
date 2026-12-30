@@ -742,7 +742,10 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
   const runtime = await WebGpuRuntime.create({ allowFallbackAdapter: true });
   let directlyCreatedFrontend: WebGpuFrontend | undefined;
   try {
-    const frontend = await runtime.compileFrontend(planFile.content);
+    const planBytes = planFile.content.slice();
+    const building = runtime.compileFrontend(planBytes);
+    planBytes.fill(0);
+    const frontend = await building;
     let invalidTimingMessage = "";
     try {
       await frontend.ingest(source, {

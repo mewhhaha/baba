@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Snapshot WebGPU plan inputs before asynchronous compilation. Keep the runtime
+  usable after a busy shutdown attempt and preserve replacement contexts during
+  concurrent lookup and disposal.
 - Respect caller boundaries and active recursion in nested GPU islands that
   share a starting token. Regenerate plans for cycles of leading calls through
   paired and unpaired islands. Report the failing iteration of a repeated root

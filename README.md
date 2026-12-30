@@ -304,6 +304,6 @@ island-nesting depth for two fewer dispatches per omitted round; parity tests
 should cover the deepest input the application permits.
 
 See [`docs/webgpu-frontend.md`](docs/webgpu-frontend.md) for the complete
-grammar requirements, current measurements, and comparison with other parallel
+grammar requirements, benchmark commands, and comparison with other parallel
 parsers. The separate lexer-only API remains available and is documented in
 [`docs/webgpu-lexer.md`](docs/webgpu-lexer.md).

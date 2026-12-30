@@ -158,10 +158,14 @@ parse/reupload, and resident GPU parse/render, checks the three images
 byte-for-byte outside timing, and reports setup separately. CPU and owned paths
 include host semantics; the resident path measures syntax and rendering.
 
-On the same RTX 4080 SUPER and Deno 2.9.4, three warmups and nine rotating runs
-gave the following medians and full ranges in milliseconds, from source string
-to completed rendering. Shared GPU setup includes the frontend and renderer and
-is excluded from all three completed-pipeline columns.
+The hardware timings in this document predate the shared pipeline caches,
+six-dispatch lexer and revised island execution. Rerun the benchmarks on the
+target adapter before choosing a backend.
+
+On an RTX 4080 SUPER and Deno 2.9.4, three warmups and nine rotating runs gave
+the following medians and full ranges in milliseconds, from source string to
+completed rendering. Shared GPU setup includes the frontend and renderer and is
+excluded from all three completed-pipeline columns.
 
 | input                   | CPU + upload            | GPU owned + reupload    | GPU resident            | GPU setup |
 | ----------------------- | ----------------------- | ----------------------- | ----------------------- | --------- |

@@ -1,12 +1,13 @@
 import type { AlphabetTables } from "./alphabet.ts";
 import type { PackedTables } from "./kernel_wgsl.ts";
 import type { LexerPlanTables } from "./plan_tables.ts";
-import type {
-  GpuCompactLexResult,
-  GpuLexerOptions,
-  GpuLexResult,
+import {
+  type GpuCompactLexResult,
+  type GpuLexerOptions,
+  type GpuLexResult,
   WebGpuLexer,
 } from "./lexer.ts";
+import { WebGpuFrontend } from "./frontend.ts";
 
 /** Exclusive access to a lexer worker for one submission. */
 export interface WebGpuIntegratedLexerLease {
@@ -115,10 +116,9 @@ export class WebGpuRuntime {
   #activeLeases = 0;
   #waiters: RuntimeWaiter[] = [];
   #compiledByPlan = new Map<string, Promise<WebGpuLexerContext>>();
-  #contexts = new Set<WebGpuLexerContext>();
   #contextKeys = new Map<WebGpuLexerContext, string>();
   #frontends = new Set<RuntimeFrontend>();
-  #compilingPlans = 0;
+  #pendingBuilds = 0;
 
   private constructor(
     device: GPUDevice,
@@ -270,44 +270,43 @@ export class WebGpuRuntime {
     const cached = this.#compiledByPlan.get(planKey);
     if (cached !== undefined) {
       const context = await cached;
-      if (!context.isDisposed) {
-        return context;
-      }
-      this.#compiledByPlan.delete(planKey);
-      this.#contexts.delete(context);
-      this.#contextKeys.delete(context);
+      if (!context.isDisposed) return context;
+      // Disposal already evicted this entry. A concurrent caller may have
+      // installed a replacement in the meantime.
+      return await this.compileLexer(context.planBytes, options);
     }
 
-    if (
-      this.#contexts.size + this.#compilingPlans >= this.maxCompiledPlans
-    ) {
+    if (this.#compiledByPlan.size >= this.maxCompiledPlans) {
       throw new Error(
         `WebGpuRuntime retains ${this.maxCompiledPlans} compiled plans; dispose a context before compiling another plan.`,
       );
     }
-    this.#compilingPlans += 1;
+    this.#pendingBuilds += 1;
     const compilation = WebGpuLexerContext.create(this, planBytes, options);
     this.#compiledByPlan.set(planKey, compilation);
     try {
       const context = await compilation;
-      this.#contexts.add(context);
       this.#contextKeys.set(context, planKey);
       return context;
     } catch (error) {
       this.#compiledByPlan.delete(planKey);
       throw error;
     } finally {
-      this.#compilingPlans -= 1;
+      this.#pendingBuilds -= 1;
     }
   }
 
   /** Compile a device-resident frontend session from an opt-in parser plan. */
   async compileFrontend(
     planBytes: Uint8Array,
-  ): Promise<import("./frontend.ts").WebGpuFrontend> {
+  ): Promise<WebGpuFrontend> {
     this.#assertUsable();
-    const module = await import("./frontend.ts");
-    return await module.WebGpuFrontend.create(this, planBytes);
+    this.#pendingBuilds++;
+    try {
+      return await WebGpuFrontend.create(this, planBytes);
+    } finally {
+      this.#pendingBuilds--;
+    }
   }
 
   /**
@@ -333,7 +332,6 @@ export class WebGpuRuntime {
   /** Evict a context during its disposal. */
   releaseContext(context: WebGpuLexerContext): void {
     const planKey = this.#contextKeys.get(context);
-    this.#contexts.delete(context);
     this.#contextKeys.delete(context);
     if (planKey !== undefined) {
       this.#compiledByPlan.delete(planKey);
@@ -361,21 +359,17 @@ export class WebGpuRuntime {
         `Cannot dispose WebGpuRuntime while ${this.#activeLeases} lex job(s) are in flight.`,
       );
     }
-    for (const frontend of this.#frontends) {
-      frontend.assertDisposable();
+    if (this.#pendingBuilds > 0) {
+      throw new Error("Cannot dispose WebGpuRuntime during plan compilation.");
     }
+    // A worker can be reserved before its device lease is acquired.
+    for (const context of this.#contextKeys.keys()) context.assertDisposable();
+    for (const frontend of this.#frontends) frontend.assertDisposable();
     this.#disposed = true;
     this.#rejectWaiters(new Error("WebGpuRuntime has been disposed."));
-    for (const frontend of [...this.#frontends]) {
-      frontend.dispose();
-    }
+    for (const frontend of this.#frontends) frontend.dispose();
     this.#frontends.clear();
-    for (const context of [...this.#contexts]) {
-      context.dispose();
-    }
-    this.#contexts.clear();
-    this.#contextKeys.clear();
-    this.#compiledByPlan.clear();
+    for (const context of this.#contextKeys.keys()) context.dispose();
     this.device.destroy();
   }
 
@@ -483,7 +477,7 @@ export class WebGpuLexerContext {
     worker: WebGpuLexer,
   ) {
     this.runtime = runtime;
-    this.planBytes = planBytes.slice();
+    this.planBytes = planBytes;
     this.plan = worker.plan;
     this.alphabet = worker.alphabet;
     this.packed = worker.packed;
@@ -498,12 +492,13 @@ export class WebGpuLexerContext {
     planBytes: Uint8Array,
     options: WebGpuLexerContextOptions,
   ): Promise<WebGpuLexerContext> {
-    const module = await import("./lexer.ts");
-    const worker = await module.WebGpuLexer.create(planBytes, {
+    // Take ownership before the first await. Buffer.slice() can alias.
+    const snapshot = new Uint8Array(planBytes);
+    const worker = await WebGpuLexer.create(snapshot, {
       runtime,
       simulateWorkgroupStorageLimit: options.simulateWorkgroupStorageLimit,
     });
-    return new WebGpuLexerContext(runtime, planBytes, worker);
+    return new WebGpuLexerContext(runtime, snapshot, worker);
   }
 
   /** True after worker cleanup. */
@@ -639,26 +634,28 @@ export class WebGpuLexerContext {
   }
 
   async #createWorker(): Promise<WebGpuLexer> {
-    const module = await import("./lexer.ts");
     const compiled = this.#workers[0];
     if (compiled === undefined) {
       throw new Error("A WebGpuLexerContext must retain its compiled worker.");
     }
-    const worker = await module.WebGpuLexer.createContextWorker(compiled);
+    const worker = await WebGpuLexer.createContextWorker(compiled);
     this.#workers.push(worker);
     return worker;
   }
 
-  /** Destroy idle workers and leave the runtime cache. */
-  dispose(): void {
-    if (this.#disposed) {
-      return;
-    }
+  /** Throw if this context has active or waiting jobs. */
+  assertDisposable(): void {
     if (this.#activeJobs > 0) {
       throw new Error(
         `Cannot dispose WebGpuLexerContext while ${this.#activeJobs} lex job(s) are active or waiting.`,
       );
     }
+  }
+
+  /** Destroy idle workers and leave the runtime cache. */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.assertDisposable();
     this.#disposed = true;
     for (const worker of this.#workers) {
       worker.destroy();

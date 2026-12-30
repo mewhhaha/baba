@@ -535,23 +535,7 @@ export class WebGpuLexer {
     planBytes: Uint8Array,
     options: WebGpuLexerCreateOptions = {},
   ): Promise<WebGpuLexer> {
-    let runtimeLease: WebGpuRuntimeLease | null = null;
-    if (options.runtime !== undefined) {
-      runtimeLease = await options.runtime.acquireLease();
-    }
-    try {
-      return await WebGpuLexer.#createOnDevice(planBytes, options);
-    } finally {
-      if (runtimeLease !== null) {
-        runtimeLease.release();
-      }
-    }
-  }
-
-  static async #createOnDevice(
-    planBytes: Uint8Array,
-    options: WebGpuLexerCreateOptions,
-  ): Promise<WebGpuLexer> {
+    const runtime = options.runtime;
     let simulatedWorkgroupStorageLimit: number | undefined;
     if (options.simulateWorkgroupStorageLimit !== undefined) {
       simulatedWorkgroupStorageLimit = requirePositiveSafeInteger(
@@ -583,10 +567,13 @@ export class WebGpuLexer {
     let adapterEnd = adapterStart;
     let deviceStart = adapterStart;
     let deviceEnd = adapterStart;
-    if (options.runtime !== undefined) {
-      device = options.runtime.device;
-      wantsTimestamps = options.runtime.capabilities.hasTimestampQueries;
-      software = options.runtime.capabilities.isFallbackAdapter;
+    let runtimeLease: WebGpuRuntimeLease | undefined;
+    if (runtime !== undefined) {
+      // The decoded tables own their bytes. Callers can now reuse the input.
+      runtimeLease = await runtime.acquireLease();
+      device = runtime.device;
+      wantsTimestamps = runtime.capabilities.hasTimestampQueries;
+      software = runtime.capabilities.isFallbackAdapter;
     } else {
       // `navigator.gpu` is absent entirely on hosts without WebGPU (a Deno
       // without --unstable-webgpu, an older runtime, or a browser that does not
@@ -712,9 +699,9 @@ export class WebGpuLexer {
       if (pending === undefined) {
         pending = compileLexerPipelines(device, source, software);
       }
-      if (options.runtime !== undefined) {
+      if (runtime !== undefined) {
         programs.delete(source);
-        if (programs.size >= options.runtime.maxCompiledPlans) {
+        if (programs.size >= runtime.maxCompiledPlans) {
           const oldest = programs.keys().next();
           if (!oldest.done) programs.delete(oldest.value);
         }
@@ -830,11 +817,13 @@ export class WebGpuLexer {
         setupTimings,
         ownsDevice,
         usesStorageTables,
-        options.runtime,
+        runtime,
       );
     } catch (error) {
       if (ownsDevice) device.destroy();
       throw error;
+    } finally {
+      runtimeLease?.release();
     }
   }
 

@@ -112,27 +112,30 @@ unsupported sizes as explicit rows; it never converts a capacity error into a
 partial result. At the WebGPU-guaranteed floor, worst-case output capacity is
 about 16.8 million UTF-16 units.
 
-## Current Performance
+## Historical Hardware Measurements
 
-Measured on 2026-10-02 with an RTX 4080 SUPER, driver 615.71.09, Deno 2.9.4 and
-Vulkan. The baseline is the previous main revision (`d560268`), which already
-includes cooperative character classification and shared worker setup. These are
-GPU-to-GPU comparisons of complete owned-result calls, with default output
-capacity of one record per UTF-16 unit. String encoding and setup are excluded.
-Identical plan bytes and every word of the Wasm oracle's output were checked
-before timing. Cells show medians and full ranges from nine alternating pairs
-after four parity warmup pairs.
+The tables below predate the six-dispatch lexer and per-device pipeline cache.
+Run `deno task bench:webgpu-lexer` on the intended device for current numbers.
 
-| corpus         | input  | previous GPU total, ms | current GPU total, ms |
-| -------------- | ------ | ---------------------- | --------------------- |
-| Funcfuck ASCII | 16 KiB | 12.92 [12.62, 14.84]   | 11.77 [11.69, 11.85]  |
-| Funcfuck ASCII | 1 MiB  | 15.56 [14.60, 16.20]   | 14.91 [14.20, 16.00]  |
-| Funcfuck ASCII | 4 MiB  | 22.78 [21.77, 23.71]   | 22.12 [21.41, 23.74]  |
-| Funcfuck ASCII | 16 MiB | 54.47 [52.80, 58.51]   | 53.54 [52.52, 56.00]  |
-| GPU Duck ASCII | 1 MiB  | 16.46 [16.20, 17.84]   | 15.39 [14.35, 16.97]  |
-| GPU Duck ASCII | 4 MiB  | 27.05 [26.39, 29.90]   | 25.38 [24.56, 26.69]  |
-| Unicode        | 1 MiB  | 15.80 [14.63, 17.63]   | 14.53 [13.59, 16.13]  |
-| Unicode        | 4 MiB  | 20.09 [19.47, 21.28]   | 19.31 [18.34, 21.36]  |
+The October 2, 2026 measurements used an RTX 4080 SUPER, driver 615.71.09, Deno
+2.9.4 and Vulkan. The sweep comparison used `8e0ae48` against `d560268`, which
+already included cooperative character classification and shared worker setup.
+These are GPU-to-GPU comparisons of complete owned-result calls, with default
+output capacity of one record per UTF-16 unit. String encoding and setup are
+excluded. Identical plan bytes and every word of the Wasm oracle's output were
+checked before timing. Cells show medians and full ranges from nine alternating
+pairs after four parity warmup pairs.
+
+| corpus         | input  | previous GPU total, ms | GPU total at `8e0ae48`, ms |
+| -------------- | ------ | ---------------------- | -------------------------- |
+| Funcfuck ASCII | 16 KiB | 12.92 [12.62, 14.84]   | 11.77 [11.69, 11.85]       |
+| Funcfuck ASCII | 1 MiB  | 15.56 [14.60, 16.20]   | 14.91 [14.20, 16.00]       |
+| Funcfuck ASCII | 4 MiB  | 22.78 [21.77, 23.71]   | 22.12 [21.41, 23.74]       |
+| Funcfuck ASCII | 16 MiB | 54.47 [52.80, 58.51]   | 53.54 [52.52, 56.00]       |
+| GPU Duck ASCII | 1 MiB  | 16.46 [16.20, 17.84]   | 15.39 [14.35, 16.97]       |
+| GPU Duck ASCII | 4 MiB  | 27.05 [26.39, 29.90]   | 25.38 [24.56, 26.69]       |
+| Unicode        | 1 MiB  | 15.80 [14.63, 17.63]   | 14.53 [13.59, 16.13]       |
+| Unicode        | 4 MiB  | 20.09 [19.47, 21.28]   | 19.31 [18.34, 21.36]       |
 
 Whole-call medians improve roughly 2–9% on this adapter. Several sample ranges
 overlap, so these measurements do not establish a portable crossover or the same
@@ -203,24 +206,29 @@ first worker decodes and packs the plan once. Additional workers share its
 pipelines (14 on hardware, six on fallback adapters), bind-group layout and
 immutable table buffer. Each worker owns its source, result, parameter and query
 buffers. The last worker destroys the shared table. Equal copied plans and views
-with a nonzero byte offset reuse one context; distinct plan bytes remain
+with a nonzero byte offset reuse one context. Distinct plan bytes remain
 distinct.
 
-On the RTX 4080 SUPER, the eight extra hardware variants added about 3 ms to
-warmed setup. Twelve alternating pairs after eight warmup pairs measured fresh
-GPU Duck contexts on an initialized device. Each sample holds its first worker
-while acquiring three more concurrently; device initialization, lexing and
-teardown are excluded. Cells show medians and full ranges in milliseconds.
+You can reuse the input plan buffer immediately after calling
+`runtime.compileLexer()`, `runtime.compileFrontend()` or `WebGpuLexer.create()`.
+The context keeps its own copy. Finish pending builds, submissions and worker
+leases before disposing the runtime. If shutdown fails because work is active,
+the runtime remains usable and disposal can be retried.
 
-| operation             | previous GPU setup   | current GPU setup    |
-| --------------------- | -------------------- | -------------------- |
-| compile first context | 6.06 [5.83, 6.52]    | 9.03 [8.81, 9.62]    |
-| acquire three workers | 0.037 [0.033, 0.048] | 0.037 [0.035, 0.046] |
+At `8e0ae48`, the eight extra hardware variants added about 3 ms to warmed
+setup. Twelve alternating pairs after eight warmup pairs measured fresh GPU Duck
+contexts on an initialized device. Each sample holds its first worker while
+acquiring three more concurrently; device initialization, lexing and teardown
+are excluded. Cells show medians and full ranges in milliseconds.
 
-Reuse amortizes this added compilation cost; a steady-state improvement does not
-imply a faster one-off call. The plan's 38,324 bytes of packed lexer tables are
-uploaded once per worker family. These timings exclude cold adapter and device
-initialization, which must be measured separately for backend selection.
+| operation             | previous GPU setup   | GPU setup at `8e0ae48` |
+| --------------------- | -------------------- | ---------------------- |
+| compile first context | 6.06 [5.83, 6.52]    | 9.03 [8.81, 9.62]      |
+| acquire three workers | 0.037 [0.033, 0.048] | 0.037 [0.035, 0.046]   |
+
+Reuse amortized this added compilation cost. Each worker family uploaded the
+38,324 bytes of packed tables once. These timings exclude cold adapter and
+device initialization, which must be measured separately for backend selection.
 
 ## Honest Reporting
 
@@ -264,11 +272,10 @@ constructs, 9000-unit single tokens, classification-tile boundaries with
 accepted astral strings and partial tiles, chunk and segment boundaries swept
 unit by unit, every adaptive segment size, runs spanning three to five segments,
 full and skipped chunks across entry windows, a squeezed dispatch grid, and a
-simulated floor device. The current CI workflow runs `deno task test` without
-`--unstable-webgpu`, so adapter-dependent cases are skipped. The host-side
-option and plan-decoding cases still run. Run the GPU gate explicitly on a
-WebGPU-enabled host; software-adapter parity is correctness evidence and does
-not measure hardware GPU performance.
+simulated floor device. CI also compiles the shaders in Chromium. Host-side
+tests run even when Deno cannot find an adapter. Run the GPU gate explicitly on
+a WebGPU-enabled host and check which adapter it selected. A software adapter
+can verify output parity. Measure hardware performance on the intended GPU.
 
 `deno task parity:webgpu-lexer` sweeps one shipped example grammar at a time,
 with multi-MiB corpora and failure-mode guards. It defaults to Funcfuck; use
