@@ -106,8 +106,8 @@ Generated Wasm parser modules expose a stable ergonomic API:
 - `createParser({ bytes, plan })`;
 - `createParser({ module, plan })`;
 - `createParserAsync(options)`;
-- parser instances with `lex`, `parse`, `validate`, `createDocument`, `reset`,
-  and `dispose`;
+- parser instances with `lex`, `parse`, `parseRecords`, `validate`,
+  `createDocument`, `reset`, and `dispose`;
 - generated token, rule-specific cursor, lexer tape, cursor parse, validation,
   and diagnostic types in `syntax.ts`.
 

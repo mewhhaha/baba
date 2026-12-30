@@ -67,10 +67,16 @@ export function formatDiagnostic(
     return `${prefix}: ${diagnostic.message}${suffix}`;
   }
 
-  const markerWidth = Math.max(1, diagnostic.span.end - diagnostic.span.start);
-  const marker = `${" ".repeat(Math.max(0, diagnostic.span.column - 1))}${
-    "^".repeat(markerWidth)
-  }`;
+  const { start, end, column } = diagnostic.span;
+  const offset = Math.min(
+    diagnostic.sourceLine.length,
+    Math.max(0, column - 1),
+  );
+  const markerWidth = Math.max(
+    1,
+    Math.min(end - start, diagnostic.sourceLine.length - offset),
+  );
+  const marker = `${" ".repeat(offset)}${"^".repeat(markerWidth)}`;
   return `${prefix}: ${diagnostic.message}${suffix}\n${diagnostic.sourceLine}\n${marker}`;
 }
 

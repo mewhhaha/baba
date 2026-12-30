@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Stop after 1,024 grammar syntax errors and report the first omitted span.
+  Bound source excerpts in text and JSON output. Keep large diagnostic lists off
+  the JavaScript call stack.
 - Reject non-string source values before invoking Wasm. Validate the trivia
   option consistently across lexing, parsing and validation.
 - Share compact contextual guard tables between Wasm and Tree-sitter. Ignore

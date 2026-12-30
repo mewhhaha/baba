@@ -172,7 +172,7 @@ function planTargets(
       },
       grammarExpressionDepthLimit: wasm.grammarExpressionDepthLimit,
     });
-    diagnostics.push(...analyzed.diagnostics);
+    for (const diagnostic of analyzed.diagnostics) diagnostics.push(diagnostic);
     if (diagnostics.some(isError)) return;
 
     const files: GeneratedFile[] = [];
@@ -183,7 +183,7 @@ function planTargets(
         validateOnly,
         cache,
       });
-      diagnostics.push(...plan.diagnostics);
+      for (const diagnostic of plan.diagnostics) diagnostics.push(diagnostic);
       if (diagnostics.some(isError)) return;
       if (!validateOnly) {
         if (!("wasm" in plan)) throw new Error("Missing Wasm plan.");

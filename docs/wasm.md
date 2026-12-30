@@ -81,6 +81,10 @@ The parser instance returned by `createParser({ bytes, plan })` or
   TypeScript consumers.
 - `lex(source, options?)`: lazy token tape result. Use `tokenTape.token(index)`
   for indexed access to token records.
+- `parseRecords(source, records, options?)`: parse a matching lexer's raw
+  `lex_all` output. Pass an `Int32Array` of four-word records (spec, start, end,
+  accepting state) covering the source including trivia. Omit EOF. The adapter
+  checks record structure and spans without lexing the text again.
 - `validate(source, options?)`: strict island validation with structured
   diagnostics and lazy lexing.
 - `createDocument(source, { goal, ...options })`: mutable incremental document
@@ -91,18 +95,21 @@ The parser instance returned by `createParser({ bytes, plan })` or
   `document.dispose()` when closing a document.
 - `reset()` and `dispose()`.
 
-Generated Wasm parser instances expose only the methods listed above.
+Pass source text as a JavaScript string. If supplied, `preserveTrivia` must be a
+boolean. Invalid argument types throw before the operation runs.
+
 Synchronous creation requires `plan` and exactly one of `bytes` or `module`.
 Asynchronous creation requires exactly one of `bytes`, `module`, or `url`, and
 exactly one of `plan` or `planUrl`.
 
-`parse`, `validate`, and parse/validate documents require `gpuFrontend` metadata
-with `throughput: "strict"`. The Wasm core stores one root field, an empty-input
-flag and a single region automaton. The root must accept exactly zero or more
-regions or one or more regions. Keep its field binding consistent across
-occurrences. Both `module = items:item* ;` and `module = items:item+ ;` work. A
-required prefix or trailer, a minimum of two items, or different bindings for
-the first and later items produce `WASM_ISLAND_ROOT_SHAPE`.
+`parse`, `parseRecords`, `validate` and parse/validate documents require
+`gpuFrontend` metadata with `throughput: "strict"`. The Wasm core stores one
+root field, an empty-input flag and a single region automaton. The root must
+accept exactly zero or more regions or one or more regions. Keep its field
+binding consistent across occurrences. Both `module = items:item* ;` and
+`module = items:item+ ;` work. A required prefix or trailer, a minimum of two
+items, or different bindings for the first and later items produce
+`WASM_ISLAND_ROOT_SHAPE`.
 
 Every region alternative must consume its declared terminator exactly once as
 the last token. The engine starts a new region at each terminator. An optional,

@@ -2,9 +2,34 @@ import {
   assert,
   assertEquals,
   assertIncludes,
+  formatDiagnostic,
   parseGrammar,
+  validateGrammar,
 } from "./helpers.ts";
 import type { Diagnostic, GrammarDocument } from "./helpers.ts";
+
+Deno.test("grammar syntax errors bound excerpts and keep the first omitted span", () => {
+  const exact = validateGrammar("@".repeat(1024));
+  assertEquals(exact.length, 1024);
+  assertEquals(exact[1023].code, "GRAMMAR_PARSE_ERROR");
+
+  const source = "@".repeat(32768);
+  const errors = validateGrammar(source);
+  assertEquals(errors.length, 1025);
+  assertEquals(errors[0].sourceLine, source);
+  assertEquals(errors[1023].span?.start, 1023);
+  assertEquals(errors[1024].code, "GRAMMAR_DIAGNOSTIC_LIMIT_REACHED");
+  assertEquals(errors[1024].span?.start, 1024);
+  assert(JSON.stringify(errors).length < 320000);
+
+  const mixed = parseGrammar("@".repeat(1023) + "\n = ;\n = ;");
+  assert(!mixed.grammar);
+  assertEquals(mixed.diagnostics.length, 1025);
+  assertEquals(mixed.diagnostics[1024].span?.line, 3);
+  const [unclosed] = validateGrammar('"a\n' + "x".repeat(65536));
+  assertEquals(unclosed.sourceLine, '"a');
+  assertEquals(formatDiagnostic(unclosed).split("\n").at(-1), "^^");
+});
 
 Deno.test("grammar parser accepts the task syntax example", async () => {
   const source = await Deno.readTextFile(

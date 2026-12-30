@@ -44,11 +44,20 @@ export function parseGrammarSource(source: string): GrammarParseResult {
     ),
   );
   if (result.diagnostics.length > 0) {
-    const lines = source.split(/\r\n?|\n/);
+    // JSON and text output repeat excerpts. Limit the total and read only
+    // the affected lines, even for an error near the end of a large file.
+    let remaining = 64 * 1024;
     for (const diagnostic of result.diagnostics) {
-      if (diagnostic.span && diagnostic.sourceLine === undefined) {
-        diagnostic.sourceLine = lines[diagnostic.span.line - 1];
-      }
+      if (!diagnostic.span) continue;
+      const { start, column } = diagnostic.span;
+      const from = start - column + 1;
+      const [line] = source.slice(from, from + remaining + 1).split(
+        /[\r\n]/,
+        1,
+      );
+      if (line.length > remaining) break;
+      diagnostic.sourceLine = line;
+      remaining -= line.length;
     }
   }
   return result;

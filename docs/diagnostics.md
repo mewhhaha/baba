@@ -24,6 +24,11 @@ present. The CLI exits with status 1 on errors, including `CLI_BAD_ARGS`,
 `--explain-targets` reports go to stdout. The latter reports each target
 independently, including unsupported ones.
 
+The compiler reports the first 1,024 grammar syntax errors. If there are more,
+`GRAMMAR_DIAGNOSTIC_LIMIT_REACHED` marks the first omitted error. Source line
+excerpts share a budget of 65,536 UTF-16 code units per grammar. Use `span` to
+locate errors when `sourceLine` is absent.
+
 `TREE_SITTER_INVALID_NAME` and `TREE_SITTER_INVALID_SCANNER_NAME` require a C
 identifier for `--name`. `TREE_SITTER_RESERVED_SYMBOL` reports a declaration
 that would overwrite the generated `source_file` root. An alias using the

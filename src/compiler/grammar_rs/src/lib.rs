@@ -355,15 +355,25 @@ pub fn parse_grammar(source: &str) -> ParseResult {
     result
 }
 
+// The lexer and parser share one budget. Keep the span of the first
+// omitted diagnostic so callers can distinguish truncation from an exact fit.
+const SYNTAX_ERROR_LIMIT: usize = 1024;
+
 fn parse_source(source: &str) -> ParseResult {
-    Lexer {
+    let mut result = Lexer {
         remaining: source,
         offset: 0,
         line: 1,
         line_start: 0,
     }
     .lex()
-    .parse()
+    .parse();
+    if let Some(extra) = result.diagnostics.get_mut(SYNTAX_ERROR_LIMIT) {
+        extra.code = "GRAMMAR_DIAGNOSTIC_LIMIT_REACHED";
+        extra.message = "Stopped after 1024 grammar syntax errors.".into();
+        result.grammar = None;
+    }
+    result
 }
 
 impl<'a> Lexer<'a> {
@@ -390,14 +400,15 @@ impl<'a> Lexer<'a> {
                 column: self.offset - self.line_start + 1,
             };
             let rest = self.remaining;
-            let Some(c) = self.advance() else {
+            if self.remaining.is_empty() || diagnostics.len() > SYNTAX_ERROR_LIMIT {
                 tokens.push(Token {
                     kind: TokenKind::Eof,
                     text: "<eof>",
                     span: start,
                 });
                 break;
-            };
+            }
+            let c = self.advance().unwrap();
             if matches!(c, ' ' | '\t' | '\r' | '\n') {
                 continue;
             }
@@ -1281,7 +1292,7 @@ impl<'a> Parser<'a> {
     }
 
     fn report_at(&mut self, span: SourceSpan, message: &str) {
-        if self.nesting_error {
+        if self.nesting_error || self.diagnostics.len() > SYNTAX_ERROR_LIMIT {
             return;
         }
         self.diagnostics.push(Diagnostic {
@@ -1289,6 +1300,9 @@ impl<'a> Parser<'a> {
             message: message.to_string(),
             span,
         });
+        if self.diagnostics.len() > SYNTAX_ERROR_LIMIT {
+            self.current = self.tokens.len() - 1;
+        }
     }
 }
 

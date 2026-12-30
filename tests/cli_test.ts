@@ -180,6 +180,13 @@ Deno.test("CLI check enforces planning limits and returns JSON file errors", asy
     ]);
     assertEquals(write.code, 1);
     assertEquals(JSON.parse(write.stderr)[0].code, "CLI_WRITE_ERROR");
+    await Deno.writeTextFile(`${root}/broken.baba`, "x = ;\n".repeat(1500));
+    const broken = await run(root, [...args, "broken.baba"]);
+    assertEquals(broken.code, 1);
+    const issues = JSON.parse(broken.stderr);
+    assertEquals(issues.length, 1025);
+    assertEquals(issues.at(-1).code, "GRAMMAR_DIAGNOSTIC_LIMIT_REACHED");
+    assertEquals(issues.at(-1).span.line, 1025);
   } finally {
     await Deno.remove(root, { recursive: true });
   }

@@ -154,7 +154,7 @@ export function planWasmTarget(
     if (!("lexer" in result)) return result;
     runtimePlan = result;
   }
-  diagnostics.push(...runtimePlan.diagnostics);
+  for (const issue of runtimePlan.diagnostics) diagnostics.push(issue);
   if (diagnostics.some(isError)) return { diagnostics };
   const runtimeDfa = runtimePlan.dfa;
   const { preserveTrivia = true } = options;
@@ -174,7 +174,7 @@ export function planWasmTarget(
       metadata.gpuFrontend,
     );
     if ("diagnostics" in frontend) {
-      diagnostics.push(...frontend.diagnostics);
+      for (const issue of frontend.diagnostics) diagnostics.push(issue);
       return { diagnostics };
     }
     if (frontend.throughput === "strict") {
