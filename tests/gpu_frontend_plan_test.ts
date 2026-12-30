@@ -93,12 +93,47 @@ Deno.test("island locators propagate lexical starts through recursive groups", (
     }
     assertEquals(rootAnchors[0].startTerminals.join(), expected);
     assertEquals(bounds.candidatesPerToken, 3);
+    // Neither child can start on "!". Keep the error in the root loop.
+    const invalid = CpuFrontend.create(file.content).ingest("a!");
+    assert(!invalid.ok);
+    assertEquals(invalid.diagnostics[0].record.join(), "3,1,2,1,0,1,0,0");
   }
   const empty = 'module = left* ; left = right "?" ; right = left? ;';
   assertEquals(
     validateGrammar(empty, { metadata })[0]?.code,
     "GPU_FRONTEND_NON_LOCATABLE_ISLAND",
   );
+});
+
+Deno.test("only the root can emit a zero-width island", () => {
+  const grammar = `
+    skip WS = " " ;
+    module = ((first | second)? "x" | "!" first "a")? ;
+    first = inner? ;
+    second = "b"? ;
+    inner = "a" "c" ;
+  `;
+  const metadata = rootIslandMetadata("first", "second", "inner");
+  const file = compile(grammar, { metadata }).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(file?.encoding === "binary");
+  const cpu = CpuFrontend.create(file.content);
+  for (
+    const [source, nodes] of [["", 1], ["x", 1], ["bx", 2], [
+      "a c x",
+      3,
+    ]] as const
+  ) {
+    const result = cpu.ingest(source);
+    assert(result.ok);
+    assertEquals(result.program.nodes.length / 8, nodes);
+  }
+  // The "a" can start inner, but its failed match cannot supply an empty first.
+  const missing = cpu.ingest("!a");
+  assert(!missing.ok);
+  assertEquals(missing.diagnostics[0].record.join(), "3,1,2,1,3,0,0,0");
+  assert(cpu.ingest("!aca").ok);
 });
 
 Deno.test("island output bounds include wrappers and their incoming edges", () => {
@@ -336,9 +371,9 @@ Deno.test("GPU frontend v3 is persisted and interpreted by the CPU oracle", () =
 function recursiveGroupPlan() {
   const grammar = `
     skip WS = " " ;
-    module = (group | "s")+ ;
+    module = (group | "s")+ | "x" "(" value ;
     group = "(" (group | "x" | value | "a" "a" | "b" | choice "!" | "!" choice) ")" ;
-    value = "y"+ | "w" ;
+    value = "y"+ | "w" | "v"+ ")" ("z" "z")? ;
     choice = "a" "a" | "b" | "w" "w" ;
   `;
   const metadata = parseMetadata(JSON.stringify({
@@ -576,6 +611,49 @@ Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", as
     assertEquals(result.diagnostics[0].code, expectedCode);
   }
 });
+
+function groupedIslandPlan(grammar: string, rules: string[], rounds: number) {
+  const metadata = rootIslandMetadata("group", ...rules);
+  assert(metadata.gpuFrontend);
+  metadata.gpuFrontend.islands[1].boundary = {
+    kind: "paired",
+    open: "(",
+    close: ")",
+  };
+  metadata.gpuFrontend.limits = { maxContractionRounds: rounds };
+  const file = compile('skip WS = " " ; ' + grammar, { metadata }).bundle?.files
+    .find((file) => file.path === "wasm/parser.plan");
+  assert(file?.encoding === "binary");
+  return file.content;
+}
+
+async function compareIslandCases(
+  cpu: CpuFrontend,
+  gpu: WebGpuFrontend,
+  cases: [string, boolean][],
+) {
+  for (const [sample, accepted] of cases) {
+    const expected = cpu.ingest(sample);
+    assertEquals(expected.ok, accepted);
+    const actual = await gpu.ingest(sample);
+    assertEquals(actual.ok, expected.ok);
+    if (expected.ok && actual.ok) {
+      for (
+        const field of ["tokens", "nodes", "edges", "symbols", "types"] as const
+      ) {
+        assertEquals(
+          actual.program[field].join(","),
+          expected.program[field].join(","),
+        );
+      }
+    } else {
+      assertEquals(
+        actual.diagnostics[0].record.join(","),
+        expected.diagnostics[0].record.join(","),
+      );
+    }
+  }
+}
 
 Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", async () => {
   if (
@@ -931,50 +1009,54 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       cpuGroups.ingest("((aa))", empty).diagnostics[0].record.join(","),
     );
     const longValue = "y".repeat(300);
-    for (
-      const [sample, accepted] of [
-        ["(x)", true],
-        ["(x)((x))", true],
-        ["(x)".repeat(300), true],
-        ["(x)(x)s(x)(x)(x)", true],
-        ["(((x)))", false],
-        // A longer match wins. Equal one-token choices reject the path.
-        ["(w)", true],
-        ["(w w!)", true],
-        ["(b)", false],
-        ["(b!)", false],
-        ["(aa)", false],
-        ["(aa!)", true],
-        // A shared start or a second predecessor must keep both locators.
-        ["(!b)(! w w)(w)", true],
-        // At the last round, only the direct alternatives are available.
-        ["((aa))((b))(aa!)", true],
-        // A parallel leaf costs one round, even when it fills several chunks.
-        [`(  ${longValue})`, true],
-        [`(y)( ${longValue})(y)`, true],
-        ["((y))", false],
-        [`((${longValue}))`, false],
-        [`(x)(x)((${longValue}))`, false],
-      ] as const
-    ) {
-      const expected = cpuGroups.ingest(sample);
-      assertEquals(expected.ok, accepted);
-      const actual = await gpuGroups.ingest(sample);
-      assertEquals(actual.ok, expected.ok);
-      if (expected.ok && actual.ok) {
-        for (const field of ["tokens", "nodes", "edges"] as const) {
-          assertEquals(
-            actual.program[field].join(","),
-            expected.program[field].join(","),
-          );
-        }
-      } else {
-        assertEquals(
-          actual.diagnostics[0].record.join(","),
-          expected.diagnostics[0].record.join(","),
-        );
-      }
-    }
+    const incomplete = `x(${"v".repeat(300)}) z`;
+    await compareIslandCases(cpuGroups, gpuGroups, [
+      ["(x)", true],
+      ["(x)((x))", true],
+      ["(x)".repeat(300), true],
+      ["(x)(x)s(x)(x)(x)", true],
+      ["(((x)))", false],
+      // A longer match wins. Equal one-token choices reject the path.
+      ["(w)", true],
+      ["(w w!)", true],
+      ["(b)", false],
+      ["(b!)", false],
+      ["(aa)", false],
+      ["(aa!)", true],
+      // A shared start or a second predecessor must keep both locators.
+      ["(!b)(! w w)(w)", true],
+      // At the last round, only the direct alternatives are available.
+      ["((aa))((b))(aa!)", true],
+      // A parallel leaf costs one round, even when it fills several chunks.
+      [`(  ${longValue})`, true],
+      [`(y)( ${longValue})(y)`, true],
+      ["((y))", false],
+      [`((${longValue}))`, false],
+      [`(x)(x)((${longValue}))`, false],
+      // On exhaustion retain the last token's incoming state across trivia.
+      [incomplete, false],
+      [incomplete + " ".repeat(20), false],
+      [incomplete + "z", true],
+    ]);
+    gpuGroups.dispose();
+
+    // A recursive root can start inside a group. Declaration order must
+    // not put a leaf before its wrapper at the same token.
+    const wrappers = groupedIslandPlan(
+      'module = group ; group = "(" ("!" module | child?) ")" ; child = leaf ; leaf = "a" "b" ;',
+      ["leaf", "child"],
+      4,
+    );
+    const gpuWrappers = await runtime.compileFrontend(wrappers);
+    await compareIslandCases(CpuFrontend.create(wrappers), gpuWrappers, [
+      ["(ab)", true],
+      ["(a b )", true],
+      ["(!())", true],
+      ["(!(ab))", false],
+      ["(a)", false],
+      ["(!)", false],
+    ]);
+    gpuWrappers.dispose();
 
     const gpuDuckPlan = await examplePlan("gpu-duck");
     const gpuDuckSource = await Deno.readTextFile(

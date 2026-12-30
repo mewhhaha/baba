@@ -198,8 +198,14 @@ Generation accepts a profile only when it can prove:
 These are compile-time requirements. The CPU and GPU frontends compare nested
 matches by the number of syntax tokens consumed. A longer match wins. A tie for
 the current best match rejects that path, including a one-token child competing
-with a direct token. Skipped trivia does not break ties. GPU ingestion never
-falls back to a scalar parser.
+with a direct token. Skipped trivia does not break ties. Only the root can be
+empty. Write `child?` in the parent when a nested island can be absent. Both
+frontends use the plan's FIRST sets for diagnostics as well as successful
+matches. GPU ingestion never falls back to a scalar parser.
+
+The root can itself be a child of another island. Nodes starting at the same
+token are emitted parent first, regardless of the declaration order of the other
+islands.
 
 The metadata shape and exact rejection behavior are documented under
 [GPU Frontend Profile](metadata.md#gpu-frontend-profile). GPU Duck and Funcfuck
@@ -267,11 +273,12 @@ device:
   and diagnostic allocation per token;
 - `packedBytes`: the version-3 runtime section size.
 
-The executor reserves the root once. It sizes the candidate buffers from the
-largest number of non-root locators sharing a terminal. Funcfuck needs one slot
-per token despite a compiler bound of two. GPU Duck needs all nine. Recognition
-scans the matching slots into dense candidate IDs. Both direct and indirect work
-wrap at 65,535 workgroups per row.
+The executor reserves a dedicated root entry. It sizes the candidate buffers
+from the largest number of locators sharing a terminal, including the root
+locator only if another island calls it. Funcfuck needs one slot per token
+despite a compiler bound of two. GPU Duck needs all nine. Recognition scans the
+matching slots into dense candidate IDs. Both direct and indirect work wrap at
+65,535 workgroups per row.
 
 If the Wasm shape check proves the entire root is a sequence of one terminated
 region, only the first syntax token and tokens after a terminator can start a

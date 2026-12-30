@@ -209,17 +209,7 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
   if (cached !== undefined) {
     return cached;
   }
-  const terminalClassification = new Int32Array(
-    plan.terminalClassification.length,
-  );
-  let maxTerminal = -1;
-  for (let index = 0; index < plan.terminalClassification.length; index += 1) {
-    const value = plan.terminalClassification[index];
-    terminalClassification[index] = value;
-    if (value > maxTerminal) {
-      maxTerminal = value;
-    }
-  }
+  const terminalClassification = Int32Array.from(plan.terminalClassification);
 
   const closeByOpenMap = new Map<number, number>();
   for (const boundary of plan.boundaries) {
@@ -234,12 +224,6 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
         );
       }
       closeByOpenMap.set(boundary.openTerminal, boundary.closeTerminal);
-      if (boundary.openTerminal > maxTerminal) {
-        maxTerminal = boundary.openTerminal;
-      }
-      if (boundary.closeTerminal > maxTerminal) {
-        maxTerminal = boundary.closeTerminal;
-      }
     }
   }
   const openByCloseMap = new Map<number, number>();
@@ -289,89 +273,13 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
     }
   }
 
-  for (let islandIdx = 0; islandIdx < plan.islands.length; islandIdx += 1) {
-    const island = plan.islands[islandIdx];
-    for (let stateIdx = 0; stateIdx < island.states.length; stateIdx += 1) {
-      const transitions = island.states[stateIdx].transitions;
-      for (let t = 0; t < transitions.length; t += 1) {
-        const trans = transitions[t];
-        if (trans.inputKind === "terminal" && trans.input > maxTerminal) {
-          maxTerminal = trans.input;
-        }
-      }
-    }
-  }
-
-  // Exact NULLABLE and FIRST sets for sound lookahead pruning of speculative
-  // nested island calls on the happy path.
+  // Use the same candidate starts as the GPU. A nullable child still needs
+  // a token to start a region, including when collecting diagnostics.
   const islandCount = plan.islands.length;
-  const terminalCount = maxTerminal + 1;
-  const islandNullable = new Uint8Array(islandCount);
-  const islandFirst = new Uint8Array(islandCount * terminalCount);
-  const reachableFromStart: Uint8Array[] = new Array(islandCount);
-  for (let islandIdx = 0; islandIdx < islandCount; islandIdx += 1) {
-    const island = plan.islands[islandIdx];
-    const reach = new Uint8Array(island.states.length);
-    if (island.startState >= 0 && island.startState < island.states.length) {
-      reach[island.startState] = 1;
-    }
-    reachableFromStart[islandIdx] = reach;
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let islandIdx = 0; islandIdx < islandCount; islandIdx += 1) {
-      const island = plan.islands[islandIdx];
-      const reach = reachableFromStart[islandIdx];
-      const firstBase = islandIdx * terminalCount;
-      for (let stateIdx = 0; stateIdx < island.states.length; stateIdx += 1) {
-        if (reach[stateIdx] === 0) {
-          continue;
-        }
-        const statePlan = island.states[stateIdx];
-        if (statePlan.accepting && islandNullable[islandIdx] === 0) {
-          islandNullable[islandIdx] = 1;
-          changed = true;
-        }
-        const transitions = statePlan.transitions;
-        for (let t = 0; t < transitions.length; t += 1) {
-          const trans = transitions[t];
-          if (trans.inputKind === "terminal") {
-            if (
-              trans.input >= 0 &&
-              trans.input < terminalCount &&
-              islandFirst[firstBase + trans.input] === 0
-            ) {
-              islandFirst[firstBase + trans.input] = 1;
-              changed = true;
-            }
-          } else {
-            const child = trans.input;
-            if (child >= 0 && child < islandCount) {
-              const childBase = child * terminalCount;
-              for (let term = 0; term < terminalCount; term += 1) {
-                if (
-                  islandFirst[childBase + term] === 1 &&
-                  islandFirst[firstBase + term] === 0
-                ) {
-                  islandFirst[firstBase + term] = 1;
-                  changed = true;
-                }
-              }
-              if (
-                islandNullable[child] === 1 &&
-                trans.target >= 0 &&
-                trans.target < reach.length &&
-                reach[trans.target] === 0
-              ) {
-                reach[trans.target] = 1;
-                changed = true;
-              }
-            }
-          }
-        }
-      }
-    }
+  const terminalCount = plan.execution.denseTransitions.terminalSymbols;
+  const islandFirst = new Map<number, Set<number>>();
+  for (const { island, startTerminals } of plan.execution.locators) {
+    islandFirst.set(island, new Set(startTerminals));
   }
 
   const islands: PreparedIsland[] = new Array(islandCount);
@@ -446,24 +354,20 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
           islandRowStarts[term] = flatIndices.length;
           for (let idx = 0; idx < islandTransitionCount; idx += 1) {
             const child = islandInputs[idx];
-            if (child < 0 || child >= boundaryKinds.length) {
-              // Keep out-of-range island id so runIsland throws the exact error.
-              flatIndices.push(idx);
-              continue;
+            const first = islandFirst.get(child);
+            if (!first) {
+              throw new Error(
+                `GPU frontend plan has no locator for island ${child}.`,
+              );
             }
+            if (!first.has(term)) continue;
             const bKind = boundaryKinds[child];
             if (bKind === BOUNDARY_PAIRED || bKind === BOUNDARY_SEPARATED) {
               if (term !== boundaryOpenTerminals[child]) {
                 continue;
               }
             }
-            if (
-              child >= islandCount ||
-              islandNullable[child] === 1 ||
-              islandFirst[child * terminalCount + term] === 1
-            ) {
-              flatIndices.push(idx);
-            }
+            flatIndices.push(idx);
           }
         }
         islandRowStarts[terminalCount] = flatIndices.length;
@@ -1025,17 +929,7 @@ function executeRootIsland(
     prepared,
     scratch,
   );
-  let rootSlot = runIsland(rootIsland, 0, syntax.count, exec, true, 0);
-  if (rootSlot < 0 || exec.lastNextToken !== syntax.count) {
-    // Match the diagnostic context of the unpruned speculative execution.
-    exec.nodeCount = 0;
-    exec.edgeCount = 0;
-    exec.farthestToken = 0;
-    exec.farthestIsland = rootIsland;
-    exec.farthestState = 0;
-    exec.lastNextToken = 0;
-    rootSlot = runIsland(rootIsland, 0, syntax.count, exec, false, 0);
-  }
+  const rootSlot = runIsland(rootIsland, 0, syntax.count, exec, 0);
   scratch.nodeArena = exec.nodeArena;
   scratch.edgeArena = exec.edgeArena;
   if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
@@ -1081,7 +975,6 @@ function runIsland(
   start: number,
   limit: number,
   exec: IslandExecutionContext,
-  prune: boolean,
   activeDepth: number,
 ): number {
   // Active frames have monotonically non-decreasing start and non-increasing
@@ -1117,7 +1010,7 @@ function runIsland(
   let edgeCount = 0;
 
   while (cursor < limit) {
-    if (!prune && cursor >= exec.farthestToken) {
+    if (cursor >= exec.farthestToken) {
       exec.farthestToken = cursor;
       exec.farthestIsland = islandId;
       exec.farthestState = state;
@@ -1139,7 +1032,6 @@ function runIsland(
       }
     }
 
-    const islandInputs = statePlan.islandInputs;
     let bestNestedSlot = -1;
     let bestNestedNext = -1;
     let bestNestedTarget = -1;
@@ -1147,24 +1039,12 @@ function runIsland(
 
     // The root runs after contraction. At the round limit a state may
     // consume terminals, but no further nested island can have completed.
-    if (islandInputs.length > 0 && allowNested) {
-      let iterStart = 0;
-      let iterEnd = islandInputs.length;
-      let usePrunedList = false;
-      const rowStarts = statePlan.islandRowStarts;
-      const byTerminal = statePlan.islandByTerminal;
-      if (prune && tokenTerminal + 1 < rowStarts.length) {
-        iterStart = rowStarts[tokenTerminal];
-        iterEnd = rowStarts[tokenTerminal + 1];
-        usePrunedList = true;
-      }
-
-      for (let iter = iterStart; iter < iterEnd; iter += 1) {
-        let index = iter;
-        if (usePrunedList) {
-          index = byTerminal[iter];
-        }
-        const nestedIsland = islandInputs[index];
+    const rowStarts = statePlan.islandRowStarts;
+    if (allowNested && tokenTerminal + 1 < rowStarts.length) {
+      const end = rowStarts[tokenTerminal + 1];
+      for (let iter = rowStarts[tokenTerminal]; iter < end; iter++) {
+        const index = statePlan.islandByTerminal[iter];
+        const nestedIsland = statePlan.islandInputs[index];
         if (nestedIsland >= boundaryKinds.length) {
           throw new Error(
             `GPU frontend plan has no boundary for island ${nestedIsland}.`,
@@ -1194,7 +1074,6 @@ function runIsland(
           cursor,
           nestedLimit,
           exec,
-          prune,
           activeDepth + 1,
         );
         const childNext = exec.lastNextToken;
@@ -1225,7 +1104,7 @@ function runIsland(
       edgeArena = growEdgeArena(exec);
     }
     const base = edgeSlot * EDGE_ARENA_WORDS;
-    if (termTarget >= 0 && bestNestedNext <= cursor) {
+    if (bestNestedSlot < 0) {
       edgeArena[base] = termField;
       edgeArena[base + 1] = 0;
       edgeArena[base + 2] = syntaxOutputIndex[cursor];
@@ -1249,6 +1128,9 @@ function runIsland(
     edgeCount += 1;
   }
 
+  // Only the root may emit an empty node. A placeholder must advance
+  // the parent cursor, even when its own start state accepts.
+  if (activeDepth > 0 && cursor === start) return -1;
   const finalState = states[state];
   if (finalState === undefined || !finalState.accepting) {
     return -1;

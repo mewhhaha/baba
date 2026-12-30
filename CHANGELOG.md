@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Emit wrapper nodes in tree order and allow recursive calls to the root on
+  WebGPU. Keep the final syntax token's incoming state in long-region errors.
+  The CPU now uses the same candidate starts as the GPU. Diagnostics skip
+  unreachable rules and nested matches must consume a token. Use `child?` to
+  allow omission.
+
 - Match CPU choices and nesting limits on the GPU, including ties, repeated root
   rules and long leaves. Retain earlier matches only when a child changes. Skip
   long-region pipelines for finite forward-only token sequences. Share compiled

@@ -1490,6 +1490,7 @@ function packPlan(plan: GpuFrontendPlan) {
   const nestedIslands = new Set<number>();
   const islandPredecessors: number[] = [];
   let islandOnlyTransitionCount = 0;
+  let reorder = false;
   for (const island of plan.islands) {
     const incoming: number[] = [];
     incoming[island.startState] = 0;
@@ -1498,7 +1499,13 @@ function packPlan(plan: GpuFrontendPlan) {
         if (transition.inputKind === "island") {
           incoming[transition.target] = 0;
           islandOnlyTransitionCount += 1;
-          if (island.id !== plan.rootIsland) {
+          if (state.id === island.startState && transition.input < island.id) {
+            reorder = true;
+          }
+          if (
+            island.id !== plan.rootIsland ||
+            transition.input === plan.rootIsland
+          ) {
             nestedIslands.add(transition.input);
           }
         } else {
@@ -1529,8 +1536,9 @@ function packPlan(plan: GpuFrontendPlan) {
   const locatorOffset = denseKindOffset +
     plan.execution.denseTransitions.kinds.length;
   const terminalSymbols = plan.execution.denseTransitions.terminalSymbols;
-  // The root has a dedicated candidate. Only non-root locators need a
-  // per-token slot. Keep one lane for the root initializer in root-only plans.
+  // In addition to its dedicated candidate a recursive root can also be
+  // selected as a child. Only then does it need a per-token slot.
+  const rootOnly = !nestedIslands.has(plan.rootIsland);
   const locatorCounts = new Uint32Array(terminalSymbols);
   const predecessors: number[] = [];
   for (const locator of plan.execution.locators) {
@@ -1543,7 +1551,7 @@ function packPlan(plan: GpuFrontendPlan) {
           `Invalid GPU frontend start terminal ${terminal}.`,
         );
       }
-      if (locator.island !== plan.rootIsland) {
+      if (locator.island !== plan.rootIsland || !rootOnly) {
         mergePredecessor(
           predecessors,
           terminal,
@@ -1562,7 +1570,9 @@ function packPlan(plan: GpuFrontendPlan) {
     l.island === plan.rootIsland
   );
   if (!root) throw new Error("Missing GPU frontend root locator.");
-  for (const terminal of root.startTerminals) locatorCounts[terminal] -= 1;
+  if (rootOnly) {
+    for (const terminal of root.startTerminals) locatorCounts[terminal] -= 1;
+  }
   let candidateMultiplicity = 1;
   for (const count of locatorCounts) {
     candidateMultiplicity = Math.max(candidateMultiplicity, count);
@@ -1581,7 +1591,7 @@ function packPlan(plan: GpuFrontendPlan) {
     words.set(predecessors, predecessorOffset);
   }
   words[0] = plan.terminalClassification.length;
-  words[1] = plan.islands.length;
+  words[1] = Number(reorder);
   words[2] = classificationOffset;
   words[3] = islandOffset;
   words[4] = stateOffset;
@@ -1751,7 +1761,7 @@ function packPlan(plan: GpuFrontendPlan) {
     denseStateOffset += island.states.length;
   }
   for (const locator of plan.execution.locators) {
-    if (locator.island === plan.rootIsland) continue;
+    if (rootOnly && locator.island === plan.rootIsland) continue;
     for (const terminal of locator.startTerminals) {
       const slot = words[locatorCountOffset + terminal]++;
       words[locatorOffset + terminal * candidateMultiplicity + slot] =
@@ -1869,7 +1879,7 @@ struct DispatchParams {
 @group(0) @binding(8) var<storage, read_write> candidate_tail: array<atomic<u32>>;
 var<workgroup> scan_values: array<u32, 256>;
 var<workgroup> long_targets: array<u32, 1792>;
-var<workgroup> long_ends: array<u32, 1792>;
+var<workgroup> long_positions: array<u32, 1792>;
 var<workgroup> long_entries: array<u32, 256>;
 var<workgroup> rc_count: atomic<u32>;
 var<workgroup> rc_base: u32;
@@ -2372,9 +2382,10 @@ fn match_child(
 ) -> ChildMatch {
   var best: ChildMatch;
   best.candidate = 0xffffffffu;
+  best.context = 0xffffffffu;
   best.stable = 1u;
   let count = state_word(state, 2u);
-  if (budget == 0u || count == 0u || symbol >= plan[11u]) {
+  if ((budget == 0u && mode != CONTRACT) || count == 0u || symbol >= plan[11u]) {
     return best;
   }
   let first = state_word(state, 1u);
@@ -2384,12 +2395,9 @@ fn match_child(
     let id = candidate_at_token_term(island, cursor, symbol);
     if (id == 0xffffffffu) { continue; }
     if (mode == CONTRACT) {
-      if (
-        candidate_word(id, 15u) != 0xffffffffu &&
-        candidate_word(id, 4u) != 0xfffffffdu
-      ) {
-        best.stable = 0u;
-      }
+      if (candidate_word(id, 15u) == 0xffffffffu) { continue; }
+      if (candidate_word(id, 4u) != 0xfffffffdu) { best.stable = 0u; }
+      if (budget == 0u) { continue; }
       let farthest = candidate_word(id, base + 3u);
       if (farthest >= best.farthest) {
         best.farthest = farthest;
@@ -2464,6 +2472,7 @@ fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
   var dependencies_stable = 1u;
   let terminal_symbols = plan[11u];
   let is_root = candidate == 0u;
+  let budget = select(dispatch_params.round, arena[21u], is_root);
   let root_loop_id = plan[14u];
   let root_loop_state = plan[15u];
   loop {
@@ -2477,10 +2486,10 @@ fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
       let valid_terminal = token_terminal >= 0i &&
         u32(token_terminal) < terminal_symbols;
       let child = match_child(
-        state, cursor, u32(token_terminal), limit, child_base, arena[21u], CONTRACT,
+        state, cursor, u32(token_terminal), limit, child_base, budget, CONTRACT,
       );
       dependencies_stable &= child.stable;
-      if (child.context != 0u && child.farthest >= farthest) {
+      if (child.context != 0xffffffffu && child.farthest >= farthest) {
         farthest = child.farthest;
         diagnostic_context = child.context;
       }
@@ -2802,35 +2811,40 @@ fn parallel_regions(first: u32, stride: u32, lane: u32, emitting: bool) {
   }
 }
 
-// Pack the transition outcome and event count alongside the stopping cursor.
+// Seven states fit in three bits. Keep both the exit state and the state
+// entering the last syntax token, which is where the CPU reports a failure.
+const CHUNK_STOP: u32 = 0x80u;
+
 fn chunk_transition(
   state_offset: u32, local_state: u32, begin: u32, end: u32,
 ) -> vec2<u32> {
   var state = state_offset + local_state;
   var cursor = begin;
   var events = 0u;
-  var flags = 0u;
+  var stopped = 0u;
+  var position = 0xffffffffu;
+  var before = state;
   loop {
     cursor = next_syntax(cursor, end);
     if (cursor >= end) {
       break;
     }
+    position = cursor;
+    before = state;
     let symbol = terminal(cursor);
     if (
       symbol < 0i || u32(symbol) >= plan[11u] ||
       dense_transition_word(state, u32(symbol), 9u) != 1u
     ) {
-      flags = 0x80u;
-      if (state_word(state, 0u) == 1u) {
-        flags = 0x40u;
-      }
+      stopped = CHUNK_STOP;
       break;
     }
     state = dense_transition_word(state, u32(symbol), 7u);
     cursor += 1u;
     events += 1u;
   }
-  return vec2<u32>((events << 8u) | flags | (state - state_offset), cursor);
+  let states = ((before - state_offset) << 3u) | (state - state_offset);
+  return vec2<u32>((events << 8u) | stopped | states, position);
 }
 
 @compute @workgroup_size(256)
@@ -2857,7 +2871,7 @@ fn contract_long_region(candidate: u32, lane: u32) {
     let result = chunk_transition(state_offset, local_state, chunk_start, chunk_end);
     let index = lane * ${MAX_PARALLEL_CHUNK_STATES}u + local_state;
     long_targets[index] = result.x;
-    long_ends[index] = result.y;
+    long_positions[index] = result.y;
   }
   workgroupBarrier();
 
@@ -2865,12 +2879,10 @@ fn contract_long_region(candidate: u32, lane: u32) {
     return;
   }
   var state = island_word(island, 1u);
-  var end = start;
+  var end = limit;
   var events = 0u;
-  var accepted = 0u;
   var diagnostic_position = start;
-  var diagnostic_context = diagnostic_value(island, state);
-  var finished = false;
+  var diagnostic_state = state;
   var chunk = 0u;
   loop {
     if (chunk >= 256u || start + chunk * chunk_size >= limit) {
@@ -2878,40 +2890,24 @@ fn contract_long_region(candidate: u32, lane: u32) {
     }
     let state_local = state - state_offset;
     let index = chunk * ${MAX_PARALLEL_CHUNK_STATES}u + state_local;
-    let packed_outcome = long_targets[index];
-    let outcome = packed_outcome & 0xffu;
-    end = long_ends[index];
-    events += packed_outcome >> 8u;
-    if ((outcome & 0x80u) != 0u) {
-      state = state_offset + (outcome & 0x3fu);
-      diagnostic_position = end;
-      diagnostic_context = diagnostic_value(island, state);
-      finished = true;
+    let outcome = long_targets[index];
+    state = state_offset + (outcome & 7u);
+    events += outcome >> 8u;
+    let position = long_positions[index];
+    if (position != 0xffffffffu) {
+      diagnostic_position = position;
+      diagnostic_state = state_offset + ((outcome >> 3u) & 7u);
+    }
+    if ((outcome & CHUNK_STOP) != 0u) {
+      end = position;
       break;
     }
-    if ((outcome & 0x40u) != 0u) {
-      state = state_offset + (outcome & 0x3fu);
-      accepted = 1u;
-      let kind = island_word(island, 2u);
-      if (
-        (kind == 1u || kind == 3u) &&
-        next_syntax(end, limit) != limit
-      ) {
-        accepted = 0u;
-      }
-      diagnostic_position = end;
-      diagnostic_context = diagnostic_value(island, state);
-      finished = true;
-      break;
-    }
-    state = state_offset + outcome;
-    diagnostic_position = end;
-    diagnostic_context = diagnostic_value(island, state);
     chunk += 1u;
   }
-  if (!finished) {
-    accepted = state_word(state, 0u);
-  }
+  var accepted = state_word(state, 0u);
+  let kind = island_word(island, 2u);
+  if ((kind == 1u || kind == 3u) && end != limit) { accepted = 0u; }
+  let diagnostic_context = diagnostic_value(island, diagnostic_state);
   for (var base = 5u; base <= FINAL_SUMMARY; base += 5u) {
     set_candidate_word(candidate, base, accepted);
     set_candidate_word(candidate, base + 1u, end);
@@ -3198,9 +3194,12 @@ fn mark_region_children(candidate: u32, round: u32) {
   let limit = candidate_word(candidate, 15u);
   var state = island_word(island, 1u);
   let terminal_symbols = plan[11u];
+  // A sibling may be selecting its own children in the same dispatch.
+  // Stop at our accepted end, keeping the caller limit for comparisons.
+  let end = candidate_word(candidate, FINAL_SUMMARY + 1u);
   loop {
-    cursor = next_syntax(cursor, limit);
-    if (cursor >= limit) {
+    cursor = next_syntax(cursor, end);
+    if (cursor >= end) {
       return;
     }
     let token_terminal = terminal(cursor);
@@ -3466,7 +3465,21 @@ fn finalize_offsets(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
   }
   if (candidate < arena[20u] && candidate_word(candidate, 2u) == 1u) {
-    let offset = scan_scratch[dispatch_params.output_offset + candidate];
+    var offset = scan_scratch[dispatch_params.output_offset + candidate];
+    // Nested wrappers can start at the same token. Emit parents first even
+    // when metadata lists their children first. Remaining depth orders them.
+    if (plan[1u] != 0u && candidate != 0u) {
+      let start = candidate_word(candidate, 1u);
+      let first = arena[arena[26u] + start * arena[22u]];
+      let end = first + plan[plan[16u] + u32(terminal(start))];
+      offset = scan_scratch[dispatch_params.output_offset + first];
+      let budget = candidate_word(candidate, FINAL_SUMMARY);
+      for (var id = first; id < end; id += 1u) {
+        if (candidate_word(id, FINAL_SUMMARY) > budget) {
+          offset += allocation_size(id, dispatch_params.mode);
+        }
+      }
+    }
     set_candidate_word(candidate, 3u + dispatch_params.mode, offset);
   }
 }
@@ -3596,7 +3609,7 @@ fn emit_long_region(candidate: u32, lane: u32) {
   for (var local_state = 0u; local_state < state_count; local_state += 1u) {
     let result = chunk_transition(state_offset, local_state, chunk_start, chunk_end);
     let index = lane * ${MAX_PARALLEL_CHUNK_STATES}u + local_state;
-    long_targets[index] = result.x & 0xffu;
+    long_targets[index] = result.x;
   }
   long_entries[lane] = 0xffffffffu;
   workgroupBarrier();
@@ -3612,10 +3625,10 @@ fn emit_long_region(candidate: u32, lane: u32) {
       long_entries[chunk] = state_local;
       let index = chunk * ${MAX_PARALLEL_CHUNK_STATES}u + state_local;
       let outcome = long_targets[index];
-      if ((outcome & 0xc0u) != 0u) {
+      if ((outcome & CHUNK_STOP) != 0u) {
         break;
       }
-      state = state_offset + outcome;
+      state = state_offset + (outcome & 7u);
       chunk += 1u;
     }
 
