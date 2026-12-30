@@ -276,6 +276,7 @@ Deno.test("Tree-sitter queries match aliases, inline rules and token wrappers", 
           body: { alias_node: "commands" },
           first: { alias_ref: "start" },
           second: { alias_ref: "finish" },
+          third: { inline_path: true },
         },
       },
       unit: { token: { kind: "token" } },
@@ -289,7 +290,7 @@ Deno.test("Tree-sitter queries match aliases, inline rules and token wrappers", 
       token IDENT = /[a-z]+/ ;
       skip WS = /[ \\t\\r\\n]+/ ;
       module = name:IDENT hidden_name words:list body:("do"+) flags mark unit
-               first:answer number second:answer ;
+               first:answer number second:answer third:answer ;
       answer = "yes" ;
       number = "" ;
       hidden_name = "(" "fn" IDENT ")" ;
@@ -305,7 +306,7 @@ Deno.test("Tree-sitter queries match aliases, inline rules and token wrappers", 
   await withTreeSitter(result.bundle, async (directory) => {
     await Deno.writeTextFile(
       `${directory}/sample.tiny`,
-      "name(fn other) as do var on xy yes yes",
+      "name(fn other) as do var on xy yes yes yes",
     );
     const parsed = await runTreeSitter(directory, ["parse", "sample.tiny"]);
     assertIncludes(parsed, "(source_file");
@@ -315,7 +316,7 @@ Deno.test("Tree-sitter queries match aliases, inline rules and token wrappers", 
       "queries/generated-highlights.scm",
       "sample.tiny",
     ]);
-    assertEquals(captures.match(/ - keyword,/g)?.length, 7);
+    assertEquals(captures.match(/ - keyword,/g)?.length, 8);
     assertEquals(captures.match(/ - constant,/g)?.length, 1);
   });
 });

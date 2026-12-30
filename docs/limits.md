@@ -44,6 +44,14 @@ When a failed plan exceeds the diagnostic limit, the compiler keeps at least one
 error and appends `WASM_DIAGNOSTIC_LIMIT_REACHED`. The CLI leaves existing
 output intact on compilation errors.
 
+Tree-sitter generation shares nested list expressions using hidden rules.
+Explicit `inline_path` and `hidden_path` references and lists inside `token` or
+`token.immediate` can still duplicate expressions. Baba counts the UTF-16 length
+of each such expansion, including repeated use and intermediate lists, against a
+combined budget of 8,388,608 units per grammar. `TREE_SITTER_EXPANSION_LIMIT`
+identifies the rule and expression that crossed the budget. Keep repeated
+subexpressions as named rules and reserve lexical wrappers for small tokens.
+
 ## Runtime Limits
 
 `maxParserActions` limits island transitions. It defaults to 1,000,000 and

@@ -256,10 +256,18 @@ function generateHighlightsQuery(
         continue;
       }
 
-      // A literal wrapper may be visible by more than one name. Keep a
-      // literal selector too when an inline use exposes the literal itself.
+      // A visible literal pattern also matches aliases of the same token.
       const { parent, field } = capture;
       const use = uses.get(wrapper);
+      if (
+        use?.callers.some((site) =>
+          (!parent || site.parent === parent) &&
+          (!field || site.field === field)
+        )
+      ) {
+        explicit(capture);
+        continue;
+      }
       let resolved = false;
       for (const node of use?.names || [wrapper]) {
         if (
@@ -269,13 +277,7 @@ function generateHighlightsQuery(
         explicit({ parent, field, node, capture: capture.capture });
         resolved = true;
       }
-      if (
-        !resolved ||
-        use?.callers.some((site) =>
-          (!parent || site.parent === parent) &&
-          (!field || site.field === field)
-        )
-      ) explicit(capture);
+      if (!resolved) explicit(capture);
     }
   }
 

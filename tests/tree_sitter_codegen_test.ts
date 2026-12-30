@@ -1,4 +1,10 @@
-import { assert, assertEquals, assertIncludes, compile } from "./helpers.ts";
+import {
+  assert,
+  assertEquals,
+  assertIncludes,
+  compile,
+  validateGrammar,
+} from "./helpers.ts";
 
 Deno.test("Tree-sitter resolves nested field selectors and preserves diagnostic paths", () => {
   const source = `
@@ -73,6 +79,60 @@ Deno.test("Tree-sitter shares nested list items without expanding every combinat
     assert(grammar.length < source.length * 8);
     assertIncludes(grammar, 'field("value", $.ID)');
     assertIncludes(grammar, 'codes: $ => token(seq("x", repeat(seq(choice(');
+  }
+});
+
+Deno.test("Tree-sitter processes long inline paths without recursive rendering", () => {
+  const chain = Array.from({ length: 5_000 }, (_, i) => `r${i}`);
+  const source = chain.map((name, i) => `${name} = r${i + 1};`).join("\n");
+  const rules = Object.fromEntries(chain.map((name) => [
+    name,
+    { paths: { "": { inline_path: true } } },
+  ]));
+  const result = compile(source + '\nr5000 = "x";', {
+    targets: ["tree-sitter"],
+    metadata: { rules },
+  });
+  assertEquals(result.diagnostics.length, 0);
+  const grammar = result.bundle?.files[0].content;
+  assert(typeof grammar === "string");
+  assertIncludes(grammar, 'r0: $ => "x"');
+});
+
+Deno.test("Tree-sitter bounds duplicated inline and lexical expressions", () => {
+  const chain = Array.from({ length: 20 }, (_, i) => `r${i}`);
+  const source = chain.map((name, i) => `${name} = a:r${i + 1} b:r${i + 1};`)
+    .join("\n");
+  const paths = { a: { inline_path: true }, b: { hidden_path: true } };
+  const rules = Object.fromEntries(chain.map((name) => [name, { paths }]));
+  const token = { kind: "token" } as const;
+  let repeated = '"x"';
+  let grouped = '"x"';
+  for (const _ of chain) {
+    repeated = `(${repeated})* % ","`;
+    grouped = `("[" ${grouped} "]") % ","`;
+  }
+  const targets = ["tree-sitter"] as const;
+  const metadata = { rules: { codes: { token } } };
+  const compact = compile(`codes = ${repeated};`, { targets, metadata });
+  const grammar = compact.bundle?.files[0].content;
+  assert(typeof grammar === "string" && grammar.length < 1_500);
+  for (
+    const [input, meta] of [
+      [source + '\nr20 = "x";', { rules }],
+      [`codes = ${grouped};`, metadata],
+    ] as const
+  ) {
+    const options = { targets, metadata: meta };
+    const { diagnostics, bundle } = compile(input, options);
+    assertEquals(bundle, undefined);
+    assertEquals(diagnostics[0].code, "TREE_SITTER_EXPANSION_LIMIT");
+    assertEquals(diagnostics[0].backend, "tree-sitter");
+    assert(diagnostics[0].span);
+    assertEquals(
+      JSON.stringify(validateGrammar(input, options)),
+      JSON.stringify(diagnostics),
+    );
   }
 });
 

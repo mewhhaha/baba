@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Resolve long Tree-sitter inline chains without recursive calls. Bound
+  duplicated lexical and inline expressions and avoid duplicate captures when a
+  literal has both inline and aliased uses.
 - Match generated Tree-sitter highlights to the visible aliases, fields and
   inline parents. Skip empty nodes and literals folded into compound tokens.
 - Keep Tree-sitter output compact for nested lists by combining equivalent
