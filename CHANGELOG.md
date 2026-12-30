@@ -16,7 +16,9 @@
 - Make WebGPU frontend barriers uniform across each workgroup and validate the
   shaders in Chromium. Split large indirect dispatches across rows and skip
   pipelines the grammar cannot use. Software adapters share a single lexer
-  pipeline for each sweep stage across all five segment sizes.
+  pipeline for each sweep stage across all five segment sizes. Concurrent lexers
+  share compilation when their shaders are identical, with a bounded cache per
+  device.
 - Size GPU output for wrapper nodes and the root. Preserve nested results with
   even contraction limits. Flat grammars run one contraction pass and skip
   reachability. Reuse the Wasm boundary proof to skip overlapping scans in

@@ -47,6 +47,88 @@ async function hasAdapter(): Promise<boolean> {
   }
 }
 
+Deno.test("WebGPU lexer shares only matching pipelines per device and retries failed builds", async () => {
+  const first = compilePlan('module = "x"* ;');
+  const second = compilePlan('module = "y"* ;');
+  let shaders = 0;
+  let pipelines = 0;
+  let buffers = 0;
+  const device = {
+    limits: {
+      maxStorageBuffersPerShaderStage: 8,
+      maxBufferSize: 1 << 20,
+      maxStorageBufferBindingSize: 1 << 20,
+      maxComputeWorkgroupStorageSize: 32768,
+      maxComputeInvocationsPerWorkgroup: 256,
+    },
+    lost: new Promise(() => {}),
+    addEventListener() {},
+    pushErrorScope() {},
+    popErrorScope: () => Promise.resolve(null),
+    createShaderModule() {
+      shaders++;
+      if (shaders === 1) throw new Error("test failure");
+      return { getCompilationInfo: () => Promise.resolve({ messages: [] }) };
+    },
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipeline() {
+      pipelines++;
+      return {};
+    },
+    createBuffer() {
+      buffers++;
+      return { destroy: () => buffers-- };
+    },
+    queue: { writeBuffer() {} },
+  };
+  const runtime = {
+    device,
+    maxCompiledPlans: 1,
+    capabilities: { isFallbackAdapter: true, hasTimestampQueries: false },
+    acquireLease: () => Promise.resolve({ release() {} }),
+  } as unknown as WebGpuRuntime;
+  const [failed] = await Promise.allSettled([
+    WebGpuLexer.create(first, { runtime }),
+  ]);
+  assert(
+    failed.status === "rejected" && failed.reason.message === "test failure",
+  );
+  const [left, right] = await Promise.all([
+    WebGpuLexer.create(first, { runtime }),
+    WebGpuLexer.create(second, { runtime }),
+  ]);
+  assertEquals(shaders, 2);
+  assertEquals(pipelines, 9);
+  assertEquals(buffers, 4);
+  assert(left.packed.words.join() !== right.packed.words.join());
+  assertEquals(right.setupTimings.createShaderModuleMs, 0);
+  assertEquals(right.setupTimings.createPipelinesMs, 0);
+  left.destroy();
+  assertEquals(buffers, 2);
+  right.destroy();
+  (await WebGpuLexer.create(first, { runtime })).destroy();
+  assertEquals(shaders, 2);
+  // A different chunk size evicts the only cached program.
+  (await WebGpuLexer.create(first, {
+    runtime,
+    simulateWorkgroupStorageLimit: 16384,
+  })).destroy();
+  (await WebGpuLexer.create(first, { runtime })).destroy();
+  assertEquals(shaders, 4);
+  // Same state and class counts, but a different non-ASCII range table.
+  const unicode = compilePlan('module = "Ω"* ;');
+  (await WebGpuLexer.create(unicode, { runtime })).destroy();
+  assertEquals(shaders, 5);
+  const other = {
+    ...runtime,
+    device: { ...device },
+  } as unknown as WebGpuRuntime;
+  (await WebGpuLexer.create(unicode, { runtime: other })).destroy();
+  assertEquals(shaders, 6);
+  assertEquals(buffers, 0);
+});
+
 Deno.test({
   name:
     "WebGpuRuntime caches compiled plans and bounds concurrent context jobs on one device",

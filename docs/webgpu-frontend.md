@@ -60,11 +60,14 @@ There is no automatic CPU fallback and no partial program on failure. Use
 oracle or owns a fallback policy.
 
 Reuse the runtime to avoid repeating adapter and device setup. Frontends on one
-device share the island shader and compile each required pipeline once, even
-when sessions start concurrently or use different grammars. Each frontend owns
-its plan and grow-only execution buffers. Dispose it when the session ends.
-Disposing the runtime also disposes every remaining frontend. Neither operation
-is allowed while an ingestion or resident result is active.
+device share the island shader and compile each required pipeline once. Lexer
+plans with identical shader source also share pipelines, even during concurrent
+setup. The runtime keeps at most `maxCompiledPlans` lexer programs in its cache.
+A cache hit reports zero for shader module and pipeline creation. Each plan
+retains its own tables and each worker its own mutable buffers. Dispose a
+frontend when its session ends. Disposing the runtime also disposes every
+remaining frontend. Neither operation is allowed while an ingestion or resident
+result is active.
 
 `ingest()` sizes its device buffers before submission. An input that exceeds a
 buffer, binding, or dispatch limit raises `GpuFrontendCapacityError` naming the

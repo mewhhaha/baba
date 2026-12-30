@@ -235,7 +235,126 @@ interface DeviceLostBox {
   reason: string | null;
 }
 
-/** Immutable device resources shared only by one context's worker family. */
+const LEXER_DEVICES = new WeakMap<
+  GPUDevice,
+  ReturnType<typeof observeLexerDevice>
+>();
+
+function observeLexerDevice(device: GPUDevice) {
+  const programs = new Map<string, ReturnType<typeof compileLexerPipelines>>();
+  const deviceLost: DeviceLostBox = { reason: null };
+  device.lost.then((info) => {
+    programs.clear();
+    deviceLost.reason = `${info.reason}: ${info.message}`;
+  });
+  device.addEventListener("uncapturederror", (event) => {
+    console.error(
+      "WebGPU uncaptured error:",
+      (event as GPUUncapturedErrorEvent).error,
+    );
+  });
+
+  return { programs, deviceLost };
+}
+
+async function compileLexerPipelines(
+  device: GPUDevice,
+  source: string,
+  uniformSegments: boolean,
+) {
+  device.pushErrorScope("validation");
+  let module: GPUShaderModule;
+  let scopeResult: Promise<GPUError | null>;
+  try {
+    module = device.createShaderModule({
+      code: source,
+      label: "baba-lexer",
+    });
+  } finally {
+    // Device error scopes form one shared stack. Pop before awaiting shader
+    // diagnostics so another context can compile safely on the same device.
+    scopeResult = device.popErrorScope();
+  }
+  const [compilationInfo, scopeError] = await Promise.all([
+    module.getCompilationInfo(),
+    scopeResult,
+  ]);
+  const errors = compilationInfo.messages.filter((m) => m.type === "error");
+  if (errors.length > 0) {
+    const detail = errors
+      .map((m) => `line ${m.lineNum}:${m.linePos}: ${m.message}`)
+      .join("\n");
+    throw new Error(`WGSL compilation failed:\n${detail}`);
+  }
+  if (scopeError !== null) {
+    throw new Error(`WGSL module creation failed: ${scopeError.message}`);
+  }
+  const shaderEnd = performance.now();
+
+  const bindings: GPUBufferBindingType[] = [
+    "uniform",
+    "read-only-storage",
+    "read-only-storage",
+    "storage",
+    "storage",
+    "storage",
+    "storage",
+    "storage",
+  ];
+  device.pushErrorScope("validation");
+  let layout: GPUBindGroupLayout;
+  // One dispatch sequence per segment size. Most stages share one pipeline.
+  const pipelines = Array.from(
+    { length: SEG_LOG2 - MIN_SEG_LOG2 + 1 },
+    () => new Array<GPUComputePipeline>(),
+  );
+  let pipelineError: GPUError | null = null;
+  try {
+    layout = device.createBindGroupLayout({
+      entries: bindings.map((type, binding) => ({
+        binding,
+        visibility: GPUShaderStage.COMPUTE,
+        buffer: { type },
+      })),
+    });
+    const pipelineLayout = device.createPipelineLayout({
+      bindGroupLayouts: [layout],
+    });
+
+    for (const { label, entryPoint } of STAGES) {
+      if (
+        !uniformSegments &&
+        (entryPoint === "pass_x" || entryPoint === "pass_z")
+      ) {
+        for (const [index, sequence] of pipelines.entries()) {
+          const shift = MIN_SEG_LOG2 + index;
+          sequence.push(device.createComputePipeline({
+            layout: pipelineLayout,
+            compute: { module, entryPoint, constants: { SEG_LOG2: shift } },
+            label: `${label}:${shift}`,
+          }));
+        }
+        continue;
+      }
+      const pipeline = device.createComputePipeline({
+        layout: pipelineLayout,
+        compute: { module, entryPoint },
+        label,
+      });
+      for (const sequence of pipelines) sequence.push(pipeline);
+    }
+  } finally {
+    pipelineError = await device.popErrorScope();
+  }
+  if (pipelineError !== null) {
+    throw new Error(
+      `Compute pipeline creation failed: ${pipelineError.message}`,
+    );
+  }
+  return { pipelines, layout, shaderEnd };
+}
+
+/** A plan owns its tables until its last worker is destroyed. */
 interface SharedLexerKernel {
   readonly pipelines: readonly (readonly GPUComputePipeline[])[];
   readonly layout: GPUBindGroupLayout;
@@ -521,16 +640,12 @@ export class WebGpuLexer {
       deviceEnd = performance.now();
       ownsDevice = true;
     }
-    const deviceLost: DeviceLostBox = { reason: null };
-    device.lost.then((info) => {
-      deviceLost.reason = `${info.reason}: ${info.message}`;
-    });
-    device.addEventListener("uncapturederror", (event) => {
-      console.error(
-        "WebGPU uncaptured error:",
-        (event as GPUUncapturedErrorEvent).error,
-      );
-    });
+    let shared = LEXER_DEVICES.get(device);
+    if (shared === undefined) {
+      shared = observeLexerDevice(device);
+      LEXER_DEVICES.set(device, shared);
+    }
+    const { programs, deviceLost } = shared;
 
     // Limits are read off the DEVICE, not the adapter: requestDevice grants at
     // most what was asked for, and asking for the adapter maximum tells you
@@ -628,105 +743,37 @@ export class WebGpuLexer {
       uniformSegments,
     );
     const buildEnd = performance.now();
-    device.pushErrorScope("validation");
-    let module: GPUShaderModule;
-    let scopeResult: Promise<GPUError | null>;
+    // The full source captures the alphabet layout, chunk size, table
+    // placement and segment shifts. Actual DFA words stay in each plan.
+    const cached = programs.get(source);
+    let pending = cached;
+    if (pending === undefined) {
+      pending = compileLexerPipelines(device, source, uniformSegments);
+    }
+    if (options.runtime !== undefined) {
+      programs.delete(source);
+      if (programs.size >= options.runtime.maxCompiledPlans) {
+        const oldest = programs.keys().next();
+        if (!oldest.done) programs.delete(oldest.value);
+      }
+      programs.set(source, pending);
+    }
+    let compiled;
     try {
-      module = device.createShaderModule({
-        code: source,
-        label: "baba-lexer",
-      });
-    } finally {
-      // Device error scopes form one shared stack. Pop before awaiting shader
-      // diagnostics so another context can compile safely on the same device.
-      scopeResult = device.popErrorScope();
+      compiled = await pending;
+    } catch (error) {
+      if (programs.get(source) === pending) programs.delete(source);
+      if (ownsDevice) device.destroy();
+      throw error;
     }
-    const [compilationInfo, scopeError] = await Promise.all([
-      module.getCompilationInfo(),
-      scopeResult,
-    ]);
-    const errors = compilationInfo.messages.filter((m) => m.type === "error");
-    if (errors.length > 0) {
-      const detail = errors
-        .map((m) => `line ${m.lineNum}:${m.linePos}: ${m.message}`)
-        .join("\n");
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new Error(`WGSL compilation failed:\n${detail}`);
-    }
-    if (scopeError !== null) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new Error(`WGSL module creation failed: ${scopeError.message}`);
-    }
-    const shaderEnd = performance.now();
-
-    const bindings: GPUBufferBindingType[] = [
-      "uniform",
-      "read-only-storage",
-      "read-only-storage",
-      "storage",
-      "storage",
-      "storage",
-      "storage",
-      "storage",
-    ];
-    device.pushErrorScope("validation");
-    let layout: GPUBindGroupLayout;
-    // One dispatch sequence per segment size. Most stages share one pipeline.
-    const pipelines = Array.from(
-      { length: SEG_LOG2 - MIN_SEG_LOG2 + 1 },
-      () => new Array<GPUComputePipeline>(),
-    );
-    let pipelineError: GPUError | null = null;
-    try {
-      layout = device.createBindGroupLayout({
-        entries: bindings.map((type, binding) => ({
-          binding,
-          visibility: GPUShaderStage.COMPUTE,
-          buffer: { type },
-        })),
-      });
-      const pipelineLayout = device.createPipelineLayout({
-        bindGroupLayouts: [layout],
-      });
-
-      for (const { label, entryPoint } of STAGES) {
-        if (
-          !uniformSegments &&
-          (entryPoint === "pass_x" || entryPoint === "pass_z")
-        ) {
-          for (const [index, sequence] of pipelines.entries()) {
-            const shift = MIN_SEG_LOG2 + index;
-            sequence.push(device.createComputePipeline({
-              layout: pipelineLayout,
-              compute: { module, entryPoint, constants: { SEG_LOG2: shift } },
-              label: `${label}:${shift}`,
-            }));
-          }
-          continue;
-        }
-        const pipeline = device.createComputePipeline({
-          layout: pipelineLayout,
-          compute: { module, entryPoint },
-          label,
-        });
-        for (const sequence of pipelines) sequence.push(pipeline);
-      }
-    } finally {
-      pipelineError = await device.popErrorScope();
-    }
-    if (pipelineError !== null) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new Error(
-        `Compute pipeline creation failed: ${pipelineError.message}`,
-      );
-    }
+    const { pipelines, layout, shaderEnd } = compiled;
     const pipelinesEnd = performance.now();
+    let createShaderModuleMs = 0;
+    let createPipelinesMs = 0;
+    if (cached === undefined) {
+      createShaderModuleMs = shaderEnd - buildEnd;
+      createPipelinesMs = pipelinesEnd - shaderEnd;
+    }
 
     device.pushErrorScope("validation");
     device.pushErrorScope("out-of-memory");
@@ -802,8 +849,8 @@ export class WebGpuLexer {
       requestAdapterMs: adapterEnd - adapterStart,
       requestDeviceMs: deviceEnd - deviceStart,
       buildKernelSourceMs: buildEnd - buildStart,
-      createShaderModuleMs: shaderEnd - buildEnd,
-      createPipelinesMs: pipelinesEnd - shaderEnd,
+      createShaderModuleMs,
+      createPipelinesMs,
       createBuffersMs: buffersEnd - pipelinesEnd,
       totalMs: buffersEnd - setupStart,
     };
