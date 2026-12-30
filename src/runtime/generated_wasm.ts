@@ -216,9 +216,9 @@ export interface SourceChange {
 
 /** Raw lexer work, including trivia. */
 export interface IncrementalLexWork {
-  /** Rescanned source including lookahead. */
+  /** Span covering every rescanned window including lookahead. */
   readonly relexedRange: Span;
-  /** Width of the rescanned range. */
+  /** Distinct UTF-16 units covered by the accepted scans, including lookahead. */
   readonly scannedCodeUnits: number;
   /** New raw token records. */
   readonly createdTokens: number;
@@ -2251,6 +2251,8 @@ interface ExternalIncrementalRelexResult {
 }
 
 const MAX_INCREMENTAL_REUSE_RECORDS = 64;
+const MAX_INCREMENTAL_WINDOWS = 256;
+const MIN_INCREMENTAL_GAP = 1024;
 
 function externalIncrementalTerminalsMatch(
   program: StrictIslandParserProgram,
@@ -2351,13 +2353,14 @@ function externalIncrementalRelex(
   planByteLength: number,
   sourceCache: ExternalWasmSession,
   previous: ExternalIncrementalLexState,
-  previousSource: ExternalSourceSnapshot,
+  oldSourceLength: number,
   source: ExternalSourceSnapshot,
-  edits: readonly TextEdit[],
+  newSuffixStart: number,
+  lengthDelta: number,
   minimumDependencyEnd: number,
   firstTokenToCheck: number,
-): ExternalIncrementalRelexResult {
-  const oldSourceLength = previousSource.length;
+  nextEditStart = source.length + 1,
+): ExternalIncrementalRelexResult | undefined {
   let earliestToken = previous.count;
   // Records cover the entire input in order. A token before the first edit
   // cannot depend on a later edit without also reaching the first one.
@@ -2384,13 +2387,6 @@ function externalIncrementalRelex(
   }
 
   const relexStart = previous.tokenStart(earliestToken, oldSourceLength);
-  const finalEdit = edits[edits.length - 1];
-  if (finalEdit === undefined) {
-    throw new Error("Incremental relex requires at least one edit.");
-  }
-  const lengthDelta = source.length - oldSourceLength;
-  const oldSuffixStart = finalEdit.oldEnd;
-  const newSuffixStart = oldSuffixStart + lengthDelta;
   const createdParts: ExternalIncrementalLexState[] = [];
   let createdCount = 0;
   let cursor = relexStart;
@@ -2398,6 +2394,7 @@ function externalIncrementalRelex(
   let minimumEnd = Math.max(newSuffixStart, cursor + 1);
   let window = 1;
   while (cursor < source.length) {
+    if (minimumEnd >= nextEditStart) return;
     const lexed = lexExternalIncrementalRecords(
       wasm,
       planByteLength,
@@ -2418,7 +2415,9 @@ function externalIncrementalRelex(
     }
     createdParts.push(lexed);
     createdCount += lexed.count;
-    if (cursor === source.length) break;
+    if (cursor >= nextEditStart || cursor === source.length) {
+      break;
+    }
 
     const oldCursor = cursor - lengthDelta;
     let suffix = earliestToken + createdCount;
@@ -2452,6 +2451,7 @@ function externalIncrementalRelex(
       );
     }
   }
+  if (dependencyEnd >= nextEditStart) return;
   const state = previous.splice(
     earliestToken,
     oldSuffixTokenStart,
@@ -2773,143 +2773,161 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       this.#snapshot.length,
     );
     if (parsedEdits.length === 0) {
-      return this.#emptyUpdate();
-    }
-    const firstEdit = parsedEdits[0];
-    if (firstEdit === undefined) {
-      throw new Error("Incremental update has no first edit.");
-    }
-    const previousSnapshot = this.#snapshot;
-    const previousLexState = this.#lexState;
-    const applied = previousSnapshot.apply(parsedEdits);
-    // Inserting at a dependency boundary can extend a token. Replacing or
-    // deleting text can also complete an unpaired UTF-16 high surrogate.
-    let minimumDependencyEnd = firstEdit.start;
-    if (firstEdit.start !== firstEdit.oldEnd) {
-      let leading = firstEdit.newText;
-      if (leading.length === 0 && firstEdit.start < applied.snapshot.length) {
-        leading = applied.snapshot.sliceUnchecked(
-          firstEdit.start,
-          firstEdit.start + 1,
-        );
-      }
-      const unit = leading.charCodeAt(0);
-      if (!(unit >= 0xdc00 && unit <= 0xdfff)) minimumDependencyEnd++;
-    }
-    let firstToken = 0;
-    if (minimumDependencyEnd >= this.#lexSearchFloorOffset) {
-      firstToken = this.#lexSearchFloorToken;
-    }
-    const relexed = externalIncrementalRelex(
-      wasm,
-      this.planByteLength,
-      this.sourceCache,
-      previousLexState,
-      previousSnapshot,
-      applied.snapshot,
-      parsedEdits,
-      minimumDependencyEnd,
-      firstToken,
-    );
-    this.#snapshot = applied.snapshot;
-    this.#lexState = relexed.state;
-    this.#lexSearchFloorOffset = minimumDependencyEnd;
-    this.#lexSearchFloorToken = relexed.oldPrefixTokenCount;
-    // A changed visible mapping or errors need a scan only when a caller
-    // asks for the tape or a cursor needs filtered token positions.
-    if (this.#lexResult !== undefined) {
-      this.#lexResult = reuseIncrementalLexResult(
-        this.metadata,
-        this.#snapshot,
-        previousLexState,
-        this.#lexResult,
-        relexed,
-        this.#preserveTrivia,
+      return this.#update(
+        [],
+        {
+          relexedRange: { start: 0, end: 0 },
+          scannedCodeUnits: 0,
+          createdTokens: 0,
+          reusedTokens: this.#lexState.count,
+        },
+        0,
+        false,
       );
     }
+    const previousLength = this.#snapshot.length;
+    const { snapshot, changes } = this.#snapshot.apply(parsedEdits);
+    let state = this.#lexState;
+    let lexResult = this.#lexResult;
+    let reusedCounts = this.#analysisCounts;
+    let reuseCursorStructure = true;
+    let reuseCursorCoordinates = this.goal === "parse";
+    let reuseChecks = 0;
+    let work: IncrementalLexWork | undefined;
+    let floor = 0;
+    let floorOffset = 0;
+    let firstToken = 0;
+    let delta = 0;
+    let first = 0;
+    let last = 0;
+    const final = changes.length - 1;
+    // Scale the minimum gap with the edited span so the number of source
+    // walks and suffix splices stays bounded even for a very large batch.
+    const minGap = Math.max(
+      MIN_INCREMENTAL_GAP,
+      (changes[final].oldRange.end - changes[0].oldRange.start) /
+        MAX_INCREMENTAL_WINDOWS,
+    );
 
-    let parserWork: IncrementalParserWork | undefined;
-    if (this.goal !== "lex") {
-      let reusedCounts: ExternalIslandAnalysisCounts | undefined;
-      let reuseCursorStructure = false;
-      let reuseCursorCoordinates = false;
-      let reuseChecks = 0;
-      const changedRecords = relexed.oldSuffixTokenStart +
-        relexed.newSuffixTokenStart - 2 * relexed.oldPrefixTokenCount;
-      // Bound host comparison work even when an edit replaces most of a file.
-      if (
-        this.#analysisCounts !== undefined &&
-        changedRecords <= MAX_INCREMENTAL_REUSE_RECORDS
-      ) {
+    for (;;) {
+      while (
+        last < final &&
+        changes[last + 1].oldRange.start - changes[last].oldRange.end <= minGap
+      ) last++;
+      const edit = parsedEdits[first];
+      const start = changes[first].newRange.start;
+      let minimumDependencyEnd = start;
+      // Insertions can extend a token. Replacements can also pair a low
+      // surrogate with the preceding high surrogate.
+      if (edit.start !== edit.oldEnd) {
+        let leading = edit.newText;
+        if (leading.length === 0 && start < snapshot.length) {
+          leading = snapshot.sliceUnchecked(start, start + 1);
+        }
+        const unit = leading.charCodeAt(0);
+        if (!(unit >= 0xdc00 && unit <= 0xdfff)) minimumDependencyEnd++;
+      }
+      if (first === 0 && minimumDependencyEnd >= this.#lexSearchFloorOffset) {
+        firstToken = this.#lexSearchFloorToken;
+      }
+      const change = changes[last];
+      const next = changes[last + 1];
+      const nextDelta = change.newRange.end - change.oldRange.end;
+      const relexed = externalIncrementalRelex(
+        wasm,
+        this.planByteLength,
+        this.sourceCache,
+        state,
+        previousLength + delta,
+        snapshot,
+        change.newRange.end,
+        nextDelta - delta,
+        minimumDependencyEnd,
+        firstToken,
+        next?.newRange.start,
+      );
+      // The lexer sees the final source. A token or guard crossing into
+      // another edit must be processed together with the remaining edits.
+      if (!relexed) {
+        if (!next) throw new Error("Incremental scan exceeded the source.");
+        last = final;
+        continue;
+      }
+      const scan = relexed.work;
+      if (work === undefined) {
+        work = scan;
+        floorOffset = minimumDependencyEnd;
+        floor = relexed.oldPrefixTokenCount;
+      } else {
+        const createdTokens = work.createdTokens + scan.createdTokens;
+        work = {
+          relexedRange: {
+            start: work.relexedRange.start,
+            end: scan.relexedRange.end,
+          },
+          scannedCodeUnits: work.scannedCodeUnits + scan.relexedRange.end -
+            Math.max(work.relexedRange.end, scan.relexedRange.start),
+          createdTokens,
+          reusedTokens: relexed.state.count - createdTokens,
+        };
+      }
+      if (lexResult !== undefined) {
+        lexResult = reuseIncrementalLexResult(
+          this.metadata,
+          snapshot,
+          state,
+          lexResult,
+          relexed,
+          this.#preserveTrivia,
+        );
+      }
+      if (reusedCounts !== undefined) {
+        const changedRecords = relexed.oldSuffixTokenStart +
+          relexed.newSuffixTokenStart - 2 * relexed.oldPrefixTokenCount;
         const program = this.islandProgram;
         if (program === undefined) {
           throw new Error("Incremental parsing has no strict island parser.");
         }
-        reuseChecks = 1;
-        const match = externalIncrementalTerminalsMatch(
-          program,
-          previousLexState,
-          relexed,
-          this.goal === "parse" &&
-            previousSnapshot.length === this.#snapshot.length,
-        );
-        if (match !== "none") {
-          reusedCounts = this.#analysisCounts;
-          // A discarded trivia token never changes the structural token indices.
-          reuseCursorStructure = !this.#preserveTrivia ||
-            match === "positions" ||
-            match === "coordinates";
-          reuseCursorCoordinates = match === "coordinates";
+        if (
+          state !== relexed.state &&
+          changedRecords > MAX_INCREMENTAL_REUSE_RECORDS
+        ) {
+          reusedCounts = undefined;
+        } else {
+          reuseChecks++;
+          const match = externalIncrementalTerminalsMatch(
+            program,
+            state,
+            relexed,
+            reuseCursorCoordinates && nextDelta === delta,
+          );
+          if (match === "none") reusedCounts = undefined;
+          if (match !== "coordinates") reuseCursorCoordinates = false;
+          if (this.#preserveTrivia && match === "terminals") {
+            reuseCursorStructure = false;
+          }
         }
       }
-      this.#refreshParserResults(
-        wasm,
-        reusedCounts,
-        reuseCursorStructure,
-        reuseCursorCoordinates,
-      );
-      const reparsedRanges: Span[] = [];
-      let parserActions = 0;
-      if (reusedCounts === undefined) {
-        reparsedRanges.push({ start: 0, end: this.#snapshot.length });
-        parserActions = this.#lexState.count;
-      }
-      parserWork = {
-        reparsedRanges,
-        parserActions,
-        reuseChecks,
-        reusedCheckpoints: 0,
-        createdCheckpoints: 0,
-      };
+      state = relexed.state;
+      if (!next) break;
+      firstToken = relexed.newSuffixTokenStart;
+      delta = nextDelta;
+      last++;
+      first = last;
     }
+    this.#snapshot = snapshot;
+    this.#lexState = state;
+    this.#lexResult = lexResult;
+    this.#lexSearchFloorOffset = floorOffset;
+    this.#lexSearchFloorToken = floor;
 
-    if (this.goal === "lex") {
-      return {
-        goal: "lex",
-        version: this.#snapshot.version,
-        changes: applied.changes,
-        lexer: relexed.work,
-      };
-    }
-    if (parserWork === undefined) {
-      throw new Error("Incremental parser work was not recorded.");
-    }
-    if (this.goal === "validate") {
-      return {
-        goal: "validate",
-        version: this.#snapshot.version,
-        changes: applied.changes,
-        lexer: relexed.work,
-        parser: parserWork,
-      };
-    }
-    return {
-      goal: "parse",
-      version: this.#snapshot.version,
-      changes: applied.changes,
-      lexer: relexed.work,
-      parser: parserWork,
-    };
+    this.#refreshParserResults(
+      wasm,
+      reusedCounts,
+      reuseCursorStructure,
+      reuseCursorCoordinates,
+    );
+    return this.#update(changes, work, reuseChecks, reusedCounts === undefined);
   }
 
   dispose(): void {
@@ -2919,47 +2937,29 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
     }
   }
 
-  #emptyUpdate():
-    | IncrementalLexUpdate
-    | IncrementalValidateUpdate
-    | IncrementalParseUpdate {
-    const lexer: IncrementalLexWork = {
-      relexedRange: { start: 0, end: 0 },
-      scannedCodeUnits: 0,
-      createdTokens: 0,
-      reusedTokens: this.#lexState.count,
-    };
-    if (this.goal === "lex") {
-      return {
-        goal: "lex",
-        version: this.#snapshot.version,
-        changes: [],
-        lexer,
-      };
+  #update(
+    changes: readonly SourceChange[],
+    lexer: IncrementalLexWork,
+    reuseChecks: number,
+    reanalyzed: boolean,
+  ): IncrementalLexUpdate | IncrementalValidateUpdate | IncrementalParseUpdate {
+    const { goal } = this;
+    const version = this.#snapshot.version;
+    if (goal === "lex") return { goal, version, changes, lexer };
+    const reparsedRanges: Span[] = [];
+    let parserActions = 0;
+    if (reanalyzed) {
+      reparsedRanges.push({ start: 0, end: this.#snapshot.length });
+      parserActions = this.#lexState.count;
     }
-    const parser: IncrementalParserWork = {
-      reparsedRanges: [],
-      parserActions: 0,
-      reuseChecks: 0,
+    const parser = {
+      reparsedRanges,
+      parserActions,
+      reuseChecks,
       reusedCheckpoints: 0,
       createdCheckpoints: 0,
     };
-    if (this.goal === "validate") {
-      return {
-        goal: "validate",
-        version: this.#snapshot.version,
-        changes: [],
-        lexer,
-        parser,
-      };
-    }
-    return {
-      goal: "parse",
-      version: this.#snapshot.version,
-      changes: [],
-      lexer,
-      parser,
-    };
+    return { goal, version, changes, lexer, parser };
   }
 
   #cursorTokens(): ExternalIncrementalCursorTokens {

@@ -206,6 +206,82 @@ Deno.test("incremental Wasm widens past long tokens, split surrogates and guard 
   }
 });
 
+Deno.test("distant edits reuse parser work across shifts and invalidate a later error", () => {
+  const parser = createParser(options);
+  const source = statement.repeat(256);
+  const last = source.length - statement.length + 4;
+  try {
+    for (const trivia of ["preserve", "discard"] as const) {
+      const doc = parser.createDocument(source, { goal: "parse", trivia });
+      const before = doc.parse();
+      const update = doc.applyEdits([
+        { start: 4, oldEnd: 9, newText: "x" },
+        { start: last, oldEnd: last + 5, newText: "longName" },
+      ]);
+      assertEquals(update.parser.reuseChecks, 2);
+      assertEquals(update.parser.parserActions, 0);
+      assertEquals(update.lexer.createdTokens, 4);
+      assert(update.lexer.scannedCodeUnits < 20);
+      const after = doc.parse();
+      const invalid = doc.applyEdits([
+        { start: 0, oldEnd: 0, newText: "   " },
+        { start: last - 4, oldEnd: last + 4, newText: "@" },
+      ]);
+      assert(invalid.parser.parserActions > 0);
+      const failed = doc.parse();
+      assert(!failed.ok);
+      assertEquals(failed.diagnostics[0].span.start, last - 1);
+      doc.dispose();
+
+      for (
+        const [result, text, start] of [
+          [before, "value", last],
+          [after, "longName", last - 4],
+        ] as const
+      ) {
+        assert(result.ok);
+        const child = result.cursor.child(255);
+        assert(child?.type === "rule");
+        const name = child.field("name");
+        assert(name && "type" in name && name.type === "token");
+        assertEquals(name.text, text);
+        assertEquals(name.span.start, start);
+      }
+    }
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("distant scans merge across long tokens and count overlapping lookahead once", () => {
+  const parser = createParser(wasmAssets(generate(`
+    token TAG = /[xy]/;
+    token RUN = /a+/;
+    token END = /b/;
+    module = (TAG | RUN | END)*;
+  `)));
+  try {
+    for (
+      const [prefix, oldEnd, newText] of [["", 3, "a"], ["x", 1, "y"]] as const
+    ) {
+      const doc = parser.createDocument(prefix + "a".repeat(4096), {
+        goal: "lex",
+      });
+      const { lexer } = doc.applyEdits([
+        { start: 0, oldEnd, newText },
+        { start: 2048, oldEnd: 2052, newText: "b" },
+      ]);
+      assertEquals(lexer.scannedCodeUnits, doc.snapshot.length);
+      const tape = doc.lex().tokenTape;
+      assertEquals(tape.token(tape.length - 3)?.text, "b");
+      assertEquals(tape.token(tape.length - 2)?.span.end, doc.snapshot.length);
+      doc.dispose();
+    }
+  } finally {
+    parser.dispose();
+  }
+});
+
 Deno.test("shifted token boundaries converge before a long unchanged suffix", () => {
   const parser = createParser(wasmAssets(generate(`
     token PAIR = /[ab][ab]/;

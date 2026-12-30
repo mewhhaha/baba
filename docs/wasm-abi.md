@@ -138,12 +138,19 @@ location fields; materialization writes the final tape counts and root
 reference. Generated `abi.json` records the exact field order and compact tape
 widths.
 
-`maxParserActions` bounds island transitions. Incremental documents can reuse
-successful analysis when a changed window preserves the terminal sequence.
-`parserActions` counts raw records submitted to fresh analysis, excluding cursor
-rebuilding. Reuse reports no reparsed ranges, zero actions, and one reuse check.
-Changed terminals, failed analysis, and large windows require fresh analysis. LR
-checkpoint counts remain zero.
+Incremental documents can scan distant edits separately. A token or guard that
+reaches another edit makes the lexer combine the remaining changes.
+`relexedRange` covers the accepted scans from the first start to the last end.
+`scannedCodeUnits` excludes untouched gaps and counts overlapping lookahead
+once.
+
+`maxParserActions` bounds island transitions. A document can reuse successful
+analysis when every changed window preserves the terminal sequence.
+`reuseChecks` counts the windows checked for reuse. A later change can still
+require fresh analysis if it changes a terminal or exceeds the comparison
+budget. `parserActions` counts raw records submitted to fresh analysis,
+excluding cursor rebuilding. Successful reuse reports no reparsed ranges and
+zero actions. LR checkpoint counts remain zero.
 
 Matching terminal classifications at the same raw token indices also allow
 cursor-table reuse. Each version owns fresh cursor caches and spans. Local token

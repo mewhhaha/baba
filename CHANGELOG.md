@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Batch Wasm lexer scans when edits shift token boundaries. Stop at reusable
-  suffixes and compact adjacent token chunks in one pass per group.
+- Batch Wasm lexer scans when edits shift token boundaries. Skip untouched gaps
+  between distant edits and reuse parser work across length changes. Compact
+  adjacent token chunks in one pass per group.
 - Include Tree-sitter word tokens, named extras and their dependencies when only
   metadata references them. Preserve fields and aliases on explicit references
   to extras, including nested comments. Diagnose invalid extras and unreachable

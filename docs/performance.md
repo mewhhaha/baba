@@ -140,10 +140,10 @@ work.
 
 The document shares immutable token chunks and shifts suffixes through chunk
 offsets. If an edit shifts token boundaries, the lexer doubles the scan window
-until it can reuse an unchanged suffix. It rounds the window to earlier token
-boundaries to avoid rescanning long tokens after the edit. Compaction sizes
-groups of adjacent chunks before copying each record once. Holding older
-snapshots keeps their data alive.
+until it can reuse an unchanged suffix. It uses the old token boundaries to
+avoid rescanning long tokens after the edit. Compaction sizes groups of adjacent
+chunks before copying each record once. Holding older snapshots keeps their data
+alive.
 
 ### Incremental Source Pieces
 
@@ -151,6 +151,12 @@ The lexer uploads the affected source range and extends it when a token or
 lookahead needs more input. An insert and remove pair went from 2.301 to 0.291
 ms in the source piece comparison. Reading the full source or all token text
 after many small edits can still be expensive.
+
+The lexer groups nearby edits and can skip the gaps between distant ones. For
+example, load 16,384 copies of `let value = other;\n` with the island statements
+fixture and rename the first and last `value` to `field` in a single batch. This
+scans 14 UTF-16 units and creates four token records. Inspect `scannedCodeUnits`
+for the scanned width and `relexedRange` for the span covering both edits.
 
 ### Incremental Cursor Coordinates
 
