@@ -732,43 +732,48 @@ function detectPrattLeftRecursion(
   context: AnalyzerContext,
   nullableRules: ReadonlySet<GrammarRuleId>,
 ): void {
-  const firstRefsByRule = new Map<
-    GrammarRuleId,
-    readonly GrammarRuleId[]
-  >();
-  for (const rule of context.rules) {
-    firstRefsByRule.set(
-      rule.id,
-      firstRuleRefs(rule.expression, nullableRules),
-    );
-  }
+  const first = context.rules.map((rule) =>
+    firstRuleRefs(rule.expression, nullableRules)
+  );
   for (const island of context.expressionIslands) {
-    if (island.ruleId < 0) {
-      continue;
-    }
-    const roots = firstRuleRefs(island.atom, nullableRules);
-    for (const root of roots) {
-      const cycle = findRuleCycle(
-        root,
-        island.ruleId,
-        firstRefsByRule,
-        new Set(),
-      );
-      if (cycle === undefined) {
+    if (island.ruleId < 0) continue;
+    // Keep source-order DFS for the diagnostic path. A completed branch
+    // cannot lead back to this island, even when another helper shares it.
+    const seen = new Set<GrammarRuleId>();
+    const stack = [{
+      id: island.ruleId,
+      refs: firstRuleRefs(island.atom, nullableRules),
+      next: 0,
+    }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      if (frame.next === frame.refs.length) {
+        stack.pop();
         continue;
       }
-      const names = [context.rules[island.ruleId].name];
-      for (const ruleId of cycle) {
-        names.push(context.rules[ruleId].name);
+      const id = frame.refs[frame.next++];
+      if (id === island.ruleId) {
+        const path = stack.map(({ id }) => context.rules[id]);
+        path.push(context.rules[id]);
+        const names = path.map((rule) => rule.name);
+        diagnosticWithRelated(
+          context,
+          "EXPR_LEFT_RECURSION",
+          `Expression atom rule is left-recursive through ${
+            names.join(" -> ")
+          }.`,
+          island.span,
+          path.slice(1).map((rule) => rule.span),
+        );
+        break;
       }
-      diagnosticWithRelated(
-        context,
-        "EXPR_LEFT_RECURSION",
-        `Expression atom rule is left-recursive through ${names.join(" -> ")}.`,
-        island.span,
-        cycle.map((ruleId) => context.rules[ruleId].span),
-      );
-      break;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const refs = first[id];
+      if (!refs) {
+        throw new Error(`Missing first-reference graph for rule ${id}.`);
+      }
+      stack.push({ id, refs, next: 0 });
     }
   }
 }
@@ -814,38 +819,6 @@ function collectFirstRuleRefs(
   } else if (expression.kind === "expressionIsland") {
     collectFirstRuleRefs(expression.atom, nullableRules, refs);
   }
-}
-
-function findRuleCycle(
-  ruleId: GrammarRuleId,
-  targetRuleId: GrammarRuleId,
-  firstRefsByRule: ReadonlyMap<GrammarRuleId, readonly GrammarRuleId[]>,
-  visited: Set<GrammarRuleId>,
-): readonly GrammarRuleId[] | undefined {
-  if (visited.has(ruleId)) {
-    return undefined;
-  }
-  if (ruleId === targetRuleId) {
-    return [ruleId];
-  }
-  visited.add(ruleId);
-  const refs = firstRefsByRule.get(ruleId);
-  if (refs === undefined) {
-    throw new Error(`Missing first-reference graph for rule ${ruleId}.`);
-  }
-  for (const ref of refs) {
-    const cycle = findRuleCycle(
-      ref,
-      targetRuleId,
-      firstRefsByRule,
-      visited,
-    );
-    if (cycle !== undefined) {
-      return [ruleId, ...cycle];
-    }
-  }
-  visited.delete(ruleId);
-  return undefined;
 }
 
 export function expressionNullable(

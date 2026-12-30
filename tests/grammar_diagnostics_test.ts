@@ -5,6 +5,7 @@ import {
   assertThrowsIncludes,
   parseGrammar,
   parseMetadata,
+  validateGrammar,
 } from "./helpers.ts";
 
 Deno.test("metadata rejects external scanner declarations", () => {
@@ -220,4 +221,13 @@ Deno.test("grammar diagnostics reject pratt atom left recursion", () => {
   }
 ]`,
   );
+});
+
+Deno.test("deep Pratt atom aliases preserve the Wasm eligibility diagnostic", () => {
+  const rules = ['expr = r0 { infix left 10 "+" } ;'];
+  for (let i = 0; i < 9_000; i++) rules.push(`r${i} = r${i + 1} ;`);
+  rules.push('r9000 = "x" ;');
+  const diagnostics = validateGrammar(rules.join("\n"));
+  assertEquals(diagnostics.length, 1);
+  assertEquals(diagnostics[0].code, "GRAMMAR_UNSUPPORTED_EXPRESSION_ISLAND");
 });

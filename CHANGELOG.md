@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Resolve long Pratt atom chains and nested Tree-sitter query entries without
+  exhausting the host stack. Reject highlight ignore selectors that specify both
+  a node and a literal.
 - **Regenerate parser artifacts when upgrading the loader.** Compact metadata
   version 2 stores small integers inline and packs runs of empty transition
   cells. The Wasm core tables, ABI and generated TypeScript API are unchanged.

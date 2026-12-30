@@ -5,6 +5,7 @@ import {
   assertIncludes,
   assertNotIncludes,
   assertThrowsIncludes,
+  BabaError,
   compile,
   parseMetadata,
 } from "./helpers.ts";
@@ -375,6 +376,57 @@ async function runTreeSitter(
   assertNotIncludes(stderr, "Error");
   return stdout;
 }
+
+Deno.test("Tree-sitter capture metadata flattens deep and wide queries in source order", () => {
+  const count = 150_000;
+  const depth = 9_000;
+  const patterns = JSON.stringify(Array(count).fill("(id) @variable"));
+  const nested = '{"entries":'.repeat(depth) +
+    '{"patterns":["(name) @type"],"entries":[{"node":"id","capture":"@property"}]}' +
+    "}".repeat(depth);
+  const input = `{"queries":{"highlights":{
+    "patterns":${patterns},"entries":${nested},
+    "defaults":{"ignore":[{"parent":"root","node":"id"}]}
+  }}}`;
+  const highlights = parseMetadata(input).queries?.highlights;
+  assert(highlights);
+  assertEquals(highlights.defaults?.ignore?.[0].node, "id");
+  const { entries } = highlights;
+  assertEquals(entries.length, count + 2);
+  assertEquals(
+    JSON.stringify(entries.slice(-3)),
+    JSON.stringify([
+      { pattern: "(id) @variable" },
+      { pattern: "(name) @type" },
+      { node: "id", capture: "property" },
+    ]),
+  );
+});
+
+Deno.test("Tree-sitter capture errors identify the invalid selector or nested entry", () => {
+  for (
+    const [highlights, path] of [
+      [{
+        defaults: { ignore: [{ node: "id", literal: "let", parent: "root" }] },
+      }, "defaults.ignore[0]"],
+      [
+        { defaults: { ignore: [{ literal: "let" }] } },
+        "defaults.ignore[0].parent",
+      ],
+      [{ entries: { entries: { defaults: {} } } }, "entries.entries"],
+      [{ entries: { patterns: ["ok", 0] } }, "entries.patterns[1]"],
+    ] as const
+  ) {
+    try {
+      parseMetadata(JSON.stringify({ queries: { highlights } }));
+      throw new Error("expected invalid metadata");
+    } catch (error) {
+      assert(error instanceof BabaError);
+      assertEquals(error.code, "METADATA_SHAPE_ERROR");
+      assertEquals(error.path, "metadata.queries.highlights." + path);
+    }
+  }
+});
 
 function generatedText(
   files: readonly {

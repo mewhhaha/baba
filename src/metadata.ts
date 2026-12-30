@@ -307,7 +307,7 @@ function parseGpuFrontendLimits(
     "maxEdgesPerToken",
     "maxConstraintsPerNode",
   ] as const;
-  assertKnownKeys(object, path, [...keys]);
+  assertKnownKeys(object, path, keys);
   const limits: GpuFrontendLimitMetadata = {};
   for (const key of keys) {
     if (!hasKey(object, key)) {
@@ -399,24 +399,11 @@ function parseHighlightCaptureQuery(
   value: unknown,
   path: string,
 ): TreeSitterCaptureQueryMetadata {
-  if (Array.isArray(value)) {
-    return { entries: parseCaptureQueryArray(value, path) };
-  }
+  const metadata: TreeSitterCaptureQueryMetadata = {
+    entries: parseCaptureQueryEntries(value, path, true),
+  };
+  if (Array.isArray(value)) return metadata;
   const object = expectObject(value, path);
-  assertKnownKeys(object, path, ["patterns", "entries", "defaults"]);
-  const metadata: TreeSitterCaptureQueryMetadata = { entries: [] };
-  if (hasKey(object, "patterns")) {
-    metadata.entries.push(
-      ...expectStringArray(object.patterns, `${path}.patterns`).map((
-        pattern,
-      ) => ({ pattern })),
-    );
-  }
-  if (hasKey(object, "entries")) {
-    metadata.entries.push(
-      ...parseCaptureQueryEntries(object.entries, `${path}.entries`),
-    );
-  }
   if (hasKey(object, "defaults")) {
     const defaults = expectObject(object.defaults, `${path}.defaults`);
     assertKnownKeys(defaults, `${path}.defaults`, [
@@ -450,36 +437,12 @@ function parseHighlightCaptureQuery(
         defaults.ignore,
         `${path}.defaults.ignore`,
       ).map((ignore, index) => {
-        const ignoreObject = expectObject(
-          ignore,
-          `${path}.defaults.ignore[${index}]`,
-        );
-        assertKnownKeys(ignoreObject, `${path}.defaults.ignore[${index}]`, [
-          "node",
-          "literal",
-          "parent",
-          "field",
-        ]);
-        const selector = parseCaptureSelectorMetadata(
-          {
-            ...(hasKey(ignoreObject, "node")
-              ? { node: ignoreObject.node }
-              : { literal: ignoreObject.literal }),
-            parent: ignoreObject.parent,
-            ...(hasKey(ignoreObject, "field")
-              ? { field: ignoreObject.field }
-              : {}),
-          },
-          `${path}.defaults.ignore[${index}]`,
-        );
-        return {
-          ...selector,
-          parent: selector.parent ??
-            expectString(
-              ignoreObject.parent,
-              `${path}.defaults.ignore[${index}].parent`,
-            ),
-        };
+        const entryPath = `${path}.defaults.ignore[${index}]`;
+        const selector = parseCaptureSelectorMetadata(ignore, entryPath);
+        if (selector.parent === undefined) {
+          throwMetadataShape(`Expected ${entryPath}.parent to be string`);
+        }
+        return { ...selector, parent: selector.parent };
       });
     }
   }
@@ -489,33 +452,32 @@ function parseHighlightCaptureQuery(
 function parseCaptureQueryEntries(
   value: unknown,
   path: string,
+  highlights = false,
 ): TreeSitterCaptureQueryEntry[] {
-  if (Array.isArray(value)) return parseCaptureQueryArray(value, path);
-  const object = expectObject(value, path);
-  assertKnownKeys(object, path, ["patterns", "entries"]);
   const entries: TreeSitterCaptureQueryEntry[] = [];
-  if (hasKey(object, "patterns")) {
-    entries.push(
-      ...expectStringArray(object.patterns, `${path}.patterns`).map((
-        pattern,
-      ) => ({ pattern })),
-    );
+  while (!Array.isArray(value)) {
+    const object = expectObject(value, path);
+    if (highlights) {
+      assertKnownKeys(object, path, ["patterns", "entries", "defaults"]);
+      highlights = false;
+    } else {
+      assertKnownKeys(object, path, ["patterns", "entries"]);
+    }
+    if (hasKey(object, "patterns")) {
+      const patterns = expectArray(object.patterns, `${path}.patterns`);
+      for (let i = 0; i < patterns.length; i++) {
+        const pattern = expectString(patterns[i], `${path}.patterns[${i}]`);
+        entries.push({ pattern });
+      }
+    }
+    if (!hasKey(object, "entries")) return entries;
+    value = object.entries;
+    path += ".entries";
   }
-  if (hasKey(object, "entries")) {
-    entries.push(
-      ...parseCaptureQueryEntries(object.entries, `${path}.entries`),
-    );
+  for (let i = 0; i < value.length; i++) {
+    entries.push(parseCaptureMetadata(value[i], `${path}[${i}]`));
   }
   return entries;
-}
-
-function parseCaptureQueryArray(
-  value: unknown[],
-  path: string,
-): TreeSitterCaptureQueryEntry[] {
-  return value.map((capture, index) =>
-    parseCaptureMetadata(capture, `${path}[${index}]`)
-  );
 }
 
 function parseCaptureMetadata(
@@ -813,11 +775,10 @@ function normalizeCaptureName(value: string, path: string): string {
 function assertKnownKeys(
   object: UnknownRecord,
   path: string,
-  keys: string[],
+  keys: readonly string[],
 ): void {
-  const known = new Set(keys);
   for (const key of Object.keys(object)) {
-    if (!known.has(key)) throwMetadataShape(`Unknown ${path} key '${key}'`);
+    if (!keys.includes(key)) throwMetadataShape(`Unknown ${path} key '${key}'`);
   }
 }
 

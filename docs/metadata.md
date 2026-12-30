@@ -184,6 +184,11 @@ root-level `extras` array adds regex or rule extras beyond those declarations.
 `word`, `supertypes`, `conflicts`, `inline`, and `rules` are validated against
 the analyzed grammar before `grammar.js` is emitted.
 
+For highlight selectors, choose exactly one of `node` and `literal`. A `field`
+requires a `parent`. Entries in `queries.highlights.defaults.ignore` always
+require a `parent`. Invalid selectors report `METADATA_SHAPE_ERROR` with the
+path to the entry.
+
 ## Compatibility
 
 Consumers should treat metadata as user-authored input. Invalid metadata should
