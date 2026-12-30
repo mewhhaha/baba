@@ -2,17 +2,13 @@ import { decodeLexerPlanTables, type LexerPlanTables } from "./plan_tables.ts";
 import { type AlphabetTables, buildAlphabetTables } from "./alphabet.ts";
 import {
   AUX_HEADER_U32,
-  buildKernelSource,
+  buildKernel,
   chooseChunkLog2,
   chooseSegmentLog2,
-  MAX_WORKGROUP_INVOCATIONS,
   MIN_SEG_LOG2,
   type PackedTables,
   packTables,
   PASS_Z_WORKGROUP,
-  passXWorkgroup,
-  passXWorkgroupBytes,
-  SCAN_WORKGROUP,
   SEG_LOG2,
   SEG_SIZE,
   SEG_SUMMARY_U32_PER_STATE,
@@ -28,8 +24,6 @@ interface LexerWorkgroups {
   readonly passX: number;
   readonly passZ: number;
   readonly passB: number;
-  readonly passDf: number;
-  readonly passE1: number;
   readonly single: number;
 }
 
@@ -48,10 +42,7 @@ const STAGES: readonly KernelStage[] = [
   { label: "pass_z_finalize", entryPoint: "pass_z", grid: "passZ" },
   { label: "pass_b_double", entryPoint: "pass_b", grid: "passB" },
   { label: "pass_c_entries", entryPoint: "pass_c", grid: "single" },
-  { label: "pass_d_counts", entryPoint: "pass_d", grid: "passDf" },
-  { label: "pass_e1_blockscan", entryPoint: "pass_e1", grid: "passE1" },
-  { label: "pass_e2_blockoffsets", entryPoint: "pass_e2", grid: "single" },
-  { label: "pass_f_emit", entryPoint: "pass_f", grid: "passDf" },
+  { label: "pass_f_emit", entryPoint: "pass_f", grid: "passB" },
 ];
 
 export const GPU_LEX_STAGE_LABELS = STAGES.map((stage) => stage.label);
@@ -260,7 +251,7 @@ function observeLexerDevice(device: GPUDevice) {
 async function compileLexerPipelines(
   device: GPUDevice,
   source: string,
-  uniformSegments: boolean,
+  software: boolean,
 ) {
   device.pushErrorScope("validation");
   let module: GPUShaderModule;
@@ -323,7 +314,7 @@ async function compileLexerPipelines(
 
     for (const { label, entryPoint } of STAGES) {
       if (
-        !uniformSegments &&
+        !software &&
         (entryPoint === "pass_x" || entryPoint === "pass_z")
       ) {
         for (const [index, sequence] of pipelines.entries()) {
@@ -411,9 +402,9 @@ function createMutableLexerBuffers(
   device: GPUDevice,
   wantsTimestamps: boolean,
 ): MutableLexerBuffers {
-  // 14 u32 of Params, rounded up to the 16-byte struct alignment.
+  // 11 u32 of Params, rounded up to the 16-byte struct alignment.
   const paramsBuffer = device.createBuffer({
-    size: 64,
+    size: 48,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     label: "params",
   });
@@ -501,7 +492,7 @@ export class WebGpuLexer {
   #bindGroup: GPUBindGroup | null = null;
   #lexInFlight = false;
   #destroyed = false;
-  readonly #paramsScratch = new Uint32Array(14);
+  readonly #paramsScratch = new Uint32Array(11);
   readonly #tailUnitScratch = new Uint32Array(1);
   readonly #ownsDevice: boolean;
   readonly #runtime: WebGpuRuntime | undefined;
@@ -587,7 +578,7 @@ export class WebGpuLexer {
     let device: GPUDevice;
     let ownsDevice = false;
     let wantsTimestamps: boolean;
-    let uniformSegments: boolean;
+    let software: boolean;
     let adapterStart = performance.now();
     let adapterEnd = adapterStart;
     let deviceStart = adapterStart;
@@ -595,7 +586,7 @@ export class WebGpuLexer {
     if (options.runtime !== undefined) {
       device = options.runtime.device;
       wantsTimestamps = options.runtime.capabilities.hasTimestampQueries;
-      uniformSegments = options.runtime.capabilities.isFallbackAdapter;
+      software = options.runtime.capabilities.isFallbackAdapter;
     } else {
       // `navigator.gpu` is absent entirely on hosts without WebGPU (a Deno
       // without --unstable-webgpu, an older runtime, or a browser that does not
@@ -614,8 +605,8 @@ export class WebGpuLexer {
         throw new Error("No WebGPU adapter is available.");
       }
       const adapterInfo = adapter.info;
-      uniformSegments = adapterInfo?.isFallbackAdapter === true;
-      if (uniformSegments && options.allowFallbackAdapter !== true) {
+      software = adapterInfo?.isFallbackAdapter === true;
+      if (software && options.allowFallbackAdapter !== true) {
         throw new Error(
           `WebGPU selected the software fallback adapter "${adapterInfo.description}" ` +
             `(vendor ${adapterInfo.vendor}). Set allowFallbackAdapter=true to opt in explicitly.`,
@@ -640,237 +631,211 @@ export class WebGpuLexer {
       deviceEnd = performance.now();
       ownsDevice = true;
     }
-    let shared = LEXER_DEVICES.get(device);
-    if (shared === undefined) {
-      shared = observeLexerDevice(device);
-      LEXER_DEVICES.set(device, shared);
-    }
-    const { programs, deviceLost } = shared;
-
-    // Limits are read off the DEVICE, not the adapter: requestDevice grants at
-    // most what was asked for, and asking for the adapter maximum tells you
-    // nothing about whether the adapter offered more than the spec floor.
-    let workgroupStorage = device.limits.maxComputeWorkgroupStorageSize;
-    if (simulatedWorkgroupStorageLimit !== undefined) {
-      workgroupStorage = Math.min(
-        workgroupStorage,
-        simulatedWorkgroupStorageLimit,
-      );
-    }
-    const limits: GpuLexerLimits = {
-      maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
-      maxBufferSize: device.limits.maxBufferSize,
-      maxComputeWorkgroupsPerDimension:
-        device.limits.maxComputeWorkgroupsPerDimension,
-      maxComputeWorkgroupStorageSize: workgroupStorage,
-      maxComputeInvocationsPerWorkgroup:
-        device.limits.maxComputeInvocationsPerWorkgroup,
-      maxStorageBuffersPerShaderStage:
-        device.limits.maxStorageBuffersPerShaderStage,
-    };
-    if (limits.maxStorageBuffersPerShaderStage < STORAGE_BINDING_COUNT) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new GpuLexerCapacityError(
-        "maxStorageBuffersPerShaderStage",
-        STORAGE_BINDING_COUNT,
-        limits.maxStorageBuffersPerShaderStage,
-        "The single bind group declares 2 read-only-storage and 5 storage buffers",
-      );
-    }
-    // pass_x/pass_y declare one invocation per DFA state (rounded up to 32 and
-    // capped at MAX_WORKGROUP_INVOCATIONS), so the required invocation count is
-    // grammar-dependent and has to be recomputed rather than assumed to be 256.
-    const passXInvocations = passXWorkgroup(plan.stateCount);
-    const requiredInvocations = Math.max(
-      MAX_WORKGROUP_INVOCATIONS,
-      passXInvocations,
-    );
-    if (limits.maxComputeInvocationsPerWorkgroup < requiredInvocations) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new GpuLexerCapacityError(
-        "maxComputeInvocationsPerWorkgroup",
-        requiredInvocations,
-        limits.maxComputeInvocationsPerWorkgroup,
-        `pass_b/pass_d/pass_e1/pass_f declare @workgroup_size(${MAX_WORKGROUP_INVOCATIONS}) ` +
-          `and pass_x/pass_y declare @workgroup_size(${passXInvocations}) for ${plan.stateCount} DFA states`,
-      );
-    }
-    const tablesBufferSize = Math.max(4, packed.words.byteLength);
-    if (tablesBufferSize > limits.maxStorageBufferBindingSize) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new GpuLexerCapacityError(
-        "maxStorageBufferBindingSize",
-        tablesBufferSize,
-        limits.maxStorageBufferBindingSize,
-        `The grammar's packed lexer tables need a ${tablesBufferSize} B storage binding`,
-      );
-    }
-    if (tablesBufferSize > limits.maxBufferSize) {
-      if (ownsDevice) {
-        device.destroy();
-      }
-      throw new GpuLexerCapacityError(
-        "maxBufferSize",
-        tablesBufferSize,
-        limits.maxBufferSize,
-        `The grammar's packed lexer tables need a ${tablesBufferSize} B buffer`,
-      );
-    }
-    // wgpu does NOT validate workgroup storage at createComputePipeline (a
-    // 256 KiB array is accepted on a 16 KiB device), so the chunk size is chosen
-    // against the reported limit here rather than discovered at pipeline
-    // creation. Dawn does enforce it, and on the WebGPU-guaranteed floor of
-    // 16384 B the previously hard-coded 4096-unit chunk was 2x over.
-    const chunkLog2 = chooseChunkLog2(limits.maxComputeWorkgroupStorageSize);
-    const chunkSize = 1 << chunkLog2;
-    const usesStorageTables =
-      passXWorkgroupBytes(plan.stateCount, alphabet.classCount) >
-        limits.maxComputeWorkgroupStorageSize;
-
-    const buildStart = performance.now();
-    // Software drivers can spend minutes compiling five identical sweeps
-    // with different shifts. Keep the hardware specializations.
-    const source = buildKernelSource(
-      packed,
-      chunkLog2,
-      limits.maxComputeWorkgroupStorageSize,
-      uniformSegments,
-    );
-    const buildEnd = performance.now();
-    // The full source captures the alphabet layout, chunk size, table
-    // placement and segment shifts. Actual DFA words stay in each plan.
-    const cached = programs.get(source);
-    let pending = cached;
-    if (pending === undefined) {
-      pending = compileLexerPipelines(device, source, uniformSegments);
-    }
-    if (options.runtime !== undefined) {
-      programs.delete(source);
-      if (programs.size >= options.runtime.maxCompiledPlans) {
-        const oldest = programs.keys().next();
-        if (!oldest.done) programs.delete(oldest.value);
-      }
-      programs.set(source, pending);
-    }
-    let compiled;
     try {
-      compiled = await pending;
+      let shared = LEXER_DEVICES.get(device);
+      if (shared === undefined) {
+        shared = observeLexerDevice(device);
+        LEXER_DEVICES.set(device, shared);
+      }
+      const { programs, deviceLost } = shared;
+
+      // Limits are read off the DEVICE, not the adapter: requestDevice grants at
+      // most what was asked for, and asking for the adapter maximum tells you
+      // nothing about whether the adapter offered more than the spec floor.
+      let workgroupStorage = device.limits.maxComputeWorkgroupStorageSize;
+      if (simulatedWorkgroupStorageLimit !== undefined) {
+        workgroupStorage = Math.min(
+          workgroupStorage,
+          simulatedWorkgroupStorageLimit,
+        );
+      }
+      const limits: GpuLexerLimits = {
+        maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
+        maxBufferSize: device.limits.maxBufferSize,
+        maxComputeWorkgroupsPerDimension:
+          device.limits.maxComputeWorkgroupsPerDimension,
+        maxComputeWorkgroupStorageSize: workgroupStorage,
+        maxComputeInvocationsPerWorkgroup:
+          device.limits.maxComputeInvocationsPerWorkgroup,
+        maxStorageBuffersPerShaderStage:
+          device.limits.maxStorageBuffersPerShaderStage,
+      };
+      if (limits.maxStorageBuffersPerShaderStage < STORAGE_BINDING_COUNT) {
+        throw new GpuLexerCapacityError(
+          "maxStorageBuffersPerShaderStage",
+          STORAGE_BINDING_COUNT,
+          limits.maxStorageBuffersPerShaderStage,
+          "The single bind group declares 2 read-only-storage and 5 storage buffers",
+        );
+      }
+      if (limits.maxComputeInvocationsPerWorkgroup < PASS_Z_WORKGROUP) {
+        throw new GpuLexerCapacityError(
+          "maxComputeInvocationsPerWorkgroup",
+          PASS_Z_WORKGROUP,
+          limits.maxComputeInvocationsPerWorkgroup,
+          `pass_z declares @workgroup_size(${PASS_Z_WORKGROUP})`,
+        );
+      }
+      const tablesBufferSize = Math.max(4, packed.words.byteLength);
+      if (tablesBufferSize > limits.maxStorageBufferBindingSize) {
+        throw new GpuLexerCapacityError(
+          "maxStorageBufferBindingSize",
+          tablesBufferSize,
+          limits.maxStorageBufferBindingSize,
+          `The grammar's packed lexer tables need a ${tablesBufferSize} B storage binding`,
+        );
+      }
+      if (tablesBufferSize > limits.maxBufferSize) {
+        throw new GpuLexerCapacityError(
+          "maxBufferSize",
+          tablesBufferSize,
+          limits.maxBufferSize,
+          `The grammar's packed lexer tables need a ${tablesBufferSize} B buffer`,
+        );
+      }
+      // Check device limits before compiling. Some drivers only report
+      // oversize workgroups when the first dispatch runs.
+      const chunkLog2 = chooseChunkLog2(workgroupStorage);
+      const chunkSize = 1 << chunkLog2;
+      const buildStart = performance.now();
+      const { source, usesStorageTables } = buildKernel(
+        packed,
+        chunkLog2,
+        workgroupStorage,
+        software,
+      );
+      const buildEnd = performance.now();
+      // The full source captures the alphabet layout, chunk size, table
+      // placement and segment shifts. Actual DFA words stay in each plan.
+      const cached = programs.get(source);
+      let pending = cached;
+      if (pending === undefined) {
+        pending = compileLexerPipelines(device, source, software);
+      }
+      if (options.runtime !== undefined) {
+        programs.delete(source);
+        if (programs.size >= options.runtime.maxCompiledPlans) {
+          const oldest = programs.keys().next();
+          if (!oldest.done) programs.delete(oldest.value);
+        }
+        programs.set(source, pending);
+      }
+      let compiled;
+      try {
+        compiled = await pending;
+      } catch (error) {
+        if (programs.get(source) === pending) programs.delete(source);
+        throw error;
+      }
+      const { pipelines, layout, shaderEnd } = compiled;
+      const pipelinesEnd = performance.now();
+      let createShaderModuleMs = 0;
+      let createPipelinesMs = 0;
+      if (cached === undefined) {
+        createShaderModuleMs = shaderEnd - buildEnd;
+        createPipelinesMs = pipelinesEnd - shaderEnd;
+      }
+
+      device.pushErrorScope("validation");
+      device.pushErrorScope("out-of-memory");
+      let tablesBuffer: GPUBuffer | null = null;
+      let mutableBuffers: MutableLexerBuffers | null = null;
+      let setupFailure: { readonly cause: unknown } | null = null;
+      let setupOomResult: Promise<GPUError | null>;
+      let setupValidationResult: Promise<GPUError | null>;
+      try {
+        tablesBuffer = device.createBuffer({
+          size: tablesBufferSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          label: "tables",
+        });
+        device.queue.writeBuffer(
+          tablesBuffer,
+          0,
+          packed.words.buffer as ArrayBuffer,
+          packed.words.byteOffset,
+          packed.words.byteLength,
+        );
+
+        mutableBuffers = createMutableLexerBuffers(device, wantsTimestamps);
+      } catch (cause) {
+        setupFailure = { cause };
+      } finally {
+        setupOomResult = device.popErrorScope();
+        setupValidationResult = device.popErrorScope();
+      }
+      const setupScopes = await collectLexerErrorScopes(
+        setupOomResult,
+        setupValidationResult,
+      );
+      if (
+        setupFailure !== null || setupScopes.failure !== null ||
+        setupScopes.oom !== null || setupScopes.validation !== null
+      ) {
+        if (tablesBuffer !== null) {
+          tablesBuffer.destroy();
+        }
+        if (mutableBuffers !== null) {
+          destroyMutableLexerBuffers(mutableBuffers);
+        }
+      }
+      if (setupFailure !== null) {
+        throw setupFailure.cause;
+      }
+      if (setupScopes.failure !== null) {
+        throw setupScopes.failure.cause;
+      }
+      if (setupScopes.oom !== null) {
+        throw new Error(`Setup allocation failed: ${setupScopes.oom.message}`);
+      }
+      if (setupScopes.validation !== null) {
+        throw new Error(
+          `Setup validation failed: ${setupScopes.validation.message}`,
+        );
+      }
+      expect(
+        tablesBuffer,
+        "Successful WebGPU setup must allocate lexer tables.",
+      );
+      expect(
+        mutableBuffers,
+        "Successful WebGPU setup must allocate worker buffers.",
+      );
+      const buffersEnd = performance.now();
+
+      const setupTimings: GpuSetupTimings = {
+        decodePlanMs: decodeEnd - decodeStart,
+        buildAlphabetMs: alphabetEnd - decodeEnd,
+        packTablesMs: packEnd - alphabetEnd,
+        requestAdapterMs: adapterEnd - adapterStart,
+        requestDeviceMs: deviceEnd - deviceStart,
+        buildKernelSourceMs: buildEnd - buildStart,
+        createShaderModuleMs,
+        createPipelinesMs,
+        createBuffersMs: buffersEnd - pipelinesEnd,
+        totalMs: buffersEnd - setupStart,
+      };
+
+      return new WebGpuLexer(
+        device,
+        plan,
+        alphabet,
+        packed,
+        { pipelines, layout, tablesBuffer, deviceLost, users: 1 },
+        mutableBuffers.paramsBuffer,
+        mutableBuffers.querySet,
+        mutableBuffers.resolveBuffer,
+        limits,
+        chunkSize,
+        setupTimings,
+        ownsDevice,
+        usesStorageTables,
+        options.runtime,
+      );
     } catch (error) {
-      if (programs.get(source) === pending) programs.delete(source);
       if (ownsDevice) device.destroy();
       throw error;
     }
-    const { pipelines, layout, shaderEnd } = compiled;
-    const pipelinesEnd = performance.now();
-    let createShaderModuleMs = 0;
-    let createPipelinesMs = 0;
-    if (cached === undefined) {
-      createShaderModuleMs = shaderEnd - buildEnd;
-      createPipelinesMs = pipelinesEnd - shaderEnd;
-    }
-
-    device.pushErrorScope("validation");
-    device.pushErrorScope("out-of-memory");
-    let tablesBuffer: GPUBuffer | null = null;
-    let mutableBuffers: MutableLexerBuffers | null = null;
-    let setupFailure: { readonly cause: unknown } | null = null;
-    let setupOomResult: Promise<GPUError | null>;
-    let setupValidationResult: Promise<GPUError | null>;
-    try {
-      tablesBuffer = device.createBuffer({
-        size: tablesBufferSize,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        label: "tables",
-      });
-      device.queue.writeBuffer(
-        tablesBuffer,
-        0,
-        packed.words.buffer as ArrayBuffer,
-        packed.words.byteOffset,
-        packed.words.byteLength,
-      );
-
-      mutableBuffers = createMutableLexerBuffers(device, wantsTimestamps);
-    } catch (cause) {
-      setupFailure = { cause };
-    } finally {
-      setupOomResult = device.popErrorScope();
-      setupValidationResult = device.popErrorScope();
-    }
-    const setupScopes = await collectLexerErrorScopes(
-      setupOomResult,
-      setupValidationResult,
-    );
-    if (
-      setupFailure !== null || setupScopes.failure !== null ||
-      setupScopes.oom !== null || setupScopes.validation !== null
-    ) {
-      if (tablesBuffer !== null) {
-        tablesBuffer.destroy();
-      }
-      if (mutableBuffers !== null) {
-        destroyMutableLexerBuffers(mutableBuffers);
-      }
-      if (ownsDevice) {
-        device.destroy();
-      }
-    }
-    if (setupFailure !== null) {
-      throw setupFailure.cause;
-    }
-    if (setupScopes.failure !== null) {
-      throw setupScopes.failure.cause;
-    }
-    if (setupScopes.oom !== null) {
-      throw new Error(`Setup allocation failed: ${setupScopes.oom.message}`);
-    }
-    if (setupScopes.validation !== null) {
-      throw new Error(
-        `Setup validation failed: ${setupScopes.validation.message}`,
-      );
-    }
-    expect(tablesBuffer, "Successful WebGPU setup must allocate lexer tables.");
-    expect(
-      mutableBuffers,
-      "Successful WebGPU setup must allocate worker buffers.",
-    );
-    const buffersEnd = performance.now();
-
-    const setupTimings: GpuSetupTimings = {
-      decodePlanMs: decodeEnd - decodeStart,
-      buildAlphabetMs: alphabetEnd - decodeEnd,
-      packTablesMs: packEnd - alphabetEnd,
-      requestAdapterMs: adapterEnd - adapterStart,
-      requestDeviceMs: deviceEnd - deviceStart,
-      buildKernelSourceMs: buildEnd - buildStart,
-      createShaderModuleMs,
-      createPipelinesMs,
-      createBuffersMs: buffersEnd - pipelinesEnd,
-      totalMs: buffersEnd - setupStart,
-    };
-
-    return new WebGpuLexer(
-      device,
-      plan,
-      alphabet,
-      packed,
-      { pipelines, layout, tablesBuffer, deviceLost, users: 1 },
-      mutableBuffers.paramsBuffer,
-      mutableBuffers.querySet,
-      mutableBuffers.resolveBuffer,
-      limits,
-      chunkSize,
-      setupTimings,
-      ownsDevice,
-      usesStorageTables,
-      options.runtime,
-    );
   }
 
   /**
@@ -1025,8 +990,6 @@ export class WebGpuLexer {
       (this.limits.maxBufferSize - STAGING_RECORDS_OFFSET) /
         (COMPACT_RECORD_BYTES * recordsPerUnit),
     );
-    const byChunkDispatch = this.limits.maxComputeWorkgroupsPerDimension *
-      SCAN_WORKGROUP * this.chunkSize;
     // `aux` carries the per-segment summaries: numSeg * stateCount * 3 u32, i.e.
     // stateCount * 12 / SEG_SIZE bytes per input unit. Far from the first wall
     // at any realistic state count, but it is a real function of n.
@@ -1041,7 +1004,6 @@ export class WebGpuLexer {
         byPositionArrays,
         byRecords,
         byStaging,
-        byChunkDispatch,
         bySegSummary,
       ),
     );
@@ -1093,18 +1055,12 @@ export class WebGpuLexer {
         );
       }
     }
-    // pass_x/pass_z/pass_b/pass_d/pass_f are grid-strided and clamped by the
-    // caller, so only pass_e1 can actually exceed the limit. It is one workgroup
-    // per 256 chunks, so it only binds on inputs far past the storage-binding
-    // wall. The clamped grids are still checked: a clamping bug would otherwise
-    // surface as a dropped command buffer rather than an error.
+    // All grids are clamped and strided. Catch a bad grid before submission.
     const perDimension = this.limits.maxComputeWorkgroupsPerDimension;
     const grids: readonly [string, number][] = [
       ["pass_x", workgroups.passX],
       ["pass_z", workgroups.passZ],
-      ["pass_b", workgroups.passB],
-      ["pass_d/pass_f", workgroups.passDf],
-      ["pass_e1", workgroups.passE1],
+      ["pass_b/pass_f", workgroups.passB],
     ];
     for (const [name, workgroups] of grids) {
       if (workgroups > perDimension) {
@@ -1276,9 +1232,7 @@ export class WebGpuLexer {
     if (readback) totalStart = performance.now();
     const n = units.length;
     const numChunks = Math.ceil(n / this.chunkSize);
-    const numBlocks = Math.ceil(numChunks / SCAN_WORKGROUP);
     const numChunksAlloc = Math.max(1, numChunks);
-    const numBlocksAlloc = Math.max(1, numBlocks);
     // pass_x segments are independent of pass_b chunks. Small inputs shorten
     // the sweep while keeping at most 512 segments for the serial suffix scan.
     const segmentLog2 = chooseSegmentLog2(n);
@@ -1293,12 +1247,11 @@ export class WebGpuLexer {
 
     const srcBytes = Math.max(4, Math.ceil(n / 2) * 4);
     const posBytes = Math.max(4, n * 4);
-    // aux layout: header | entry[numChunks] | counts[numChunks] |
-    //             blockSums[numBlocks] | blockOffsets[numBlocks] |
+    // aux layout: header | entry[numChunks] | offsets[numChunks] |
     //             segSummaries[numSeg * stateCount * 3]
     // The segment summaries live here rather than in a buffer of their own so
     // the bind group stays at STORAGE_BINDING_COUNT bindings.
-    const segSumOff = AUX_HEADER_U32 + 2 * numChunksAlloc + 2 * numBlocksAlloc;
+    const segSumOff = AUX_HEADER_U32 + 2 * numChunksAlloc;
     const auxU32 = segSumOff +
       numSegAlloc * this.plan.stateCount * SEG_SUMMARY_U32_PER_STATE;
     const compactRecordBytes = capacityRecords * COMPACT_RECORD_BYTES;
@@ -1318,15 +1271,11 @@ export class WebGpuLexer {
       Math.max(1, Math.ceil(n / PASS_Z_WORKGROUP)),
     );
     const passBWorkgroups = Math.min(perDimension, numChunksAlloc);
-    const passDfWorkgroups = passBWorkgroups;
-    const passE1Workgroups = numBlocksAlloc;
 
     const workgroups = {
       passX: passXWorkgroups,
       passZ: passZWorkgroups,
       passB: passBWorkgroups,
-      passDf: passDfWorkgroups,
-      passE1: passE1Workgroups,
       single: 1,
     };
     this.#checkLimits(
@@ -1345,18 +1294,15 @@ export class WebGpuLexer {
     const params = this.#paramsScratch;
     params[0] = n;
     params[1] = numChunks;
-    params[2] = numBlocks;
-    params[3] = capacityRecords;
-    params[4] = AUX_HEADER_U32;
-    params[5] = AUX_HEADER_U32 + numChunksAlloc;
-    params[6] = AUX_HEADER_U32 + 2 * numChunksAlloc;
-    params[7] = numSeg;
-    params[8] = segSumOff;
-    params[9] = passXWorkgroups;
-    params[10] = passZWorkgroups * PASS_Z_WORKGROUP;
-    params[11] = passBWorkgroups;
-    params[12] = passDfWorkgroups;
-    params[13] = segmentLog2;
+    params[2] = capacityRecords;
+    params[3] = AUX_HEADER_U32;
+    params[4] = AUX_HEADER_U32 + numChunksAlloc;
+    params[5] = numSeg;
+    params[6] = segSumOff;
+    params[7] = passXWorkgroups;
+    params[8] = passZWorkgroups * PASS_Z_WORKGROUP;
+    params[9] = passBWorkgroups;
+    params[10] = segmentLog2;
     const pipelines = this.#kernel.pipelines[segmentLog2 - MIN_SEG_LOG2];
     expect(
       pipelines?.length === STAGES.length,

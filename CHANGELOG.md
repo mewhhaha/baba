@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Run six WebGPU lexer dispatches. Share work across DFA transitions with the
+  same destination and compute token counts alongside chunk exits. Per-stage
+  timings now include counting in `pass_b_double` and `pass_c_entries`. The
+  separate `pass_d_counts`, `pass_e1_blockscan` and `pass_e2_blockoffsets`
+  timings are retired. Software adapters avoid staging whole chunks in shared
+  memory.
 - Emit wrapper nodes in tree order and allow recursive calls to the root on
   WebGPU. Keep the final syntax token's incoming state in long-region errors.
   The CPU now uses the same candidate starts as the GPU. Diagnostics skip

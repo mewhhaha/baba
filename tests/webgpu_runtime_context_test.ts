@@ -99,7 +99,7 @@ Deno.test("WebGPU lexer shares only matching pipelines per device and retries fa
     WebGpuLexer.create(second, { runtime }),
   ]);
   assertEquals(shaders, 2);
-  assertEquals(pipelines, 9);
+  assertEquals(pipelines, 6);
   assertEquals(buffers, 4);
   assert(left.packed.words.join() !== right.packed.words.join());
   assertEquals(right.setupTimings.createShaderModuleMs, 0);

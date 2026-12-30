@@ -40,8 +40,8 @@ import {
 } from "../src/runtime/webgpu/alphabet.ts";
 import {
   chooseSegmentLog2,
+  packTables,
   passXWorkgroup,
-  SCAN_WORKGROUP,
   SEG_SIZE,
 } from "../src/runtime/webgpu/kernel_wgsl.ts";
 
@@ -678,7 +678,7 @@ Deno.test({
 
 Deno.test({
   name:
-    "WebGPU lexer preserves full chunks and skipped chunks across prefix-scan blocks",
+    "WebGPU lexer preserves full chunks and skipped chunks across entry windows",
   ignore: noWebGpu,
   fn: async () => {
     const { plan, wasm } = compileArtifacts(PARITY_GRAMMAR);
@@ -689,8 +689,14 @@ Deno.test({
         simulateWorkgroupStorageLimit,
       });
       try {
-        const blockUnits = gpu.chunkSize * SCAN_WORKGROUP;
+        const blockUnits = gpu.chunkSize * 256;
+        // The largest offsets in a jump word hold a local start for
+        // recovering the full end. Exercise both sides in a nonzero chunk.
+        const far = 65536 - gpu.chunkSize;
         const sources = [
+          ...[far - 1, far, far + 1, 131073].map((jump) =>
+            "@".repeat(gpu.chunkSize + 73) + "a".repeat(jump - 73) + "$"
+          ),
           "@".repeat(blockUnits + gpu.chunkSize + 3),
           `${"@".repeat(blockUnits - 2)}${"a".repeat(gpu.chunkSize * 2 + 4)}@`,
         ];
@@ -704,7 +710,7 @@ Deno.test({
           assertEquals(
             recordDifference(expected, actual.records),
             null,
-            `scan-block boundary at chunkSize=${gpu.chunkSize}`,
+            `entry-window boundary at chunkSize=${gpu.chunkSize}`,
           );
         }
       } finally {
@@ -727,6 +733,10 @@ Deno.test({
       const squeezed = await gpu.lex(units, { capacityRecords: 4 });
       assertEquals(squeezed.overflow, true);
       assertEquals(squeezed.tokenCount, full);
+      assertEquals(
+        recordDifference(cpu.lex(units).records.slice(0, 16), squeezed.records),
+        null,
+      );
       // The instance must still be usable after a reported overflow.
       const after = await gpu.lex(units);
       assertEquals(after.overflow, false);
@@ -925,6 +935,37 @@ Deno.test("WebGPU lexer plan decoding builds a dense alphabet that agrees with p
     0,
     `dense/sparse disagreement: ${JSON.stringify(verification.firstMismatch)}`,
   );
+});
+
+Deno.test("WebGPU lexer schedules each reachable target once per class", () => {
+  const wide = Array.from(
+    { length: 260 },
+    (_, i) => String.fromCodePoint(0x410 + i),
+  ).join("");
+  for (const grammar of [PARITY_GRAMMAR, `module = "${wide}"* ;`]) {
+    const { plan } = compileArtifacts(grammar);
+    const dfa = decodeLexerPlanTables(plan);
+    const alphabet = buildAlphabetTables(dfa);
+    const packed = packTables(dfa, alphabet);
+    assertEquals(packed.densePacking === 2, grammar !== PARITY_GRAMMAR);
+    const { words, denseOffset, denseWords, classCount } = packed;
+    const offsets = denseOffset + denseWords;
+    for (let c = 0; c < classCount; c++) {
+      const expected = new Set([
+        alphabet.dense[dfa.startState * classCount + c],
+      ]);
+      for (let i = c; i < alphabet.dense.length; i += classCount) {
+        if (alphabet.dense[i] >= 0) expected.add(alphabet.dense[i]);
+      }
+      let at = denseOffset + words[offsets + c];
+      for (const t of expected) {
+        let pair = 0;
+        if (t >= 0) pair = (t + 1) | ((dfa.acceptSpecByState[t] + 1) << 16);
+        assertEquals(words[at++], pair);
+      }
+      assertEquals(at, denseOffset + words[offsets + c + 1]);
+    }
+  }
 });
 
 Deno.test("WebGPU lexer plan decoding reports guard-carrying grammars instead of collapsing them", () => {

@@ -2,7 +2,7 @@ import { generate } from "../src/mod.ts";
 import { buildAlphabetTables } from "../src/runtime/webgpu/alphabet.ts";
 import { buildIslandExecutorWgsl } from "../src/runtime/webgpu/island_executor.ts";
 import {
-  buildKernelSource,
+  buildKernel,
   chooseChunkLog2,
   packTables,
 } from "../src/runtime/webgpu/kernel_wgsl.ts";
@@ -17,8 +17,8 @@ const tables = decodeLexerPlanTables(plan.content);
 const packed = packTables(tables, buildAlphabetTables(tables));
 const chunkLog2 = chooseChunkLog2(16384);
 const shaders = {
-  lexer: buildKernelSource(packed, chunkLog2, 16384, false),
-  softwareLexer: buildKernelSource(packed, chunkLog2, 16384, true),
+  lexer: buildKernel(packed, chunkLog2, 16384, false).source,
+  softwareLexer: buildKernel(packed, chunkLog2, 16384, true).source,
   islands: buildIslandExecutorWgsl(),
 };
 

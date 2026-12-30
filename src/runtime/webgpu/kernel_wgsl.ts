@@ -25,29 +25,23 @@
  * is ~2.5 code units on ordinary source but O(n) on input that is one huge
  * token, making the whole pass O(n^2). That is what PASS X/Y/Z exist to avoid.
  *
- *   PASS X  one workgroup per SEG_SIZE-unit segment, one thread per DFA state.
+ *   PASS X  one workgroup per segment, one update per distinct DFA target.
  *           Sweeps the segment BACKWARD maintaining, for every entry state q,
  *             E_p[q] = (exitState, lastAccept) of the run that enters position p
  *                      in state q and stops at the segment end (or at death).
- *           Emits E_p[0] for every p, and the segment element M_k = E_segStart.
- *           Cost is n*S transitions and does not depend on token length.
+ *           Emits E_p[start] at every p and the element M_k = E_segStart.
+ *           Cost is at most n*S transitions and does not depend on token length.
  *   PASS Y  suffix scan over the segment elements: F_k = M_k . F_{k+1}, in place.
- *   PASS Z  one thread per offset: next(p) = compose(E_p[0], F_{k+1}), plus the
+ *   PASS Z  one thread per offset: next(p) = compose(E_p[start], F_{k+1}), plus the
  *           packed (specIndex, acceptingState) record. Restores `next` as a
  *           function of position alone, which is what PASS B needs.
- *   PASS B  one workgroup per chunk (grid-strided): guarded pointer-doubling in
- *           shared memory to get exit(p) = first orbit position >= chunkEnd, for
- *           every p. log2(chunkSize) rounds, entirely in LDS.
- *   PASS C  one workgroup prefetches short entry windows for blocks of chunks;
- *           one thread applies the exact entry recurrence, using global loads
- *           when an entry lies outside its prefetched window.
- *   PASS D  one workgroup per chunk: cache next in LDS, then count the orbit.
- *   PASS E  two-level exclusive prefix sum over the per-chunk counts.
- *   PASS F  one workgroup per chunk: cache next in LDS, collect orbit starts,
- *           then emit the compact pairs in parallel at the scanned offset.
+ *   PASS B  compute each chunk exit and the number of tokens on the way.
+ *   PASS C  one workgroup follows the entries and sums their counts to find
+ *           each chunk's output offset, the total count and overflow.
+ *   PASS F  one workgroup per chunk emits the compact pairs in orbit order.
  *           The host reconstructs each start from the previous token's end.
  *
- * All nine stages are dispatches inside a single command encoder, so the whole
+ * All six stages run inside a single command encoder, so the whole
  * lex is ONE queue.submit() and ONE mapAsync(). No CPU is in the loop.
  *
  * ## Why PASS X composes and a capped forward scan does not
@@ -72,11 +66,8 @@
  * LDS array in PASS B. PASS X materializes the same information at *segment*
  * granularity instead, which is `(n/SEG_SIZE)*S` and fits.
  *
- * The redundant work that remains is bounded and cheap: PASS Z computes next(p)
- * at every offset including the ones that are not token starts, and PASS D/F
- * walk the orbit twice. That is a constant factor, not an asymptotic cost, and
- * it buys exactness - the emitted records are `lex_all`'s records, including
- * backtracking, error tokens and surrogate widths.
+ * Computing next even at offsets that are not token starts buys exactness,
+ * including backtracking, error tokens and surrogate widths.
  */
 
 import type { AlphabetTables } from "./alphabet.ts";
@@ -92,11 +83,10 @@ export const PREFERRED_CHUNK_LOG2 = 12;
 export const MIN_CHUNK_LOG2 = 8;
 export const PASS_B_WORKGROUP = 256;
 export const PASS_Z_WORKGROUP = 256;
-export const SCAN_WORKGROUP = 256;
 /**
  * Maximum preferred segment size for `pass_x`, as a power of two. Small inputs
  * use shorter segments chosen by `chooseSegmentLog2`. Deliberately not tied to the
- * chunk size: unlike `pass_b`, `pass_x` keeps only four rotating state columns
+ * chunk size: unlike `pass_b`, `pass_x` keeps only three rotating state columns
  * in workgroup storage, so its LDS footprint does not depend on this at all and
  * a floor device does not have to shrink it.
  *
@@ -146,12 +136,7 @@ export function passBWorkgroupBytes(chunkLog2: number): number {
   return 2 * (1 << chunkLog2) * 4;
 }
 
-/**
- * Threads per `pass_x` / `pass_y` workgroup: one per DFA state, rounded up to a
- * whole 32-lane group and capped at `MAX_WORKGROUP_INVOCATIONS`. Above the cap
- * each thread carries `passXStatesPerThread` states instead, so a large DFA
- * costs more time rather than becoming unsupported.
- */
+/** Round the largest row to whole 32-lane groups. Larger rows use striding. */
 export function passXWorkgroup(stateCount: number): number {
   if (stateCount <= 0) {
     throw new Error(
@@ -172,22 +157,6 @@ export function densePackingForStates(stateCount: number): 2 | 4 {
   return 2;
 }
 
-export function packedDenseWordCount(
-  stateCount: number,
-  classCount: number,
-): number {
-  const packing = densePackingForStates(stateCount);
-  return Math.ceil(stateCount / packing) * classCount;
-}
-
-export function passXTileSize(stateCount: number): number {
-  const wg = passXWorkgroup(stateCount);
-  if (wg > 128) {
-    return 128;
-  }
-  return wg;
-}
-
 export function passXAsciiWords(classCount: number): number {
   if (classCount <= 255) {
     return 32;
@@ -195,34 +164,38 @@ export function passXAsciiWords(classCount: number): number {
   return 128;
 }
 
-export function passXAcceptWords(stateCount: number): number {
-  return Math.ceil(stateCount / 2);
-}
-
-/**
- * Workgroup storage `pass_x` needs: the packed DFA tables, three rotating
- * columns of vec2<u32> per state, one classified source tile, and two coalesced
- * output tile buffers. Independent of `SEG_SIZE`.
- */
-export function passXWorkgroupBytes(
-  stateCount: number,
-  classCount: number,
-): number {
-  const denseWords = packedDenseWordCount(stateCount, classCount);
-  const tableWords = passXAsciiWords(classCount) +
-    passXAcceptWords(stateCount) + denseWords;
-  const tileWords = 3 * passXTileSize(stateCount);
-  return (tableWords + 6 * stateCount + tileWords) * 4;
-}
-
-/** Workgroup storage for pass_x when the dense table stays in device storage. */
-export function passXStorageWorkgroupBytes(
-  stateCount: number,
-  classCount = 256,
-): number {
-  const tableWords = passXAsciiWords(classCount) + passXAcceptWords(stateCount);
-  const tileWords = 3 * passXTileSize(stateCount);
-  return (tableWords + 6 * stateCount + tileWords) * 4;
+// The sweep only needs lanes for the largest set of distinct targets.
+// Software adapters also avoid staging the transition table in shared memory.
+function sweepLayout(
+  packed: PackedTables,
+  limit: number,
+  software: boolean,
+) {
+  const base = packed.denseOffset + packed.denseWords;
+  let largest = 0;
+  for (let c = 0; c < packed.classCount; c++) {
+    largest = Math.max(
+      largest,
+      packed.words[base + c + 1] - packed.words[base + c],
+    );
+  }
+  let lanes = passXWorkgroup(largest);
+  // SwiftShader runs four lanes together. Empty lanes still pay for barriers.
+  if (software) lanes = 4;
+  const tileSize = Math.min(128, lanes);
+  // Three rotating vec2 columns plus one classification and two output tiles.
+  const scratch = (6 * packed.stateCount + 3 * tileSize) * 4;
+  const minimum = scratch + passXAsciiWords(packed.classCount) * 4;
+  if (minimum > limit) {
+    throw new Error(
+      `pass_x needs ${minimum} B of workgroup storage even with the DFA in device storage; this device reports maxComputeWorkgroupStorageSize=${limit} B.`,
+    );
+  }
+  return {
+    lanes,
+    tileSize,
+    storage: software || scratch + packed.workgroupTableBytes > limit,
+  };
 }
 
 /** Workgroup storage `pass_y` needs: three u32 per state. */
@@ -312,51 +285,45 @@ export function packTables(
   const densePacking = densePackingForStates(plan.stateCount);
   const denseRowWords = Math.ceil(plan.stateCount / densePacking);
   const denseWords = denseRowWords * alphabet.classCount;
-  const rangesOffset = denseOffset + denseWords;
+  // Append class offsets and (target + 1, spec + 1) pairs to the dense
+  // rows. The first pair always describes the DFA start, even for a miss.
+  const rows = new Array<number>(alphabet.classCount + 1);
+  const seen = new Int32Array(plan.stateCount);
+  for (let c = 0; c < alphabet.classCount; c++) {
+    const first = rows.length;
+    rows[c] = denseWords + first;
+    rows.push(0);
+    const initial = alphabet.dense[plan.startState * alphabet.classCount + c];
+    for (let i = c; i < alphabet.dense.length; i += alphabet.classCount) {
+      const t = alphabet.dense[i];
+      if (t < 0 || seen[t] === c + 1) continue;
+      seen[t] = c + 1;
+      const pair = (t + 1) | ((plan.acceptSpecByState[t] + 1) << 16);
+      if (t === initial) rows[first] = pair;
+      else rows.push(pair);
+    }
+  }
+  rows[alphabet.classCount] = denseWords + rows.length;
+  const rangesOffset = denseOffset + denseWords + rows.length;
   const rangeCount = alphabet.aboveAsciiRanges.length;
-
   const words = new Int32Array(rangesOffset + rangeCount * 3);
   words.set(alphabet.asciiClass, asciiOffset);
   words.set(plan.acceptSpecByState, acceptOffset);
-  if (densePacking === 4) {
-    for (let classId = 0; classId < alphabet.classCount; classId += 1) {
-      const rowBase = denseOffset + classId * denseRowWords;
-      for (let word = 0; word < denseRowWords; word += 1) {
-        let packed = 0;
-        for (let lane = 0; lane < 4; lane += 1) {
-          const state = word * 4 + lane;
-          let cell = 0xff;
-          if (state < plan.stateCount) {
-            const target =
-              alphabet.dense[state * alphabet.classCount + classId];
-            if (target >= 0) {
-              cell = target;
-            }
-          }
-          packed |= cell << (lane * 8);
+  words.set(rows, denseOffset + denseWords);
+  const bits = 32 / densePacking;
+  const mask = (1 << bits) - 1;
+  for (let c = 0; c < alphabet.classCount; c++) {
+    let output = denseOffset + c * denseRowWords;
+    for (let q = 0; q < plan.stateCount; q += densePacking) {
+      let word = 0;
+      for (let lane = 0; lane < densePacking; lane++) {
+        let t = -1;
+        if (q + lane < plan.stateCount) {
+          t = alphabet.dense[(q + lane) * alphabet.classCount + c];
         }
-        words[rowBase + word] = packed | 0;
+        word |= (t & mask) << (lane * bits);
       }
-    }
-  } else {
-    for (let classId = 0; classId < alphabet.classCount; classId += 1) {
-      const rowBase = denseOffset + classId * denseRowWords;
-      for (let word = 0; word < denseRowWords; word += 1) {
-        let packed = 0;
-        for (let lane = 0; lane < 2; lane += 1) {
-          const state = word * 2 + lane;
-          let cell = 0xffff;
-          if (state < plan.stateCount) {
-            const target =
-              alphabet.dense[state * alphabet.classCount + classId];
-            if (target >= 0) {
-              cell = target;
-            }
-          }
-          packed |= cell << (lane * 16);
-        }
-        words[rowBase + word] = packed | 0;
-      }
+      words[output++] = word;
     }
   }
   for (let index = 0; index < rangeCount; index += 1) {
@@ -368,7 +335,7 @@ export function packTables(
 
   const workgroupTableBytes = (
     passXAsciiWords(alphabet.classCount) +
-    passXAcceptWords(plan.stateCount) +
+    rows.length +
     denseWords
   ) * 4;
   return {
@@ -388,15 +355,14 @@ export function packTables(
   };
 }
 
-export function buildKernelSource(
+export function buildKernel(
   packed: PackedTables,
   chunkLog2: number,
   maxComputeWorkgroupStorageSize: number,
-  uniformSegments: boolean,
-): string {
+  software: boolean,
+) {
   let segmentShift = "SEG_LOG2";
-  if (uniformSegments) segmentShift = "params.segmentLog2";
-  const denseLength = packed.stateCount * packed.classCount;
+  if (software) segmentShift = "params.segmentLog2";
   const CHUNK_SIZE = 1 << chunkLog2;
   if (SEG_SIZE > MAX_SEG_SIZE) {
     throw new Error(
@@ -404,38 +370,13 @@ export function buildKernelSource(
         `so SEG_SIZE must be at most ${MAX_SEG_SIZE}; it is ${SEG_SIZE}.`,
     );
   }
-  // PASS X keeps the whole DFA + classifier in workgroup shared memory plus four
-  // rotating state columns and one classification tile. PASS B needs
-  // 2 * CHUNK_SIZE u32. Each entry point's
-  // requirement is checked against the device limit that was actually requested,
-  // not against a constant chosen on one adapter.
-  const passXBytes = passXWorkgroupBytes(packed.stateCount, packed.classCount);
-  const storagePassXBytes = passXStorageWorkgroupBytes(
-    packed.stateCount,
-    packed.classCount,
+  const { lanes: passXWg, tileSize, storage: useStorageTable } = sweepLayout(
+    packed,
+    maxComputeWorkgroupStorageSize,
+    software,
   );
-  const useStorageTable = passXBytes > maxComputeWorkgroupStorageSize;
-  const tileSize = passXTileSize(packed.stateCount);
+  const passYWg = passXWorkgroup(packed.stateCount);
   const asciiPacked = packed.classCount <= 255;
-  const acceptWords = passXAcceptWords(packed.stateCount);
-  if (
-    useStorageTable &&
-    storagePassXBytes > maxComputeWorkgroupStorageSize
-  ) {
-    throw new Error(
-      `pass_x needs ${passXBytes} B of workgroup storage: the DFA tables ` +
-        `(${
-          passXAsciiWords(packed.classCount)
-        } + acceptWords ${acceptWords} + dense ${denseLength} i32) ` +
-        `plus three rotating columns of vec2<u32> per state (${
-          6 * packed.stateCount * 4
-        } B) and a classification tile (${
-          tileSize * 4
-        } B); this device reports maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B. ` +
-        `The storage-buffer fallback needs ${storagePassXBytes} B, ` +
-        `but this device reports maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B.`,
-    );
-  }
   const passYBytes = passYWorkgroupBytes(packed.stateCount);
   if (passYBytes > maxComputeWorkgroupStorageSize) {
     throw new Error(
@@ -450,61 +391,15 @@ export function buildKernelSource(
         `this device reports maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B.`,
     );
   }
-  const scanBytes = SCAN_WORKGROUP * 4;
-  if (scanBytes > maxComputeWorkgroupStorageSize) {
-    throw new Error(
-      `pass_e1 needs ${scanBytes} B of workgroup storage; this device reports ` +
-        `maxComputeWorkgroupStorageSize=${maxComputeWorkgroupStorageSize} B.`,
-    );
-  }
-
-  const passXWg = passXWorkgroup(packed.stateCount);
-  // States each `pass_x` thread carries. 1 for every DFA with at most
-  // MAX_WORKGROUP_INVOCATIONS states.
-  const statesPerThread = Math.ceil(packed.stateCount / passXWg);
+  const statesPerThread = Math.ceil(packed.stateCount / passYWg);
   const stateSlots: number[] = [];
   for (let slot = 0; slot < statesPerThread; slot += 1) {
     stateSlots.push(slot);
   }
 
-  // The per-state carry is emitted as one unrolled block per slot with a literal
-  // index, rather than as a `for` loop over an `array<u32, N>`. Measured on
-  // wgpu/NVIDIA at 16 MiB of randomized funcfuck source: the loop-over-array
-  // form runs pass_x in 10.67 ms and this form in 8.10 ms, because a
-  // dynamically indexed private array does not get promoted to registers.
-  // statesPerThread is 1 for every DFA with at most 256 states.
-  const passXCompute = stateSlots.map((slot) =>
-    `      {
-        let q = li + ${slot}u * PASS_X_WG;
-        w0_${slot} = DEAD;
-        w1_${slot} = 0u;
-        if (q < STATE_COUNT) {
-          let nextState = dense_transition(cls, q);
-          if (nextState >= 0) {
-            let t = u32(nextState);
-            let nw = col[readSlot * STATE_COUNT + t];
-            if ((nw.y >> 16u) != 0u) {
-              // A later accept exists in the suffix, and the later one wins.
-              w0_${slot} = nw.x;
-              w1_${slot} = nw.y;
-            } else {
-              let sp1 = (wgAccept[t >> 1u] >> ((t & 1u) * 16u)) & 0xFFFFu;
-              if (sp1 != 0u) {
-                w0_${slot} = (nw.x & 0xFFFFu) | ((t + 1u) << 16u);
-                w1_${slot} = (np - nominal) | (sp1 << 16u);
-              } else {
-                w0_${slot} = nw.x & 0xFFFFu;
-                w1_${slot} = 0u;
-              }
-            }
-          }
-        }
-      }`
-  ).join("\n");
-
   const passYCompute = stateSlots.map((slot) =>
     `      {
-        let q = li + ${slot}u * PASS_X_WG;
+        let q = li + ${slot}u * PASS_Y_WG;
         r0_${slot} = 0u;
         r1_${slot} = 0u;
         r2_${slot} = 0u;
@@ -535,7 +430,7 @@ export function buildKernelSource(
 
   const passYStore = stateSlots.map((slot) =>
     `      {
-        let q = li + ${slot}u * PASS_X_WG;
+        let q = li + ${slot}u * PASS_Y_WG;
         if (q < STATE_COUNT) {
           fExit[q] = r0_${slot};
           fPos[q] = r1_${slot};
@@ -544,22 +439,6 @@ export function buildKernelSource(
           aux[o] = r0_${slot};
           aux[o + 1u] = r1_${slot};
           aux[o + 2u] = r2_${slot};
-        }
-      }`
-  ).join("\n");
-
-  const passXStore = stateSlots.map((slot) =>
-    `      {
-        let q = li + ${slot}u * PASS_X_WG;
-        if (q < STATE_COUNT) {
-          col[writeSlot * STATE_COUNT + q] = vec2<u32>(w0_${slot}, w1_${slot});
-          if (q == START_STATE) {
-            // Buffer in workgroup memory so the tile flushes coalesced once
-            // per tile instead of issuing single-lane global writes inside the
-            // barrier loop.
-            tileOut0[p - tileBase] = w0_${slot};
-            tileOut1[p - tileBase] = w1_${slot};
-          }
         }
       }`
   ).join("\n");
@@ -586,52 +465,26 @@ export function buildKernelSource(
 
   let wgDenseDecl = "";
   let wgDenseLoad = "";
+  let readTable = "return bitcast<u32>(tables[TBL_DENSE + i]);";
   if (!useStorageTable) {
-    wgDenseDecl =
-      `// Dense transition table, TRANSPOSED and bit-packed as [class][state]:\n` +
-      `// pass_x reads it with one thread per state, bank-conflict free.\n` +
-      `var<workgroup> wgDense: array<u32, ${packed.denseWords}>;`;
+    const length = packed.rangesOffset - packed.denseOffset;
+    wgDenseDecl = `var<workgroup> wgDense: array<u32, ${length}>;`;
     wgDenseLoad =
-      `  for (var i = li; i < DENSE_WORDS; i += PASS_X_WG) { wgDense[i] = bitcast<u32>(tables[TBL_DENSE + i]); }`;
+      `  for (var i = li; i < ${length}u; i += PASS_X_WG) { wgDense[i] = bitcast<u32>(tables[TBL_DENSE + i]); }`;
+    readTable = "return wgDense[i];";
   }
-  let denseTransitionBody: string;
-  if (packed.densePacking === 4) {
-    let loadWord =
-      `  let word = wgDense[cls * DENSE_ROW_WORDS + (state >> 2u)];`;
-    if (useStorageTable) {
-      loadWord =
-        `  let word = bitcast<u32>(tables[TBL_DENSE + cls * DENSE_ROW_WORDS + (state >> 2u)]);`;
-    }
-    denseTransitionBody = `${loadWord}\n` +
-      `  let v = (word >> ((state & 3u) * 8u)) & 0xFFu;\n` +
-      `  if (v == 0xFFu) { return -1; }\n` +
-      `  return i32(v);`;
-  } else {
-    let loadWord =
-      `  let word = wgDense[cls * DENSE_ROW_WORDS + (state >> 1u)];`;
-    if (useStorageTable) {
-      loadWord =
-        `  let word = bitcast<u32>(tables[TBL_DENSE + cls * DENSE_ROW_WORDS + (state >> 1u)]);`;
-    }
-    denseTransitionBody = `${loadWord}\n` +
-      `  let v = (word >> ((state & 1u) * 16u)) & 0xFFFFu;\n` +
-      `  if (v == 0xFFFFu) { return -1; }\n` +
-      `  return i32(v);`;
-  }
-
-  return `
+  const bits = 32 / packed.densePacking;
+  const sweep = `
 // ---------------------------------------------------------------------------
 // Generated for stateCount=${packed.stateCount} classCount=${packed.classCount}
 // ---------------------------------------------------------------------------
 
 const STATE_COUNT: u32 = ${packed.stateCount}u;
-const START_STATE: u32 = ${packed.startState}u;
 const CLASS_COUNT: u32 = ${packed.classCount}u;
 const DENSE_ROW_WORDS: u32 = ${packed.denseRowWords}u;
 const DENSE_WORDS: u32 = ${packed.denseWords}u;
 const RANGE_COUNT: i32 = ${packed.rangeCount};
 const TBL_ASCII: u32 = ${packed.asciiOffset}u;
-const TBL_ACCEPT: u32 = ${packed.acceptOffset}u;
 const TBL_DENSE: u32 = ${packed.denseOffset}u;
 const TBL_RANGES: u32 = ${packed.rangesOffset}u;
 
@@ -640,12 +493,11 @@ const CHUNK_LOG2: u32 = ${chunkLog2}u;
 // Hardware specializes these shifts. Software reads the same values from Params.
 override SEG_LOG2: u32 = ${SEG_LOG2}u;
 const PASS_X_WG: u32 = ${passXWg}u;
+const PASS_Y_WG: u32 = ${passYWg}u;
 const PASS_X_TILE: u32 = ${tileSize}u;
-const ACCEPT_WORDS: u32 = ${acceptWords}u;
 const STATES_PER_THREAD: u32 = ${statesPerThread}u;
 const PASS_Z_WG: u32 = ${PASS_Z_WORKGROUP}u;
 const PASS_B_WG: u32 = ${PASS_B_WORKGROUP}u;
-const SCAN_WG: u32 = ${SCAN_WORKGROUP}u;
 const ENTRY_CHUNKS: u32 = 64u;
 const ENTRY_WINDOW: u32 = CHUNK_SIZE / ENTRY_CHUNKS;
 
@@ -656,20 +508,15 @@ const DEAD: u32 = 0xFFFFu;
 struct Params {
   n: u32,
   numChunks: u32,
-  numBlocks: u32,
   capacityRecords: u32,
   entryOff: u32,
-  countsOff: u32,
-  blockSumOff: u32,
+  offsetsOff: u32,
   numSeg: u32,
   segSumOff: u32,
-  // Grid strides, in units of the thing each pass indexes. Every pass is a
-  // grid-stride loop so that no dispatch ever has to exceed
-  // maxComputeWorkgroupsPerDimension.
+  // Stride the parallel dispatches within maxComputeWorkgroupsPerDimension.
   passXStride: u32,
   passZStride: u32,
   passBStride: u32,
-  passDfStride: u32,
   segmentLog2: u32,
 };
 
@@ -685,7 +532,6 @@ struct Params {
 // --- shared helpers ---------------------------------------------------------
 
 ${wgAsciiDecl}
-var<workgroup> wgAccept: array<u32, ${acceptWords}>;
 ${wgDenseDecl}
 
 fn read_unit(i: u32) -> u32 {
@@ -731,8 +577,8 @@ fn class_of(cp: u32) -> u32 {
   return found;
 }
 
-fn dense_transition(cls: u32, state: u32) -> i32 {
-${denseTransitionBody}
+fn table_word(i: u32) -> u32 {
+  ${readTable}
 }
 
 // First offset belonging to segment k.
@@ -775,29 +621,28 @@ var<workgroup> classifiedSource: array<u32, ${tileSize}>;
 var<workgroup> tileOut0: array<u32, ${tileSize}>;
 var<workgroup> tileOut1: array<u32, ${tileSize}>;
 
+// Columns are indexed by target. Read the result through the next character
+// class, using the identity at the segment boundary and DEAD for missing edges.
+fn suffix(cls: u32, slot: u32, q: u32) -> vec2<u32> {
+  if (cls == CLASS_COUNT) { return vec2<u32>(q, 0u); }
+  let word = table_word(cls * DENSE_ROW_WORDS + q / ${packed.densePacking}u);
+  let t = (word >> ((q % ${packed.densePacking}u) * ${bits}u)) & ${
+    (1 << bits) - 1
+  }u;
+  if (t == ${(1 << bits) - 1}u) { return vec2<u32>(DEAD, 0u); }
+  return col[slot * STATE_COUNT + t];
+}
+
 @compute @workgroup_size(${passXWg})
 fn pass_x(
   @builtin(workgroup_id) wg: vec3<u32>,
   @builtin(local_invocation_index) li: u32,
 ) {
 ${wgAsciiLoad}
-  for (var i = li; i < ACCEPT_WORDS; i += PASS_X_WG) {
-    let s0 = i * 2u;
-    let a0 = u32(tables[TBL_ACCEPT + s0] + 1);
-    var a1: u32 = 0u;
-    if (s0 + 1u < STATE_COUNT) {
-      a1 = u32(tables[TBL_ACCEPT + s0 + 1u] + 1);
-    }
-    wgAccept[i] = (a0 & 0xFFFFu) | ((a1 & 0xFFFFu) << 16u);
-  }
 ${wgDenseLoad}
   workgroupBarrier();
 
   let n = params.n;
-${
-    stateSlots.map((slot) => `  var w0_${slot}: u32;\n  var w1_${slot}: u32;`)
-      .join("\n")
-  }
 
   // wg.x and params.passXStride are workgroup uniform, and so are base and
   // limit, so every barrier below stays in uniform control flow.
@@ -812,15 +657,8 @@ ${
     // overwritten.
     workgroupBarrier();
 
-    // Seed column 0 with the identity element for the segment boundary p == limit.
-    // Because seg_start never splits a surrogate pair across limit, every step
-    // satisfies np = p + width <= limit and reads valid initialized columns.
-    for (var i = 0u; i < STATES_PER_THREAD; i += 1u) {
-      let q = li + i * PASS_X_WG;
-      if (q < STATE_COUNT) {
-        col[q] = vec2<u32>(q, 0u);
-      }
-    }
+    var next1Class = CLASS_COUNT;
+    var next2Class = CLASS_COUNT;
     var next1Slot: u32 = 0u;
     var next2Slot: u32 = 1u;
     var writeSlot: u32 = 2u;
@@ -862,9 +700,28 @@ ${
         let np = p + width;
         let readSlot = select(next1Slot, next2Slot, width == 2u);
 
-${passXCompute}
-
-${passXStore}
+        let nextClass = select(next1Class, next2Class, width == 2u);
+        let first = table_word(DENSE_WORDS + cls);
+        let after = table_word(DENSE_WORDS + cls + 1u);
+        for (var i = first + li; i < after; i += PASS_X_WG) {
+          let pair = table_word(i);
+          var value = vec2<u32>(DEAD, 0u);
+          if (pair != 0u) {
+            let t = (pair & 0xFFFFu) - 1u;
+            value = suffix(nextClass, readSlot, t);
+            if ((value.y >> 16u) == 0u && (pair >> 16u) != 0u) {
+              value.x = (value.x & 0xFFFFu) | (pair << 16u);
+              value.y = (np - nominal) | (pair & 0xFFFF0000u);
+            }
+            col[writeSlot * STATE_COUNT + t] = value;
+          }
+          if (i == first) {
+            tileOut0[p - tileBase] = value.x;
+            tileOut1[p - tileBase] = value.y;
+          }
+        }
+        next2Class = next1Class;
+        next1Class = cls;
         let oldNext2 = next2Slot;
         next2Slot = next1Slot;
         next1Slot = writeSlot;
@@ -882,19 +739,13 @@ ${passXStore}
       tileLimit = tileBase;
     }
 
-    // M_k = E_base. After the last step (or if base == limit), next1Slot holds
-    // either E_base or the seeded identity element.
-    for (var i = 0u; i < STATES_PER_THREAD; i += 1u) {
-      let q = li + i * PASS_X_WG;
-      if (q < STATE_COUNT) {
-        let m = col[next1Slot * STATE_COUNT + q];
-        let o = params.segSumOff + (seg * STATE_COUNT + q) * 3u;
-        aux[o] = m.x;
-        aux[o + 1u] = nominal + (m.y & 0xFFFFu);
-        aux[o + 2u] = m.y >> 16u;
-      }
+    for (var q = li; q < STATE_COUNT; q += PASS_X_WG) {
+      let m = suffix(next1Class, next1Slot, q);
+      let o = params.segSumOff + (seg * STATE_COUNT + q) * 3u;
+      aux[o] = m.x;
+      aux[o + 1u] = nominal + (m.y & 0xFFFFu);
+      aux[o + 2u] = m.y >> 16u;
     }
-
     seg += params.passXStride;
   }
 }
@@ -916,10 +767,10 @@ var<workgroup> fExit: array<u32, ${packed.stateCount}>;
 var<workgroup> fPos: array<u32, ${packed.stateCount}>;
 var<workgroup> fSpec: array<u32, ${packed.stateCount}>;
 
-@compute @workgroup_size(${passXWg})
+@compute @workgroup_size(${passYWg})
 fn pass_y(@builtin(local_invocation_index) li: u32) {
   for (var i = 0u; i < STATES_PER_THREAD; i += 1u) {
-    let q = li + i * PASS_X_WG;
+    let q = li + i * PASS_Y_WG;
     if (q < STATE_COUNT) {
       fExit[q] = q;
       fPos[q] = 0u;
@@ -990,6 +841,19 @@ fn pass_z(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // --- PASS B -----------------------------------------------------------------
 
+// The high half counts tokens (at most CHUNK_SIZE). The low half is a
+// chunk-relative successor. Reserve the top CHUNK_SIZE offsets for far
+// jumps, carrying the local start so pass_c can recover the full end.
+const ONE_TOKEN: u32 = 0x10000u;
+const FAR: u32 = ONE_TOKEN - CHUNK_SIZE;
+
+fn first_jump(base: u32, p: u32, next: u32) -> u32 {
+  let offset = next - base;
+  return ONE_TOKEN | select(offset, FAR + (p - base), offset >= FAR);
+}
+`;
+
+  let chunkSweep = `
 var<workgroup> ja: array<u32, ${CHUNK_SIZE}>;
 var<workgroup> jb: array<u32, ${CHUNK_SIZE}>;
 
@@ -1005,21 +869,20 @@ fn pass_b(
   loop {
     if (chunk >= params.numChunks) { break; }
     let base = chunk * CHUNK_SIZE;
-    var limit = base + CHUNK_SIZE;
-    if (limit > n) { limit = n; }
+    let span = min(CHUNK_SIZE, n - base);
 
     // Previous iteration's final reads must complete before the arrays are reused.
     workgroupBarrier();
     for (var i = li; i < CHUNK_SIZE; i += PASS_B_WG) {
       let p = base + i;
-      var v = n;
-      if (p < n) { v = nextPos[p]; }
+      var v = span;
+      if (p < n) { v = first_jump(base, p, nextPos[p]); }
       ja[i] = v;
     }
     workgroupBarrier();
 
     // Guarded pointer doubling. After r completed rounds, the active array holds
-    // min(position after 2^r orbit steps, first position >= limit).
+    // the count and destination of up to 2^r steps, stopping at the first exit.
     // Every step advances at least one code unit, so CHUNK_LOG2 rounds are
     // enough to push every position in the chunk to or past the limit.
     for (var r = 0u; r < CHUNK_LOG2; r += 1u) {
@@ -1027,14 +890,16 @@ fn pass_b(
         for (var i = li; i < CHUNK_SIZE; i += PASS_B_WG) {
           let v = ja[i];
           var nv = v;
-          if (v < limit) { nv = ja[v - base]; }
+          let next = v & 0xFFFFu;
+          if (next < span) { nv = (v & 0xFFFF0000u) + ja[next]; }
           jb[i] = nv;
         }
       } else {
         for (var i = li; i < CHUNK_SIZE; i += PASS_B_WG) {
           let v = jb[i];
           var nv = v;
-          if (v < limit) { nv = jb[v - base]; }
+          let next = v & 0xFFFFu;
+          if (next < span) { nv = (v & 0xFFFF0000u) + jb[next]; }
           ja[i] = nv;
         }
       }
@@ -1058,138 +923,27 @@ fn pass_b(
     chunk += params.passBStride;
   }
 }
-
-// --- PASS C -----------------------------------------------------------------
-
-@compute @workgroup_size(${PASS_B_WORKGROUP})
-fn pass_c(@builtin(local_invocation_index) li: u32) {
-  let n = params.n;
-  var pos: u32 = 0u;
-  var blockBase: u32 = 0u;
-  loop {
-    if (blockBase >= params.numChunks) { break; }
-    workgroupBarrier();
+`;
+  let prefetch = `    workgroupBarrier();
     // Real entries on ordinary source are near the start of each chunk. Load
     // those candidates cooperatively so the serial orbit uses LDS latency.
     // Long tokens and late entries retain the exact global-load fallback.
     for (var i = li; i < CHUNK_SIZE; i += PASS_B_WG) {
       let k = blockBase + i / ENTRY_WINDOW;
       let p = k * CHUNK_SIZE + i % ENTRY_WINDOW;
-      var value = n;
+      var value = 0u;
       if (k < params.numChunks && p < n) { value = exitPos[p]; }
       ja[i] = value;
     }
     workgroupBarrier();
-    if (li == 0u) {
-      let blockLimit = min(blockBase + ENTRY_CHUNKS, params.numChunks);
-      var k = blockBase;
-      loop {
-        if (k >= blockLimit) { break; }
-        let chunkBase = k * CHUNK_SIZE;
-        let chunkEnd = min(chunkBase + CHUNK_SIZE, n);
-        if (pos < chunkEnd) {
-          aux[params.entryOff + k] = pos;
-          let entryOffset = pos - chunkBase;
+`;
+  let readJump = `let entryOffset = pos - chunkBase;
           if (entryOffset < ENTRY_WINDOW) {
-            pos = ja[(k - blockBase) * ENTRY_WINDOW + entryOffset];
+            jump = ja[(k - blockBase) * ENTRY_WINDOW + entryOffset];
           } else {
-            pos = exitPos[pos];
-          }
-        } else {
-          // A long token's orbit jumped over this entire chunk.
-          aux[params.entryOff + k] = NO_ENTRY;
-        }
-        k += 1u;
-      }
-    }
-    blockBase += ENTRY_CHUNKS;
-  }
-}
-
-// --- PASS D -----------------------------------------------------------------
-
-@compute @workgroup_size(${PASS_B_WORKGROUP})
-fn pass_d(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) li: u32,
-) {
-  var k = wg.x;
-  loop {
-    if (k >= params.numChunks) { break; }
-    let base = k * CHUNK_SIZE;
-    let entry = aux[params.entryOff + k];
-    let chunkEnd = min(base + CHUNK_SIZE, params.n);
-    workgroupBarrier();
-    for (var i = li; i < CHUNK_SIZE; i += PASS_B_WG) {
-      let p = base + i;
-      if (p < chunkEnd && entry != NO_ENTRY) { ja[i] = nextPos[p]; }
-    }
-    workgroupBarrier();
-    if (li == 0u) {
-      var count: u32 = 0u;
-      if (entry != NO_ENTRY) {
-        var p = entry;
-        loop {
-          if (p >= chunkEnd) { break; }
-          count += 1u;
-          p = ja[p - base];
-        }
-      }
-      aux[params.countsOff + k] = count;
-    }
-    k += params.passDfStride;
-  }
-}
-
-// --- PASS E -----------------------------------------------------------------
-
-var<workgroup> scanTmp: array<u32, ${SCAN_WORKGROUP}>;
-
-@compute @workgroup_size(${SCAN_WORKGROUP})
-fn pass_e1(
-  @builtin(workgroup_id) wg: vec3<u32>,
-  @builtin(local_invocation_index) li: u32,
-) {
-  let k = wg.x * SCAN_WG + li;
-  var v: u32 = 0u;
-  if (k < params.numChunks) { v = aux[params.countsOff + k]; }
-  scanTmp[li] = v;
-  workgroupBarrier();
-
-  for (var off: u32 = 1u; off < SCAN_WG; off = off << 1u) {
-    let own = scanTmp[li];
-    var add: u32 = 0u;
-    if (li >= off) { add = scanTmp[li - off]; }
-    workgroupBarrier();
-    scanTmp[li] = own + add;
-    workgroupBarrier();
-  }
-
-  if (k < params.numChunks) {
-    aux[params.countsOff + k] = scanTmp[li] - v;
-  }
-  if (li == SCAN_WG - 1u) {
-    aux[params.blockSumOff + wg.x] = scanTmp[li];
-  }
-}
-
-@compute @workgroup_size(1)
-fn pass_e2() {
-  let blockOffsetBase = params.blockSumOff + params.numBlocks;
-  var running: u32 = 0u;
-  var b: u32 = 0u;
-  loop {
-    if (b >= params.numBlocks) { break; }
-    aux[blockOffsetBase + b] = running;
-    running += aux[params.blockSumOff + b];
-    b += 1u;
-  }
-  aux[${AUX_TOTAL_COUNT}u] = running;
-  var overflow: u32 = 0u;
-  if (running > params.capacityRecords) { overflow = 1u; }
-  aux[${AUX_OVERFLOW}u] = overflow;
-}
-
+            jump = exitPos[pos];
+          }`;
+  let emit = `
 // --- PASS F -----------------------------------------------------------------
 
 @compute @workgroup_size(${PASS_B_WORKGROUP})
@@ -1220,12 +974,9 @@ fn pass_f(
       }
     }
     workgroupBarrier();
-    let blockOffsetBase = params.blockSumOff + params.numBlocks;
-    let firstOut = aux[blockOffsetBase + (k / SCAN_WG)] + aux[params.countsOff + k];
+    let firstOut = aux[params.offsetsOff + k];
     var afterOut = aux[${AUX_TOTAL_COUNT}u];
-    if (k + 1u < params.numChunks) {
-      afterOut = aux[blockOffsetBase + ((k + 1u) / SCAN_WG)] + aux[params.countsOff + k + 1u];
-    }
+    if (k + 1u < params.numChunks) { afterOut = aux[params.offsetsOff + k + 1u]; }
     let count = afterOut - firstOut;
     for (var ordinal = li; ordinal < count; ordinal += PASS_B_WG) {
       let local = jb[ordinal];
@@ -1235,8 +986,89 @@ fn pass_f(
         records[out * 2u + 1u] = packedRec[base + local];
       }
     }
-    k += params.passDfStride;
+    k += params.passBStride;
   }
 }
 `;
+  let entryLanes = PASS_B_WORKGROUP;
+  if (software) {
+    // Large shared arrays dominate compilation on software adapters. Each
+    // successor is strictly later, so one reverse walk per chunk suffices.
+    entryLanes = 1;
+    prefetch = "";
+    readJump = "jump = exitPos[pos];";
+    chunkSweep = `
+@compute @workgroup_size(1)
+fn pass_b(@builtin(workgroup_id) wg: vec3<u32>) {
+  for (var k = wg.x; k < params.numChunks; k += params.passBStride) {
+    let base = k * CHUNK_SIZE;
+    let end = min(base + CHUNK_SIZE, params.n);
+    var p = end;
+    while (p > base) {
+      p -= 1u;
+      let next = nextPos[p];
+      if (next < end) {
+        exitPos[p] = ONE_TOKEN + exitPos[next];
+      } else {
+        exitPos[p] = first_jump(base, p, next);
+      }
+    }
+  }
+}
+`;
+    emit = `
+@compute @workgroup_size(1)
+fn pass_f(@builtin(workgroup_id) wg: vec3<u32>) {
+  for (var k = wg.x; k < params.numChunks; k += params.passBStride) {
+    let end = min((k + 1u) * CHUNK_SIZE, params.n);
+    var out = aux[params.offsetsOff + k];
+    var p = aux[params.entryOff + k];
+    while (p < end && out < params.capacityRecords) {
+      let next = nextPos[p];
+      records[out * 2u] = next;
+      records[out * 2u + 1u] = packedRec[p];
+      out += 1u;
+      p = next;
+    }
+  }
+}
+`;
+  }
+
+  const source = sweep + chunkSweep + `
+// --- PASS C -----------------------------------------------------------------
+
+@compute @workgroup_size(${entryLanes})
+fn pass_c(@builtin(local_invocation_index) li: u32) {
+  var pos = 0u;
+  var count = 0u;
+  let n = params.n;
+  for (var blockBase = 0u; blockBase < params.numChunks; blockBase += ENTRY_CHUNKS) {
+${prefetch}
+    if (li == 0u) {
+      let blockLimit = min(blockBase + ENTRY_CHUNKS, params.numChunks);
+      for (var k = blockBase; k < blockLimit; k += 1u) {
+        let chunkBase = k * CHUNK_SIZE;
+        aux[params.offsetsOff + k] = count;
+        var entry = NO_ENTRY;
+        if (pos < min(chunkBase + CHUNK_SIZE, n)) {
+          entry = pos;
+          var jump: u32;
+          ${readJump}
+          count += jump >> 16u;
+          let offset = jump & 0xFFFFu;
+          pos = chunkBase + offset;
+          if (offset >= FAR) { pos = nextPos[pos - FAR]; }
+        }
+        aux[params.entryOff + k] = entry;
+      }
+    }
+  }
+  if (li == 0u) {
+    aux[${AUX_TOTAL_COUNT}u] = count;
+    aux[${AUX_OVERFLOW}u] = select(0u, 1u, count > params.capacityRecords);
+  }
+}
+` + emit;
+  return { source, usesStorageTables: useStorageTable };
 }

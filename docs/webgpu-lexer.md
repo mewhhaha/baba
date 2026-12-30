@@ -163,12 +163,14 @@ The GPU computes the longest-match successor at every offset, then follows the
 true token orbit to emit ordered records. The stages stay linear in input size
 for a fixed grammar, including a source that contains one enormous token:
 
-1. `pass_x` decodes and classifies offsets cooperatively in shared-memory tiles.
-   Every DFA state reuses each class and UTF-16 width while applying the
-   backward summary recurrence. Its work is **O(input length times DFA states)**
-   and does not grow with token length. Decoding uses full source bounds;
-   segment boundaries move right when necessary to avoid splitting a surrogate
-   pair.
+1. `pass_x` decodes and classifies source tiles. For a fixed character class,
+   all DFA states entering the same target have the same continuation. The
+   compiler's transition table lets the runtime list each distinct destination
+   once per class. The sweep stores a summary per destination and looks it up
+   through the next character's class. Only segment boundaries need a full row
+   of states. The start state's transition always comes first, even for
+   unmatched input. A surrogate pair can span tiles. Segment boundaries move
+   right to avoid splitting one.
 2. Sweep segments adapt between 256 and 4096 units. Selection keeps at most 512
    segments until the 4096-unit maximum is reached: 16 KiB uses 256-unit
    segments, 1 MiB uses 2048-unit segments, and larger inputs use the measured
@@ -177,17 +179,15 @@ for a fixed grammar, including a source that contains one enormous token:
    variants for each of the sweep and finalize stages to keep shifts constant.
    Fallback adapters take the same shift from a uniform on each call, so each
    stage compiles just once.
-3. `pass_b` finds each offset's exit from its chunk by pointer doubling. It
-   alternates shared arrays instead of copying them each round. `pass_c`
-   prefetches short entry windows for 64 chunks at a time, then follows the
-   exact chunk-entry recurrence in shared memory. Entries outside a window use
-   the original global load; tokens that jump over chunks still emit no records
-   there.
-4. `pass_d` caches a chunk's successors in shared memory before counting its
-   orbit. `pass_e` scans those counts into output offsets. `pass_f` walks the
-   cached successors, collects token starts, and emits records in parallel.
-   These chunk caches reuse the pointer-doubling arrays and its existing device
-   memory budget, including the simulated 16 KiB workgroup-storage floor.
+3. `pass_b` stores the token count and chunk-relative exit together. A long jump
+   uses the last token's local start to recover its full-width end. Hardware
+   uses pointer doubling in shared memory. On a software adapter one invocation
+   walks each chunk backward. Every successor advances, so its exit and count
+   are already available.
+4. `pass_c` follows the actual chunk entries and adds their counts to find
+   output offsets. Skipped chunks contribute zero. `pass_f` emits records at
+   those offsets. The six dispatches include both counting and overflow
+   reporting. This removes a second token walk and two prefix-scan dispatches.
 
 All stages remain inside one queue submission and one mapped readback. The
 single-token benchmark verifies byte parity through 16 MiB and reports the
@@ -200,7 +200,7 @@ worst-case output allocation.
 `WebGpuRuntime.compileLexer()` caches equivalent plan bytes and supplies a
 bounded pool of workers through `context.lex()` and `context.lexCompact()`. The
 first worker decodes and packs the plan once. Additional workers share its
-pipelines (17 on hardware, nine on fallback adapters), bind-group layout and
+pipelines (14 on hardware, six on fallback adapters), bind-group layout and
 immutable table buffer. Each worker owns its source, result, parameter and query
 buffers. The last worker destroys the shared table. Equal copied plans and views
 with a nonzero byte offset reuse one context; distinct plan bytes remain
@@ -263,8 +263,8 @@ paired surrogates, above-ASCII classes, longest-match backtracking, unterminated
 constructs, 9000-unit single tokens, classification-tile boundaries with
 accepted astral strings and partial tiles, chunk and segment boundaries swept
 unit by unit, every adaptive segment size, runs spanning three to five segments,
-full and skipped chunks across prefix-scan blocks, a squeezed dispatch grid, and
-a simulated floor device. The current CI workflow runs `deno task test` without
+full and skipped chunks across entry windows, a squeezed dispatch grid, and a
+simulated floor device. The current CI workflow runs `deno task test` without
 `--unstable-webgpu`, so adapter-dependent cases are skipped. The host-side
 option and plan-decoding cases still run. Run the GPU gate explicitly on a
 WebGPU-enabled host; software-adapter parity is correctness evidence and does
