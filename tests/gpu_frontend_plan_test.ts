@@ -60,6 +60,42 @@ const METADATA = parseMetadata(JSON.stringify({
   },
 }));
 
+Deno.test("island locators propagate lexical starts through recursive groups", () => {
+  const metadata = parseMetadata(JSON.stringify({
+    version: 2,
+    gpuFrontend: {
+      version: 3,
+      root: "module",
+      islands: ["module", "left", "right"].map((rule) => ({
+        rule,
+        boundary: { kind: "root" },
+      })),
+      semantics: { rules: {} },
+    },
+  }));
+  for (const [suffix, expected] of [[' | "b"', "2,4"], ["", "2"]]) {
+    const source =
+      `module = left* ; left = right "?" | "a" ; right = left "!"${suffix} ;`;
+    assertEquals(validateGrammar(source, { metadata }).length, 0);
+    const file = compile(source, { metadata }).bundle?.files.find((file) =>
+      file.path === "wasm/parser.plan"
+    );
+    assert(file?.encoding === "binary");
+    const { locators, rootAnchors, bounds } =
+      decodeGpuFrontendPlan(file.content).execution;
+    for (const locator of locators) {
+      assertEquals(locator.startTerminals.join(), expected);
+    }
+    assertEquals(rootAnchors[0].startTerminals.join(), expected);
+    assertEquals(bounds.candidatesPerToken, 3);
+  }
+  const empty = 'module = left* ; left = right "?" ; right = left? ;';
+  assertEquals(
+    validateGrammar(empty, { metadata })[0]?.code,
+    "GPU_FRONTEND_NON_LOCATABLE_ISLAND",
+  );
+});
+
 Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit", () => {
   const metadata = parseMetadata(JSON.stringify({
     version: 2,

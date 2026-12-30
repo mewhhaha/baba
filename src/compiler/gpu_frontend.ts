@@ -15,6 +15,7 @@ import {
   isExpressionNullable,
   visitAnalyzedExpression,
 } from "./analyzed_grammar.ts";
+import type { TerminalInfo } from "./runtime_plan/terminals.ts";
 import type { LexerPlan } from "../targets/runtime/lexer_plan.ts";
 import {
   GPU_FRONTEND_FORMAT,
@@ -113,8 +114,8 @@ interface IslandCompilationContext {
   readonly analyzed: AnalyzedGrammar;
   readonly islandByRule: ReadonlyMap<RuleId, number>;
   readonly fieldIds: ReadonlyMap<string, number>;
-  readonly terminalByLiteralId: ReadonlyMap<number, TerminalPlan>;
-  readonly terminalByTokenId: ReadonlyMap<number, TerminalPlan>;
+  readonly terminalByLiteralId: ReadonlyMap<number, TerminalInfo>;
+  readonly terminalByTokenId: ReadonlyMap<number, TerminalInfo>;
   readonly diagnostics: Diagnostic[];
   readonly symbols: Map<string, NfaSymbol>;
   readonly currentIsland: number;
@@ -126,21 +127,12 @@ export interface GpuFrontendCompilerPlan {
   readonly lexer: LexerPlan;
   readonly validateOnly?: boolean;
   readonly symbols: {
-    readonly terminals: readonly TerminalPlan[];
+    readonly terminals: readonly TerminalInfo[];
     readonly fields: readonly {
       readonly id: number;
       readonly name: string;
     }[];
   };
-}
-
-interface TerminalPlan {
-  readonly id: number;
-  readonly kind: "eof" | "named" | "literal";
-  readonly key: string;
-  readonly display: string;
-  readonly tokenId?: number;
-  readonly literalId?: number;
 }
 
 export function compileGpuFrontendPlan(
@@ -292,8 +284,8 @@ export function compileGpuFrontendPlan(
   const fieldIds = new Map(
     compilerPlan.symbols.fields.map((field) => [field.name, field.id]),
   );
-  const terminalByLiteralId = new Map<number, TerminalPlan>();
-  const terminalByTokenId = new Map<number, TerminalPlan>();
+  const terminalByLiteralId = new Map<number, TerminalInfo>();
+  const terminalByTokenId = new Map<number, TerminalInfo>();
   for (const terminal of compilerPlan.symbols.terminals) {
     if (terminal.kind === "literal" && terminal.literalId !== undefined) {
       if (!terminalByLiteralId.has(terminal.literalId)) {
@@ -548,7 +540,7 @@ function compileExecutionPlan(
   rows: number,
   denseBudget: number | undefined,
   boundaries: readonly GpuFrontendBoundaryPlan[],
-  terminals: readonly TerminalPlan[],
+  terminals: readonly TerminalInfo[],
   capacity: GpuFrontendCapacityPlan,
   throughput: "general" | "strict",
   diagnostics: Diagnostic[],
@@ -592,43 +584,47 @@ function compileExecutionPlan(
     return undefined;
   }
 
-  const firstTerminals: (readonly number[])[] = [];
-
-  const resolveFirstTerminals = (island: number): readonly number[] => {
-    const cached = firstTerminals[island];
-    if (cached !== undefined) {
-      return cached;
-    }
-    // A recursive reference contributes no new first terminal.
-    firstTerminals[island] = [];
-    const transducer = islands[island];
-    if (transducer === undefined) {
-      throw new Error(`GPU frontend plan has no island ${island}.`);
-    }
-    const start = transducer.states[transducer.startState];
-    if (start === undefined) {
+  // Propagate lexical starts back through leading placeholders. Visit
+  // each (terminal, island) pair once, even in a mutually recursive group.
+  const firstTerminals = islands.map((): number[] => []);
+  const parents = islands.map((): number[] => []);
+  const starts: number[][] = [];
+  for (const { id } of terminals) starts[id] = [];
+  for (const { id, states, startState } of islands) {
+    const start = states[startState];
+    if (!start) {
       throw new Error(
-        `GPU frontend island ${island} has no start state ${transducer.startState}.`,
+        `GPU frontend island ${id} has no start state ${startState}.`,
       );
     }
-    const found = new Set<number>();
-    for (const transition of start.transitions) {
-      if (transition.inputKind === "terminal") {
-        found.add(transition.input);
-        continue;
+    for (const { inputKind, input } of start.transitions) {
+      let users;
+      if (inputKind === "terminal") users = starts[input];
+      else users = parents[input];
+      if (!users) {
+        throw new Error(`GPU frontend plan has no ${inputKind} ${input}.`);
       }
-      for (const terminal of resolveFirstTerminals(transition.input)) {
-        found.add(terminal);
-      }
+      users.push(id);
     }
-    const ordered = [...found].sort((left, right) => left - right);
-    firstTerminals[island] = ordered;
-    return ordered;
-  };
+  }
+  let candidatesPerToken = 1;
+  for (const [terminal, pending] of starts.entries()) {
+    if (!pending) continue;
+    let count = 0;
+    while (pending.length) {
+      const id = pending.pop()!;
+      const found = firstTerminals[id];
+      if (found[found.length - 1] === terminal) continue;
+      found.push(terminal);
+      count++;
+      for (const parent of parents[id]) pending.push(parent);
+    }
+    candidatesPerToken = Math.max(candidatesPerToken, count);
+  }
 
   const locators: GpuFrontendLocatorPlan[] = [];
   for (const island of islands) {
-    const startTerminals = resolveFirstTerminals(island.id);
+    const startTerminals = firstTerminals[island.id];
     if (startTerminals.length === 0) {
       diagnostics.push({
         code: "GPU_FRONTEND_NON_LOCATABLE_ISLAND",
@@ -726,10 +722,7 @@ function compileExecutionPlan(
   }
   const longRegions: GpuFrontendLongRegionPlan[] = [];
   let summariesPerCandidate = 1;
-  let terminalSymbols = 0;
-  for (const terminal of terminals) {
-    terminalSymbols = Math.max(terminalSymbols, terminal.id + 1);
-  }
+  const terminalSymbols = starts.length;
   const symbols = terminalSymbols + islands.length;
   const cells = rows * symbols;
   // Even three single-digit JSON arrays cost six bytes per cell, less
@@ -800,16 +793,6 @@ function compileExecutionPlan(
     rowOffset += stateCount;
   }
 
-  const multiplicityByTerminal = new Map<number, number>();
-  let candidatesPerToken = 1;
-  for (const locator of locators) {
-    for (const terminal of locator.startTerminals) {
-      let count = multiplicityByTerminal.get(terminal);
-      if (count === undefined) count = 0;
-      multiplicityByTerminal.set(terminal, count + 1);
-      candidatesPerToken = Math.max(candidatesPerToken, count + 1);
-    }
-  }
   const execution: GpuFrontendExecutionPlan = {
     locators,
     rootAnchors,
@@ -838,7 +821,7 @@ function compileExecutionPlan(
 
 function compileBoundary(
   boundary: GpuFrontendBoundaryMetadata,
-  terminals: readonly TerminalPlan[],
+  terminals: readonly TerminalInfo[],
   diagnostics: Diagnostic[],
   path: string,
 ): GpuFrontendBoundaryPlan | undefined {
@@ -911,7 +894,7 @@ function compileBoundary(
 
 function resolveBoundaryTerminal(
   name: string,
-  terminals: readonly TerminalPlan[],
+  terminals: readonly TerminalInfo[],
   diagnostics: Diagnostic[],
   path: string,
 ): number | undefined {
@@ -1185,7 +1168,7 @@ function compileExpression(
 }
 
 function terminalFragment(
-  terminal: TerminalPlan | undefined,
+  terminal: TerminalInfo | undefined,
   context: IslandCompilationContext,
   field: number,
   span: SourceSpan,

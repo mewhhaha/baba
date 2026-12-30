@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resolve every possible starting terminal in mutually recursive GPU islands and
+  count each island once when sizing candidate buffers.
 - Check strict island roots and terminators before emitting or loading a parser.
   Reject unsupported prefixes, cardinalities and field bindings that previously
   changed the accepted language or cursor shape. Count GPU plan bytes during
