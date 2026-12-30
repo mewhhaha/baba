@@ -23,13 +23,12 @@ function wasmAssets({ files }: GeneratedBundle) {
   return { bytes: wasm.content, plan: plan.content };
 }
 
+const metadata = parseMetadata(
+  await Deno.readTextFile(new URL("baba.json", fixture)),
+);
 const options = wasmAssets(generate(
   await Deno.readTextFile(new URL("grammar.baba", fixture)),
-  {
-    metadata: parseMetadata(
-      await Deno.readTextFile(new URL("baba.json", fixture)),
-    ),
-  },
+  { metadata },
 ));
 const statement = "let value = other;";
 
@@ -143,6 +142,32 @@ Deno.test("Wasm edits forming a surrogate pair relex the original high surrogate
         JSON.stringify(parser.lex("😀").diagnostics),
       );
     }
+  } finally {
+    parser.dispose();
+  }
+});
+
+Deno.test("a distant edit invalidates lookahead across shifted parser chunks", () => {
+  const grammar = `
+    token MARK = /x(a+b)?/;
+    token END = /[bc]/;
+    module = statement*;
+    statement = MARK "a"* END ";";
+  `;
+  const parser = createParser(wasmAssets(generate(grammar, { metadata })));
+  try {
+    const source = "xc;x" + "a".repeat(8192) + "c;";
+    const doc = parser.createDocument("xc;" + source, { goal: "parse" });
+    doc.applyEdits([{ start: 0, oldEnd: 3, newText: "" }]);
+    assert(doc.parse().ok);
+    // Changing the last letter to b lets MARK swallow the required END.
+    const start = source.length - 2;
+    for (const newText of ["b", "c"]) {
+      const { lexer } = doc.applyEdits([{ start, oldEnd: start + 1, newText }]);
+      assertEquals(lexer.relexedRange.start, 3);
+      assertEquals(doc.parse().ok, newText === "c");
+    }
+    doc.dispose();
   } finally {
     parser.dispose();
   }
@@ -355,8 +380,25 @@ Deno.test("Wasm batch edits share unchanged pieces without altering retained sna
         newText: "oooba",
       })),
     );
+    const middle = document.snapshot;
+    const line = "let fooobat = other;";
+    const sites = [1, 128, 254];
+    document.applyEdits(sites.map((index) => {
+      const start = index * line.length + 4;
+      return { start, oldEnd: start + 7, newText: "changed" };
+    }));
+    // Read back across both old and new piece boundaries, out of order.
+    for (const index of [254, 1, 253, 128, 0, 255]) {
+      const start = index * line.length;
+      let expected = line;
+      if (sites.includes(index)) expected = "let changed = other;";
+      assertEquals(
+        document.snapshot.slice(start, start + line.length),
+        expected,
+      );
+    }
     assertEquals(previous.text(), "let first = other;".repeat(256));
-    assertEquals(document.snapshot.text(), "let fooobat = other;".repeat(256));
+    assertEquals(middle.text(), line.repeat(256));
     const parsed = document.parse();
     assert(parsed.ok);
     assertEquals(parsed.cursor.childCount, 256);

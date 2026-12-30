@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Collect lookahead bounds while uploading parser records and reuse the source
+  position across distant Wasm edits in fragmented documents.
 - Reuse nested CPU island matches across expensive competing rules while
   preserving the selected subtree and error context.
 - Reduce WebGPU shader compilation memory on software adapters by using smaller

@@ -1552,62 +1552,60 @@ class ExternalSourceSnapshot implements SourceSnapshot {
     return this.slicePieces(selectedStart, selectedEnd);
   }
 
-  private slicePieces(selectedStart: number, selectedEnd: number): string {
-    let piece = this.piece;
-    if (piece === undefined) {
-      throw new Error("Nonempty source snapshot has no selected piece.");
-    }
-    let offset = this.pieceStart;
-    let pieceEnd = this.pieceEnd;
-    if (selectedStart < offset || selectedStart >= pieceEnd) {
-      const nextIndex = this.pieceIndex + 1;
-      const nextPiece = this.pieces[nextIndex];
-      if (
-        nextPiece !== undefined &&
-        selectedStart >= pieceEnd &&
-        selectedStart < pieceEnd + (nextPiece.end - nextPiece.start)
-      ) {
-        offset = pieceEnd;
-        piece = nextPiece;
-        pieceEnd = offset + (piece.end - piece.start);
-        this.pieceIndex = nextIndex;
-        this.piece = piece;
-        this.pieceStart = offset;
-        this.pieceEnd = pieceEnd;
-      } else {
-        let starts = this.pieceStarts;
-        if (starts === undefined) {
-          const pieceCount = this.pieces.length;
-          const indexed = new Int32Array(pieceCount);
-          let pieceOffset = 0;
-          for (let i = 0; i < pieceCount; i++) {
-            indexed[i] = pieceOffset;
-            const part = this.pieces[i];
-            pieceOffset += part.end - part.start;
-          }
-          starts = indexed;
-          this.pieceStarts = indexed;
-        }
-        let lower = 0;
-        let upper = starts.length;
-        while (lower + 1 < upper) {
-          const middle = (lower + upper) >>> 1;
-          if (starts[middle] <= selectedStart) lower = middle;
-          else upper = middle;
-        }
-        piece = this.pieces[lower];
-        offset = starts[lower];
-        if (piece === undefined || offset === undefined) {
-          throw new Error("Source snapshot piece index is incomplete.");
-        }
-        pieceEnd = offset + (piece.end - piece.start);
-        this.pieceIndex = lower;
-        this.piece = piece;
-        this.pieceStart = offset;
-        this.pieceEnd = pieceEnd;
+  // Reads and lexer uploads share one position. Advance through successive
+  // pieces directly and build an index only on a backwards seek.
+  private seek(start: number): SourcePiece {
+    if (
+      this.piece !== undefined && start >= this.pieceStart &&
+      start < this.pieceEnd
+    ) return this.piece;
+
+    let index = this.pieceIndex + 1;
+    let offset = this.pieceEnd;
+    let starts = this.pieceStarts;
+    if (start < offset && starts === undefined) {
+      starts = new Int32Array(this.pieces.length);
+      let at = 0;
+      for (let i = 0; i < starts.length; i++) {
+        starts[i] = at;
+        const part = this.pieces[i];
+        at += part.end - part.start;
       }
+      this.pieceStarts = starts;
     }
-    if (selectedEnd <= pieceEnd) {
+    if (
+      starts !== undefined &&
+      (start < offset ||
+        (index + 1 < starts.length && start >= starts[index + 1]))
+    ) {
+      index = 0;
+      let upper = starts.length;
+      while (index + 1 < upper) {
+        const middle = (index + upper) >>> 1;
+        if (starts[middle] <= start) index = middle;
+        else upper = middle;
+      }
+      offset = starts[index];
+    }
+    for (; index < this.pieces.length; index++) {
+      const piece = this.pieces[index];
+      const end = offset + piece.end - piece.start;
+      if (start < end) {
+        this.pieceIndex = index;
+        this.piece = piece;
+        this.pieceStart = offset;
+        this.pieceEnd = end;
+        return piece;
+      }
+      offset = end;
+    }
+    throw new Error("Nonempty source snapshot has no selected piece.");
+  }
+
+  private slicePieces(selectedStart: number, selectedEnd: number): string {
+    const piece = this.seek(selectedStart);
+    let offset = this.pieceStart;
+    if (selectedEnd <= this.pieceEnd) {
       const localBase = piece.start - offset;
       return piece.source.slice(
         localBase + selectedStart,
@@ -1615,24 +1613,13 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       );
     }
     const parts: string[] = [];
-    for (
-      let index = this.pieceIndex;
-      index < this.pieces.length;
-      index++
-    ) {
+    for (let index = this.pieceIndex; offset < selectedEnd; index++) {
       const part = this.pieces[index];
       if (part === undefined) {
         throw new Error("Source snapshot slice has a missing piece.");
       }
       const pieceLength = part.end - part.start;
       const partEnd = offset + pieceLength;
-      if (partEnd <= selectedStart) {
-        offset = partEnd;
-        continue;
-      }
-      if (offset >= selectedEnd) {
-        break;
-      }
       const localStart = Math.max(0, selectedStart - offset);
       const localEnd = Math.min(pieceLength, selectedEnd - offset);
       parts.push(
@@ -1696,15 +1683,13 @@ class ExternalSourceSnapshot implements SourceSnapshot {
       );
       return;
     }
-    let offset = 0;
-    for (const piece of this.pieces) {
+    if (start >= end) return;
+    this.seek(start);
+    let offset = this.pieceStart;
+    for (let i = this.pieceIndex; offset < end; i++) {
+      const piece = this.pieces[i];
       const pieceLength = piece.end - piece.start;
       const pieceEnd = offset + pieceLength;
-      if (pieceEnd <= start) {
-        offset = pieceEnd;
-        continue;
-      }
-      if (offset >= end) break;
       const localStart = Math.max(0, start - offset);
       const localEnd = Math.min(pieceLength, end - offset);
       writeExternalWasmSourceRange(
@@ -2132,7 +2117,9 @@ class ExternalIncrementalLexState {
 
   writeParserRecords(target: Int32Array): void {
     let targetBase = 0;
-    for (const { records, offsetDelta } of this.chunks) {
+    for (const chunk of this.chunks) {
+      const { records, offsetDelta } = chunk;
+      let end = 0;
       for (
         let sourceBase = 0;
         sourceBase < records.length;
@@ -2143,7 +2130,10 @@ class ExternalIncrementalLexState {
         target[targetBase + 2] = records[sourceBase + 2] + offsetDelta;
         target[targetBase + 3] = records[sourceBase + 3];
         targetBase += WASM_TOKEN_RECORD_I32_COUNT;
+        end = Math.max(end, records[sourceBase + 4]);
       }
+      // Index lookahead during the copy so distant edits skip untouched chunks.
+      chunk.dependencyEnd = end;
     }
     if (targetBase !== target.length) {
       throw new Error("Incremental parser token records are incomplete.");
@@ -3513,34 +3503,26 @@ function prepareExternalWasmRecords(
   const sourcePtr = align(planByteLength, 8);
   const sourceByteLength = source.length * WASM_UTF16_UNIT_BYTES;
   const tokenPtr = align(sourcePtr + sourceByteLength, WASM_I32_BYTES);
-  let rawTokenCapacity = source.length;
-  if (externalRecords !== undefined) {
-    if (externalRecords instanceof Int32Array) {
-      rawTokenCapacity = externalRecords.length /
-        WASM_TOKEN_RECORD_I32_COUNT;
-    } else {
-      rawTokenCapacity = externalRecords.count;
-    }
+  // The lexer emits at most one token per source unit. For an existing
+  // tape the exact count is known, including an empty tape.
+  let slots = source.length;
+  if (externalRecords instanceof Int32Array) {
+    slots = externalRecords.length / WASM_TOKEN_RECORD_I32_COUNT;
+  } else if (externalRecords !== undefined) {
+    slots = externalRecords.count;
   }
-  if (rawTokenCapacity < 1) {
-    rawTokenCapacity = 1;
-  }
-  const tokenEnd = tokenPtr + rawTokenCapacity *
-      WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES;
+  const capacity = Math.max(1, slots);
+  const recordBytes = WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES;
+  const tokenEnd = tokenPtr + capacity * recordBytes;
   if (!externalWasmCapacityFits(tokenEnd)) {
     return { ok: false, requiredBytes: tokenEnd };
   }
   ensureExternalWasmCapacity(wasm.memory, tokenEnd);
+  let rawTokenCount: number;
   if (externalRecords !== undefined) {
-    // The parser consumes records and source length only. The record arena
-    // can overlap the end of a previously cached, longer source.
+    // The record arena can overlap the end of a cached, longer source.
     if (sourceCache.source !== source) sourceCache.source = undefined;
-    let rawTokenCount: number;
-    if (externalRecords instanceof Int32Array) {
-      rawTokenCount = externalRecords.length / WASM_TOKEN_RECORD_I32_COUNT;
-    } else {
-      rawTokenCount = externalRecords.count;
-    }
+    rawTokenCount = slots;
     const target = new Int32Array(
       wasm.memory.buffer,
       tokenPtr,
@@ -3549,66 +3531,46 @@ function prepareExternalWasmRecords(
     if (externalRecords instanceof Int32Array) {
       target.set(externalRecords);
     } else {
-      // Dependency ends remain in the document's immutable lexer state. The
-      // parser consumes only the four lexer fields, directly in its arena.
       externalRecords.writeParserRecords(target);
     }
-    return {
-      ok: true,
-      records: {
-        tokenPtr,
-        rawTokenCount,
-        nextPtr: tokenPtr + rawTokenCount * WASM_TOKEN_RECORD_I32_COUNT *
-            WASM_I32_BYTES,
-      },
-    };
-  }
-  ExternalSourceSnapshot.writeResidentSource(
-    wasm.memory,
-    sourcePtr,
-    sourceCache,
-    source,
-  );
-  let memoCapacity = 0;
-  const memoPtr = align(tokenEnd, WASM_I32_BYTES);
-  let rawTokenCount = wasm.lex_all(
-    sourcePtr,
-    source.length,
-    0,
-    tokenPtr,
-    rawTokenCapacity,
-    memoPtr,
-    memoCapacity,
-  );
-  if (rawTokenCount === -2) {
-    memoCapacity = externalLexMemoCapacity(wasm, source.length);
-    const memoEnd = memoPtr + memoCapacity * WASM_I32_BYTES;
-    if (!externalWasmCapacityFits(memoEnd)) {
-      return { ok: false, requiredBytes: memoEnd };
-    }
-    ensureExternalWasmCapacity(wasm.memory, memoEnd);
-    rawTokenCount = wasm.lex_all(
+  } else {
+    ExternalSourceSnapshot.writeResidentSource(
+      wasm.memory,
       sourcePtr,
-      source.length,
-      0,
-      tokenPtr,
-      rawTokenCapacity,
-      memoPtr,
-      memoCapacity,
+      sourceCache,
+      source,
     );
-  }
-  if (rawTokenCount < 0 || rawTokenCount > rawTokenCapacity) {
-    throw new Error(
-      `Wasm lexer returned token count ${rawTokenCount} for capacity ${rawTokenCapacity}.`,
-    );
+    let memoCapacity = 0;
+    for (let attempt = 0;; attempt++) {
+      rawTokenCount = wasm.lex_all(
+        sourcePtr,
+        source.length,
+        0,
+        tokenPtr,
+        capacity,
+        tokenEnd,
+        memoCapacity,
+      );
+      if (rawTokenCount !== -2 || attempt > 0) break;
+      memoCapacity = externalLexMemoCapacity(wasm, source.length);
+      const memoEnd = tokenEnd + memoCapacity * WASM_I32_BYTES;
+      if (!externalWasmCapacityFits(memoEnd)) {
+        return { ok: false, requiredBytes: memoEnd };
+      }
+      ensureExternalWasmCapacity(wasm.memory, memoEnd);
+    }
+    if (rawTokenCount < 0 || rawTokenCount > capacity) {
+      throw new Error(
+        `Wasm lexer returned token count ${rawTokenCount} for capacity ${capacity}.`,
+      );
+    }
   }
   return {
     ok: true,
     records: {
       tokenPtr,
       rawTokenCount,
-      nextPtr: tokenPtr + rawTokenCount * WASM_TOKEN_RECORD_I32_COUNT *
-          WASM_I32_BYTES,
+      nextPtr: tokenPtr + rawTokenCount * recordBytes,
     },
   };
 }

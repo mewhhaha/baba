@@ -117,6 +117,11 @@ information. Uploading the parser fields directly cut the median for a middle
 insertion and removal from 8.35 to 7.84 ms for parsing and 4.55 to 3.90 ms for
 validation.
 
+The same pass records the farthest lookahead in each token chunk. This lets the
+first edit near the end of a large document skip earlier chunks without scanning
+each record again. A token can depend on input past its accepted end, so an edit
+in that range still invalidates it.
+
 ### Incremental Island Analysis Reuse
 
 When a valid document keeps the same terminals, a small edit can reuse island
@@ -151,6 +156,11 @@ The lexer uploads the affected source range and extends it when a token or
 lookahead needs more input. An insert and remove pair went from 2.301 to 0.291
 ms in the source piece comparison. Reading the full source or all token text
 after many small edits can still be expensive.
+
+Uploads and reads in increasing order resume from the last source piece. A
+backward seek into an earlier piece builds an index for that snapshot. To
+measure this work, edit identifiers throughout a file, then batch a second set
+of distant renames before reading the full text.
 
 The lexer groups nearby edits and can skip the gaps between distant ones. For
 example, load 16,384 copies of `let value = other;\n` with the island statements
