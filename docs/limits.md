@@ -35,10 +35,14 @@ Set these flags to positive integers. Run `baba --help` for the full list.
 | Flag                          | What it bounds                                            |
 | ----------------------------- | --------------------------------------------------------- |
 | `--regex-source-length-limit` | UTF-16 code units per token pattern                       |
+| `--regex-dfa-state-limit`     | DFA states during construction, before minimization       |
 | `--regex-overlap-pair-limit`  | Total literal/token and token/token pairs compared        |
 | `--regex-overlap-state-limit` | Product states visited per overlap search                 |
 | `--diagnostic-limit`          | Runtime planning diagnostics before a suppression summary |
 | `--wasm-generated-byte-limit` | Total generated Wasm target bytes                         |
+
+Both targets minimize contextual guards before writing the scanner tables. A
+guard with a small final table can still exceed the DFA construction limit.
 
 When a failed plan exceeds the diagnostic limit, the compiler keeps at least one
 error and appends `WASM_DIAGNOSTIC_LIMIT_REACHED`. The CLI leaves existing

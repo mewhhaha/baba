@@ -17,6 +17,11 @@ implementation of this broader flat-IR surface.
 
 ## Using It
 
+The Linux examples select Vulkan with `DENO_WEBGPU_BACKEND=vulkan`. Omit this
+setting to use Deno’s default backend.
+[Check the adapter](contributing.md#webgpu-tests-on-linux) before benchmarking.
+The examples request high performance through WebGPU.
+
 Add a version-3 `gpuFrontend` profile to `baba.json`, regenerate the Wasm
 target, and compile the resulting `parser.plan` into a long-lived runtime:
 
@@ -112,7 +117,7 @@ The
 is a complete downstream consumer. From the repository root, after bootstrap:
 
 ```sh
-WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high \
+DENO_WEBGPU_BACKEND=vulkan \
   deno task bench:webgpu-overview --grammar gpu-duck \
   --source examples/gpu-duck/programs/example.duck \
   --output /tmp/baba-overview.ppm --json /tmp/baba-overview.json
@@ -256,7 +261,7 @@ so upper scan levels remain correct when grow-only scratch buffers are reused.
 The reproducible command is:
 
 ```sh
-WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high \
+DENO_WEBGPU_BACKEND=vulkan \
   deno task bench:webgpu-frontend --warmup 2 --runs 7
 ```
 
@@ -288,7 +293,7 @@ when the adapter supports timestamp queries.
 Benchmark the example files unchanged, including fresh setup and first calls:
 
 ```sh
-WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high \
+DENO_WEBGPU_BACKEND=vulkan \
   deno task bench:webgpu-corpus --warmup 3 --runs 9 \
   --json /tmp/baba-real-corpus.json
 ```

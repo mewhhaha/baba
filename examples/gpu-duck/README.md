@@ -75,10 +75,13 @@ From this directory, generate the parser:
 deno task generate
 ```
 
-Run with a hardware WebGPU adapter:
+Run with a hardware WebGPU adapter. On Linux the following command selects
+Vulkan. Omit the variable to use Deno’s default backend. You can
+[check the selected adapter](../../docs/contributing.md#webgpu-tests-on-linux)
+before running.
 
 ```sh
-WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high deno task run
+DENO_WEBGPU_BACKEND=vulkan deno task run
 ```
 
 This executes lexing, delimiter matching, island parsing, and compact IR
@@ -87,7 +90,7 @@ allocation through `WebGpuFrontend`.
 Render the resident syntax IR directly to an offscreen overview:
 
 ```sh
-WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high \
+DENO_WEBGPU_BACKEND=vulkan \
   deno task overview --output /tmp/gpu-duck-overview.ppm \
   --json /tmp/gpu-duck-overview.json
 ```

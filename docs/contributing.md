@@ -29,6 +29,23 @@ Runtime changes should also run the named release gates:
 deno task test:fuzz
 ```
 
+## WebGPU tests on Linux
+
+Deno can select a software OpenGL driver such as llvmpipe. Compiling compute
+shaders on that driver can take minutes and several gigabytes of memory. To test
+Vulkan, inspect the adapter in the same shell first. If your Vulkan driver is
+outside the system search path, set `VK_DRIVER_FILES` to its JSON manifest.
+
+```sh
+export DENO_WEBGPU_BACKEND=vulkan
+deno eval 'console.log((await navigator.gpu?.requestAdapter())?.info)'
+deno task test
+```
+
+If the probe prints `undefined`, the suite skips adapter-dependent work. An
+adapter with `isFallbackAdapter: true` can verify correctness. Use a hardware
+adapter for performance measurements.
+
 ## Generated Output
 
 Generated example outputs are ignored local artifacts and are not published. Use
