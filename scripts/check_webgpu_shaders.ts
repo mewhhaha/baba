@@ -19,7 +19,7 @@ const chunkLog2 = chooseChunkLog2(16384);
 const shaders = {
   lexer: buildKernelSource(packed, chunkLog2, 16384, false),
   softwareLexer: buildKernelSource(packed, chunkLog2, 16384, true),
-  islands: buildIslandExecutorWgsl(1),
+  islands: buildIslandExecutorWgsl(),
 };
 
 // Chromium's Dawn checks WGSL uniformity even when Deno accepts a shader.

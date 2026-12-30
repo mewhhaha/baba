@@ -12,6 +12,7 @@ import {
   encodeCombinedWasmParserPlan,
   validateCombinedWasmParserPlan,
 } from "../src/runtime/wasm_plan.ts";
+import { GpuIslandExecutor } from "../src/runtime/webgpu/island_executor.ts";
 import {
   CpuFrontend,
   decodeGpuFrontendPlan,
@@ -273,6 +274,62 @@ function recursiveGroupPlan() {
   assertEquals(inspectGpuFrontendPlan(plan.content)?.rootLoopIsland, 1);
   return { grammar, metadata, plan };
 }
+
+Deno.test("island pipelines share compilation per device and retry a failed stage", async () => {
+  const plan = decodeGpuFrontendPlan(recursiveGroupPlan().plan.content);
+  const stages = new Set<string>();
+  let shaders = 0;
+  let buffers = 0;
+  let attempts = 0;
+  const createDevice = () => ({
+    limits: {
+      maxStorageBuffersPerShaderStage: 8,
+      maxBufferSize: 1 << 20,
+      maxStorageBufferBindingSize: 1 << 20,
+    },
+    createShaderModule() {
+      shaders++;
+      return {};
+    },
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipelineAsync({ compute }: GPUComputePipelineDescriptor) {
+      attempts++;
+      if (attempts === 1) return Promise.reject(new Error("test failure"));
+      assert(compute.entryPoint);
+      stages.add(compute.entryPoint);
+      return Promise.resolve({});
+    },
+    createBuffer() {
+      buffers++;
+      return { destroy: () => buffers-- };
+    },
+    queue: { writeBuffer() {} },
+  } as unknown as GPUDevice);
+  const device = createDevice();
+  const [failed] = await Promise.allSettled([
+    GpuIslandExecutor.create(device, plan),
+  ]);
+  assert(
+    failed.status === "rejected" && failed.reason.message === "test failure",
+  );
+  const [first, second] = await Promise.all([
+    GpuIslandExecutor.create(device, plan),
+    GpuIslandExecutor.create(device, plan),
+  ]);
+  assertEquals(shaders, 1);
+  assert(stages.has("contract_regions"));
+  assertEquals(attempts, stages.size + 1);
+  assertEquals(buffers, 2);
+  first.destroy();
+  assertEquals(buffers, 1);
+  second.destroy();
+  const other = await GpuIslandExecutor.create(createDevice(), plan);
+  assertEquals(shaders, 2);
+  assertEquals(attempts, stages.size * 2 + 1);
+  other.destroy();
+  assertEquals(buffers, 0);
+});
 
 Deno.test("CPU frontend honors the plan's contraction rounds without recursing past them", () => {
   const { grammar, metadata, plan } = recursiveGroupPlan();

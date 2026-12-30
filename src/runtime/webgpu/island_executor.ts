@@ -523,6 +523,58 @@ interface ExecutionLayout {
   readonly stagingWords: number;
 }
 
+// The shader reads the locator width from the execution header. Only pipeline
+// objects and layouts are shared. Plan bytes and work buffers stay per session.
+const DEVICE_KERNELS = new WeakMap<
+  GPUDevice,
+  ReturnType<typeof createIslandKernel>
+>();
+
+function createIslandKernel(device: GPUDevice) {
+  const module = device.createShaderModule({
+    code: buildIslandExecutorWgsl(),
+  });
+  const bindings: GPUBufferBindingLayout[] = [
+    { type: "read-only-storage" }, // compact records
+    { type: "read-only-storage" }, // source units
+    { type: "read-only-storage" }, // plan
+    { type: "storage" }, // arena
+    { type: "read-only-storage" }, // lexer metadata
+    { type: "storage" }, // candidates
+    { type: "storage" }, // scan scratch
+    { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 },
+    { type: "storage" }, // candidate tail
+  ];
+  const bindGroupLayout = device.createBindGroupLayout({
+    entries: bindings.map((buffer, binding) => ({
+      binding,
+      visibility: GPUShaderStage.COMPUTE,
+      buffer,
+    })),
+  });
+  const pipelineLayout = device.createPipelineLayout({
+    bindGroupLayouts: [bindGroupLayout],
+  });
+  const pipelines = new Map<string, Promise<GPUComputePipeline>>();
+  return {
+    bindGroupLayout,
+    compile(entryPoint: string) {
+      let pending = pipelines.get(entryPoint);
+      if (!pending) {
+        pending = device.createComputePipelineAsync({
+          layout: pipelineLayout,
+          compute: { module, entryPoint },
+        }).catch((error) => {
+          pipelines.delete(entryPoint);
+          throw error;
+        });
+        pipelines.set(entryPoint, pending);
+      }
+      return pending;
+    },
+  };
+}
+
 export class GpuIslandExecutor {
   readonly device: GPUDevice;
   readonly plan: GpuFrontendPlan;
@@ -570,30 +622,22 @@ export class GpuIslandExecutor {
     }
     const { words: packedPlan, candidateMultiplicity, nested, longRegions } =
       packPlan(plan);
-    const module = device.createShaderModule({
-      code: buildIslandExecutorWgsl(candidateMultiplicity),
-    });
-    const bindings: GPUBufferBindingLayout[] = [
-      { type: "read-only-storage" }, // compact records
-      { type: "read-only-storage" }, // source units
-      { type: "read-only-storage" }, // plan
-      { type: "storage" }, // arena
-      { type: "read-only-storage" }, // lexer metadata
-      { type: "storage" }, // candidates
-      { type: "storage" }, // scan scratch
-      { type: "uniform", hasDynamicOffset: true, minBindingSize: 32 },
-      { type: "storage" }, // candidate tail
-    ];
-    const bindGroupLayout = device.createBindGroupLayout({
-      entries: bindings.map((buffer, binding) => ({
-        binding,
-        visibility: GPUShaderStage.COMPUTE,
-        buffer,
-      })),
-    });
-    const pipelineLayout = device.createPipelineLayout({
-      bindGroupLayouts: [bindGroupLayout],
-    });
+    const planLimit = Math.min(
+      device.limits.maxBufferSize,
+      device.limits.maxStorageBufferBindingSize,
+    );
+    if (packedPlan.byteLength > planLimit) {
+      throw new GpuFrontendCapacityError(
+        "islandPlan",
+        packedPlan.byteLength,
+        planLimit,
+      );
+    }
+    let kernel = DEVICE_KERNELS.get(device);
+    if (!kernel) {
+      kernel = createIslandKernel(device);
+      DEVICE_KERNELS.set(device, kernel);
+    }
     const enabled = {
       core: true,
       delimiters: plan.boundaries.some((boundary) =>
@@ -606,24 +650,7 @@ export class GpuIslandExecutor {
     const pipelines = new Map<string, GPUComputePipeline>();
     for (const [entryPoint, feature] of Object.entries(PIPELINE_FEATURES)) {
       if (!enabled[feature]) continue;
-      pipelines.set(
-        entryPoint,
-        await device.createComputePipelineAsync({
-          layout: pipelineLayout,
-          compute: { module, entryPoint },
-        }),
-      );
-    }
-    const planLimit = Math.min(
-      device.limits.maxBufferSize,
-      device.limits.maxStorageBufferBindingSize,
-    );
-    if (packedPlan.byteLength > planLimit) {
-      throw new GpuFrontendCapacityError(
-        "islandPlan",
-        packedPlan.byteLength,
-        planLimit,
-      );
+      pipelines.set(entryPoint, await kernel.compile(entryPoint));
     }
     const planBuffer = device.createBuffer({
       label: "baba gpu frontend island plan",
@@ -641,7 +668,7 @@ export class GpuIslandExecutor {
       device,
       plan,
       pipelines,
-      bindGroupLayout,
+      kernel.bindGroupLayout,
       planBuffer,
       enabled,
       candidateMultiplicity,
@@ -1770,12 +1797,11 @@ function decodeExecution(
   };
 }
 
-export function buildIslandExecutorWgsl(candidateMultiplicity: number): string {
+export function buildIslandExecutorWgsl(): string {
   return String.raw`
 const TOKEN_WORDS: u32 = ${TOKEN_WORDS}u;
 const NODE_WORDS: u32 = ${NODE_WORDS}u;
 const EDGE_WORDS: u32 = ${EDGE_WORDS}u;
-const CANDIDATE_MULTIPLICITY: u32 = ${candidateMultiplicity}u;
 
 @group(0) @binding(0) var<storage, read> compact_records: array<u32>;
 @group(0) @binding(1) var<storage, read> source_units: array<u32>;
@@ -2216,17 +2242,18 @@ fn candidate_at_token_term(
   token_index: u32,
   token_terminal: u32,
 ) -> u32 {
-  let locator_base = plan[12u] + token_terminal * CANDIDATE_MULTIPLICITY;
+  let width = arena[22u];
+  let locator_base = plan[12u] + token_terminal * width;
   let lookup_offset = arena[26u];
   let slot_limit = arena[27u];
   var slot = 0u;
-  while (slot < CANDIDATE_MULTIPLICITY) {
+  while (slot < width) {
     let located = plan[locator_base + slot];
     if (located == 0u) {
       return 0xffffffffu;
     }
     if (located == island + 1u) {
-      let candidate_slot = token_index * CANDIDATE_MULTIPLICITY + slot;
+      let candidate_slot = token_index * width + slot;
       if (candidate_slot >= slot_limit) {
         return 0xffffffffu;
       }
@@ -2541,6 +2568,7 @@ fn locator_count(index: u32) -> u32 {
 @compute @workgroup_size(256)
 fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
   let candidate_slot = linear_invocation_index(invocation);
+  let width = arena[22u];
   if (candidate_slot >= dispatch_params.count) {
     return;
   }
@@ -2578,7 +2606,7 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     atomicStore(&candidates[15u], token_count);
   }
-  if (arena[0u] != 0u || candidate_slot >= token_count * CANDIDATE_MULTIPLICITY) {
+  if (arena[0u] != 0u || candidate_slot >= token_count * width) {
     return;
   }
   if (candidate_slot < token_count) {
@@ -2587,15 +2615,19 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     arena[arena[25u] + candidate_slot] = 0xffffffffu;
     arena[arena[28u] + candidate_slot] = scan_scratch[candidate_slot];
   }
-  let token_index = candidate_slot / CANDIDATE_MULTIPLICITY;
-  let slot = candidate_slot % CANDIDATE_MULTIPLICITY;
+  var token_index = candidate_slot;
+  var slot = 0u;
+  if (width > 1u) {
+    token_index = candidate_slot / width;
+    slot = candidate_slot % width;
+  }
   let token_terminal = terminal(token_index);
   if (token_terminal < 0i || u32(token_terminal) >= plan[11u]) {
     return;
   }
   let term_u = u32(token_terminal);
   let located = plan[
-    plan[12u] + term_u * CANDIDATE_MULTIPLICITY + slot
+    plan[12u] + term_u * width + slot
   ];
   if (located == 0u) {
     return;

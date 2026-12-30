@@ -57,12 +57,14 @@ runtime.dispose();
 
 There is no automatic CPU fallback and no partial program on failure. Use
 `CpuFrontend.create(plan)` explicitly when the caller wants the byte-parity
-oracle or owns a fallback policy. A runtime should be reused: adapter and device
-creation are far too expensive to repeat for each source.
+oracle or owns a fallback policy.
 
-Compiled frontends own grow-only execution buffers. Dispose a frontend when its
-session ends; disposing the runtime also disposes every remaining frontend.
-Neither operation is allowed while an ingestion or resident result is active.
+Reuse the runtime to avoid repeating adapter and device setup. Frontends on one
+device share the island shader and compile each required pipeline once, even
+when sessions start concurrently or use different grammars. Each frontend owns
+its plan and grow-only execution buffers. Dispose it when the session ends.
+Disposing the runtime also disposes every remaining frontend. Neither operation
+is allowed while an ingestion or resident result is active.
 
 `ingest()` sizes its device buffers before submission. An input that exceeds a
 buffer, binding, or dispatch limit raises `GpuFrontendCapacityError` naming the
