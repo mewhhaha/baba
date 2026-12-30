@@ -97,6 +97,60 @@ Deno.test("island locators propagate lexical starts through recursive groups", (
   );
 });
 
+Deno.test("island output bounds include wrappers and their incoming edges", () => {
+  const metadata = parseMetadata(JSON.stringify({
+    gpuFrontend: {
+      version: 3,
+      root: "module",
+      islands: ["module", "first", "leaf"].map((rule) => ({
+        rule,
+        boundary: { kind: "root" },
+      })),
+      semantics: { rules: {} },
+    },
+  }));
+  const source = 'module = first* ; first = leaf ; leaf = "x" ;';
+  const file = compile(source, { metadata }).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(file?.encoding === "binary");
+  const { capacity, execution } = decodeGpuFrontendPlan(file.content);
+  assertEquals(capacity.nodesPerToken, 2);
+  assertEquals(capacity.edgesPerToken, 3);
+  assertEquals(execution.bounds.nodesPerToken, 2);
+  assertEquals(execution.bounds.edgesPerToken, 3);
+  const frontend = CpuFrontend.create(file.content);
+  for (const input of ["", "x", "xxx"]) {
+    const maxNodes = 1 + input.length * capacity.nodesPerToken;
+    const maxEdges = input.length * capacity.edgesPerToken;
+    const result = frontend.ingest(input, { maxNodes, maxEdges });
+    assert(result.ok);
+    assertEquals(result.program.nodes.length / 8, maxNodes);
+    assertEquals(result.program.edges.length / 4, maxEdges);
+  }
+  assert(metadata.gpuFrontend);
+  metadata.gpuFrontend.limits = { maxNodesPerToken: 1, maxEdgesPerToken: 2 };
+  const errors = validateGrammar(source, { metadata });
+  assertEquals(errors.length, 2);
+  for (const error of errors) {
+    assertEquals(error.code, "GPU_FRONTEND_OUTPUT_BOUND_LIMIT");
+  }
+  assertEquals(
+    JSON.stringify(compile(source, { metadata }).diagnostics),
+    JSON.stringify(errors),
+  );
+  // A suffix gives the wrapper its own token. A pair covers both nodes.
+  const suffix = 'module = first ; first = leaf "!" ; leaf = "x" ;';
+  assertEquals(validateGrammar(suffix, { metadata }).length, 0);
+  metadata.gpuFrontend.islands[2].boundary = {
+    kind: "paired",
+    open: "(",
+    close: ")",
+  };
+  const pair = 'module = first ; first = leaf ; leaf = "(" leaf? ")" ;';
+  assertEquals(validateGrammar(pair, { metadata }).length, 0);
+});
+
 Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit", () => {
   const metadata = parseMetadata(JSON.stringify({
     version: 2,
@@ -409,6 +463,30 @@ Deno.test("GPU frontend reports malformed delimiter syntax deterministically", (
   assertEquals(result.diagnostics[0].code, "GPU_FRONTEND_MALFORMED_DELIMITER");
 });
 
+function nestedDuckSignatures() {
+  const type = "(".repeat(10) + "T" + ")".repeat(10);
+  return "module M where declare operators{};" +
+    [..."abcdefghij"].map((name) => `sig ${name}=${type};`).join("") +
+    "return{};";
+}
+
+Deno.test("GPU Duck output bounds cover nested type signatures", async () => {
+  const bytes = await examplePlan("gpu-duck");
+  const { capacity } = decodeGpuFrontendPlan(bytes);
+  assertEquals(capacity.nodesPerToken, 2);
+  assertEquals(capacity.edgesPerToken, 3);
+  const source = nestedDuckSignatures();
+  const result = CpuFrontend.create(bytes).ingest(source);
+  assert(result.ok);
+  const tokens = result.program.tokens.length / 4;
+  const nodes = result.program.nodes.length / 8;
+  const edges = result.program.edges.length / 4;
+  assert(
+    nodes > 1 + source.length && nodes <= 1 + tokens * capacity.nodesPerToken,
+  );
+  assert(edges > tokens * 2 && edges <= tokens * capacity.edgesPerToken);
+});
+
 Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", async () => {
   const bytes = await examplePlan("funcfuck");
   const plan = decodeGpuFrontendPlan(bytes);
@@ -422,6 +500,8 @@ Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", as
   assertEquals(inspection.throughput, "general");
   assertEquals(inspection.rootLoopIsland, null);
   assertEquals(inspection.islandCount, 7);
+  assertEquals(inspection.maxNodesPerToken, 1);
+  assertEquals(inspection.maxEdgesPerToken, 2);
   assert(inspection.islandTransitions > 0);
   assertEquals(inspection.locatorCount, 7);
   assert(inspection.denseTransitionBytes > 0);
@@ -899,6 +979,19 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       gpuDuck.program.types.join(","),
       cpuDuck.program.types.join(","),
     );
+    const signatures = nestedDuckSignatures();
+    const expected = CpuFrontend.create(gpuDuckPlan).ingest(signatures);
+    assert(expected.ok);
+    const actual = await gpuDuckFrontend.ingest(signatures, {
+      lexerCapacityRecords: expected.program.tokens.length / 4,
+    });
+    assert(actual.ok);
+    for (const field of ["tokens", "nodes", "edges"] as const) {
+      assertEquals(
+        actual.program[field].join(","),
+        expected.program[field].join(","),
+      );
+    }
     for (const declarationCount of [0, 1, 1024]) {
       const declarations: string[] = [];
       for (let index = 0; index < declarationCount; index += 1) {

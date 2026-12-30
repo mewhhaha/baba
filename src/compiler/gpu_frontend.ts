@@ -388,8 +388,9 @@ export function compileGpuFrontendPlan(
     return { diagnostics };
   }
 
-  const nodesPerToken = 1;
-  const edgesPerToken = 2;
+  const nodesPerToken = islandNodeBound(islands, contractionRounds);
+  // Each syntax token and each non-root node has one incoming edge.
+  const edgesPerToken = nodesPerToken + 1;
   const constraintsPerNode = semanticRecipes.reduce(
     (maximum, recipe) => Math.max(maximum, recipe.fields.length + 1),
     1,
@@ -537,6 +538,68 @@ export function compileGpuFrontendPlan(
   }
   statistics.packedBytes = packedBytes;
   return plan;
+}
+
+// The root has a dedicated slot. Charge every other node to its own
+// terminals, or pass its charge to the first child if it consumes none.
+function islandNodeBound(
+  islands: readonly GpuIslandTransducerPlan[],
+  rounds: number,
+): number {
+  let charged = new Set<number>();
+  const direct = new Uint32Array(islands.length);
+  const leading = islands.map(({ id, states, startState }) => {
+    const incoming = states.map(() => ({
+      island: [] as number[],
+      terminal: [] as number[],
+    }));
+    let pending: number[] = [];
+    for (const state of states) {
+      if (state.accepting) pending.push(state.id);
+      for (const { inputKind, input, target } of state.transitions) {
+        incoming[target][inputKind].push(state.id);
+        if (inputKind === "island") charged.add(input);
+      }
+    }
+
+    // Walk backward by number of direct terminals. Keep zero-terminal
+    // paths separate so a choice can both forward and absorb charges.
+    const children: number[] = [];
+    const seen = new Uint8Array(states.length);
+    for (let count = 0; pending.length; count++) {
+      const next: number[] = [];
+      for (const state of pending) {
+        if (seen[state]) continue;
+        seen[state] = 1;
+        for (const from of incoming[state].island) pending.push(from);
+        for (const from of incoming[state].terminal) next.push(from);
+      }
+      if (count === 0) {
+        for (const edge of states[startState].transitions) {
+          if (edge.inputKind === "island" && seen[edge.target]) {
+            children.push(edge.input);
+          }
+        }
+        seen.fill(0);
+      } else if (seen[startState]) {
+        direct[id] = count;
+        break;
+      }
+      pending = next;
+    }
+    return children;
+  });
+
+  let bound = 1;
+  for (let depth = 1; charged.size && depth <= rounds; depth++) {
+    const next = new Set<number>();
+    for (const id of charged) {
+      if (direct[id]) bound = Math.max(bound, Math.ceil(depth / direct[id]));
+      for (const child of leading[id]) next.add(child);
+    }
+    charged = next;
+  }
+  return bound;
 }
 
 function compileExecutionPlan(

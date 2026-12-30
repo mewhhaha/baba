@@ -10,8 +10,8 @@
   shaders in Chromium. Split large indirect dispatches across rows and skip
   pipelines the grammar cannot use. Software adapters share a single lexer
   pipeline for each sweep stage across all five segment sizes.
-- Reserve a GPU node for the root and preserve nested results with even
-  contraction limits. Flat grammars run one contraction pass and skip
+- Size GPU output for wrapper nodes and the root. Preserve nested results with
+  even contraction limits. Flat grammars run one contraction pass and skip
   reachability. Reuse the Wasm boundary proof to skip overlapping scans in
   repeated terminated regions. Skip impossible island starts when every path
   requires the same preceding syntax token.

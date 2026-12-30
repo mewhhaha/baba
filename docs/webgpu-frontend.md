@@ -68,9 +68,12 @@ is allowed while an ingestion or resident result is active.
 
 `ingest()` sizes its device buffers before submission. An input that exceeds a
 buffer, binding, or dispatch limit raises `GpuFrontendCapacityError` naming the
-buffer and adapter limit. The default node budget reserves the root in addition
-to one node per token. Use `lexerCapacityRecords`, `maxNodes` and `maxEdges` to
-supply tighter bounds. An explicit `maxNodes` includes the root.
+buffer and adapter limit. The compiler counts wrapper nodes that share a token
+with a child. For example, `module = first* ; first = leaf ; leaf = "x" ;` needs
+two nodes and three edges per token when all three rules are islands. The
+default budget adds one node for the root. Use `lexerCapacityRecords`,
+`maxNodes` and `maxEdges` to supply tighter bounds. An explicit `maxNodes`
+includes the root. Regenerate existing plans to pick up the corrected bounds.
 
 ### Keeping the Syntax IR on the GPU
 
