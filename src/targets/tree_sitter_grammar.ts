@@ -373,10 +373,11 @@ function renderRuleExpression(
         } else if (
           reference.kind === "rule" &&
           context.extraRules.has(reference.ruleId) &&
+          (!context.inlineRules.has(name) || path?.alias_ref) &&
           !path?.inline_path && !path?.hidden_path
         ) {
-          // An explicit child must reduce as ordinary syntax, even if
-          // the same rule also matches between tokens as an extra.
+          // Explicit extras must reduce as ordinary syntax. Native inlining
+          // already does this, but would apply an alias to each child.
           const hidden = `_baba-extra-${reference.ruleId}`;
           context.extraRules.set(reference.ruleId, hidden);
           rendered = `$["${hidden}"]`;

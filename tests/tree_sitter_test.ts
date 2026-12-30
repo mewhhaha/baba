@@ -423,6 +423,47 @@ Deno.test("recursive Tree-sitter extras preserve required children and captures"
   });
 });
 
+Deno.test("Tree-sitter inlines explicit extras and captures implicit ones", async () => {
+  const source = `token TEXT = /[b-y]+/ ;
+    module = "a" required:comment "z" named:comment ;
+    comment = "doc" TEXT ";" ;`;
+  const options = { name: "annotated", targets: ["tree-sitter"] } as const;
+  const extras = [{ kind: "rule" as const, name: "comment" }];
+  const module = { paths: { named: { alias_ref: "named_doc" } } };
+  const inline = compile(source, {
+    ...options,
+    metadata: { extras, inline: ["comment"], rules: { module } },
+  });
+  const hidden = compile(source, {
+    ...options,
+    metadata: {
+      extras,
+      rules: { module, comment: { paths: { "": { hidden_path: true } } } },
+    },
+  });
+  assert(inline.bundle && hidden.bundle);
+  for (const path of ["grammar.js", "queries/generated-highlights.scm"]) {
+    assertEquals(
+      generatedText(inline.bundle.files, path),
+      generatedText(hidden.bundle.files, path),
+    );
+  }
+  await withTreeSitter(inline.bundle, async (directory) => {
+    await Deno.writeTextFile(`${directory}/doc.txt`, "docx;adocy;zdocx;");
+    const tree = await runTreeSitter(directory, ["parse", "doc.txt"]);
+    assertIncludes(tree, "(comment [0, 0] - [0, 5]");
+    assertIncludes(tree, "required: (TEXT [0, 9] - [0, 10]");
+    assertIncludes(tree, "named: (named_doc [0, 12] - [0, 17]");
+    const captures = await runTreeSitter(directory, [
+      "query",
+      "queries/generated-highlights.scm",
+      "doc.txt",
+    ]);
+    assertEquals(captures.match(/ - comment,/g)?.length, 2);
+    assertEquals(captures.match(/ - keyword,/g)?.length, 5);
+  });
+});
+
 Deno.test("generated Tree-sitter scanner enforces contextual guards", async () => {
   const result = compile(
     `
