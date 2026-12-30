@@ -1779,13 +1779,19 @@ Deno.test("lex tape drops trivia and keeps error tokens", async () => {
     assertEquals(dropped.tokenTape.token(6), undefined);
     assertEquals(dropped.tokenTape.token(-1), undefined);
 
-    const withError = parser.lex("let # = 42;", { preserveTrivia: false });
+    const withError = parser.lex("let 😀\r\n= 42;  ", {
+      preserveTrivia: false,
+    });
     assertEquals(withError.diagnostics.length, 1);
     assertEquals(withError.diagnostics[0].code, "LEX_UNEXPECTED_CHARACTER");
     assertEquals(withError.diagnostics[0].span?.start, 4);
-    assertEquals(withError.diagnostics[0].span?.end, 5);
+    assertEquals(withError.diagnostics[0].span?.end, 6);
     assertEquals(withError.tokenTape.token(1)?.type, "error");
-    assertEquals(withError.tokenTape.token(1)?.text, "#");
+    assertEquals(withError.tokenTape.token(1)?.text, "😀");
+    assertEquals(withError.tokenTape.token(1)?.span.end, 6);
+    assertEquals(withError.tokenTape.token(2)?.span.start, 8);
+    assertEquals(withError.tokenTape.token(4)?.span.end, 13);
+    assertEquals(withError.tokenTape.token(5)?.span.start, 15);
 
     // The dropped-trivia tape must still be intact after the later calls.
     assertEquals(dropped.tokenTape.token(1)?.text, "x");

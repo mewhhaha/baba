@@ -969,6 +969,7 @@ interface ExternalRuntimeMetadata {
   readonly specs: readonly ExternalLexerSpec[];
   /** 1 when the lexer spec at that index produces a trivia-channel token. */
   readonly specIsTrivia: Uint8Array;
+  readonly hasTrivia: boolean;
   readonly acceptCandidatesByState: readonly (readonly number[])[];
   readonly terminalDisplays: readonly string[];
   readonly ruleNames: readonly string[];
@@ -1195,6 +1196,7 @@ function decodeExternalRuntimeMetadata(
     defaultPreserveTrivia,
     specs,
     specIsTrivia,
+    hasTrivia: specIsTrivia.includes(1),
     acceptCandidatesByState,
     terminalDisplays,
     ruleNames,
@@ -1713,11 +1715,11 @@ class ExternalIncrementalLexState {
     const width = WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
     for (let start = 0; start < count; start += MAX_INCREMENTAL_CHUNK_TOKENS) {
       const length = Math.min(MAX_INCREMENTAL_CHUNK_TOKENS, count - start);
-      const records = copyI32Tape(
+      const records = wasmI32View(
         view,
         tokenPtr + start * width * WASM_I32_BYTES,
         length * width,
-      );
+      ).slice();
       chunks.push(new ExternalIncrementalLexChunk(records, start, 0));
     }
     return new ExternalIncrementalLexState(chunks, count);
@@ -1924,10 +1926,6 @@ class ExternalIncrementalLexState {
   }
 }
 
-// Ordinary lexing needs only the public token data. Documents retain the
-// wider records for relexing, with an optional map for discarded trivia.
-const TAPE_TOKEN_WORDS = 3;
-
 class ExternalTokenTape implements TokenTape {
   private cache: (Token | undefined)[] | undefined;
 
@@ -1950,88 +1948,60 @@ class ExternalTokenTape implements TokenTape {
     ) {
       return undefined;
     }
-    let cache = this.cache;
-    if (cache === undefined) {
-      cache = [];
-      if (this.keptCount < 65536) cache = new Array(this.keptCount + 1);
-      this.cache = cache;
-    }
-    const cached = cache[index];
-    if (cached !== undefined) {
-      return cached;
-    }
-    let token: Token;
-    if (index === this.keptCount) {
-      token = externalEofToken(this.source.length);
-    } else if (this.state instanceof Int32Array) {
-      token = materializeExternalToken(
-        this.metadata,
-        this.source,
-        this.state,
-        index * TAPE_TOKEN_WORDS,
-        0,
-      );
-    } else {
-      let recordIndex = index;
-      if (this.keptRecordIndices !== null) {
-        recordIndex = this.keptRecordIndices[index];
-      }
-      const chunk = this.state.chunkForToken(recordIndex);
-      token = materializeExternalToken(
-        this.metadata,
-        this.source,
-        chunk.records,
-        (recordIndex - chunk.tokenStart) *
-          WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT,
-        chunk.offsetDelta,
-      );
-    }
-    cache[index] = token;
-    return token;
+    // Keep sparse reads on large documents cheap. A full lex is commonly
+    // scanned from the start, so reserve that cache on its first read.
+    const cache = this.cache ??= this.keptCount < 65536 ||
+        (index === 0 && this.state instanceof Int32Array)
+      ? new Array(this.keptCount + 1)
+      : [];
+    return cache[index] ??= this.materialize(index);
   }
-}
 
-function materializeExternalToken(
-  metadata: ExternalRuntimeMetadata,
-  source: string | ExternalSourceSnapshot,
-  records: Int32Array,
-  base: number,
-  offsetDelta: number,
-): Token {
-  const specIndex = records[base];
-  const rawStart = records[base + 1];
-  const rawEnd = records[base + 2];
-  if (
-    specIndex === undefined || rawStart === undefined || rawEnd === undefined
-  ) {
-    throw new Error("Wasm lexer token record is incomplete.");
-  }
-  const start = rawStart + offsetDelta;
-  const end = rawEnd + offsetDelta;
-  if (specIndex < 0) return externalErrorToken(source, start, end);
-  const spec = metadata.specs[specIndex];
-  if (spec === undefined) {
-    throw new Error("Wasm lexer emitted an unknown token spec.");
-  }
-  if (spec.type === "literal") {
+  private materialize(index: number): Token {
+    if (index === this.keptCount) {
+      return externalEofToken(this.source.length);
+    }
+    const { state, source, metadata } = this;
+    const record = this.keptRecordIndices?.[index] ?? index;
+    let specIndex: number, start: number, end: number;
+    if (state instanceof Int32Array) {
+      const base = record * 2;
+      start = state[base];
+      specIndex = state[base + 1];
+      end = state[base + 2];
+    } else {
+      const chunk = state.chunkForToken(record);
+      const base = (record - chunk.tokenStart) *
+        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+      specIndex = chunk.records[base];
+      start = chunk.records[base + 1] + chunk.offsetDelta;
+      end = chunk.records[base + 2] + chunk.offsetDelta;
+    }
+    if (specIndex < 0) return externalErrorToken(source, start, end);
+    const spec = metadata.specs[specIndex];
+    if (spec === undefined) {
+      throw new Error("Wasm lexer emitted an unknown token spec.");
+    }
+    if (spec.type === "literal") {
+      return {
+        type: "literal",
+        literal: spec.value,
+        text: spec.value,
+        span: { start, end },
+        channel: "main",
+      };
+    }
+    let text: string;
+    if (typeof source === "string") text = source.slice(start, end);
+    else text = source.sliceUnchecked(start, end);
     return {
-      type: "literal",
-      literal: spec.value,
-      text: spec.value,
+      type: "named",
+      kind: spec.name,
+      text,
       span: { start, end },
-      channel: "main",
+      channel: spec.channel,
     };
   }
-  let text: string;
-  if (typeof source === "string") text = source.slice(start, end);
-  else text = source.sliceUnchecked(start, end);
-  return {
-    type: "named",
-    kind: spec.name,
-    text,
-    span: { start, end },
-    channel: spec.channel,
-  };
 }
 
 interface ExternalIncrementalRelexResult {
@@ -2991,44 +2961,49 @@ function lexExternalWasmTape(
       ],
     };
   }
-  // Own the records before another call reuses or grows Wasm memory.
   const { rawTokenCount, tokenPtr } = lexed.records;
-  const view = new DataView(
-    wasm.memory.buffer,
+  const view = wasmI32View(
+    new DataView(wasm.memory.buffer),
     tokenPtr,
-    rawTokenCount * WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES,
+    rawTokenCount * WASM_TOKEN_RECORD_I32_COUNT,
   );
-  const records = new Int32Array(rawTokenCount * TAPE_TOKEN_WORDS);
+  // Raw tokens cover all input, including trivia and errors. The next
+  // start is the current end. Own both words before Wasm reuses its arena.
+  const records = new Int32Array(rawTokenCount * 2 + 1);
+  const kept = preserveTrivia || !metadata.hasTrivia
+    ? null
+    : new Int32Array(rawTokenCount);
+  let count = 0;
   const specIsTrivia = metadata.specIsTrivia;
   const diagnostics: ExternalLexDiagnostic[] = [];
-  let output = 0;
   for (
-    let address = 0;
-    address < view.byteLength;
-    address += WASM_TOKEN_RECORD_I32_COUNT * WASM_I32_BYTES
+    let index = 0, base = 0;
+    index < rawTokenCount;
+    index++, base += WASM_TOKEN_RECORD_I32_COUNT
   ) {
-    const spec = view.getInt32(address, true);
-    if (spec >= specIsTrivia.length) {
-      throw new Error("Wasm lexer emitted an unknown token spec.");
+    const spec = view[base];
+    const start = view[base + 1];
+    if ((spec >>> 0) >= specIsTrivia.length) {
+      if (spec >= 0) {
+        throw new Error("Wasm lexer emitted an unknown token spec.");
+      }
+      diagnostics.push(
+        externalUnexpectedCharacterSpan(source, start, view[base + 2]),
+      );
     }
-    if (!preserveTrivia && specIsTrivia[spec] === 1) continue;
-    const start = view.getInt32(address + WASM_I32_BYTES, true);
-    const end = view.getInt32(address + WASM_I32_BYTES * 2, true);
-    if (spec < 0) {
-      diagnostics.push(externalUnexpectedCharacterSpan(source, start, end));
-    }
-    records[output++] = spec;
-    records[output++] = start;
-    records[output++] = end;
+    records[index * 2] = start;
+    records[index * 2 + 1] = spec;
+    if (kept !== null && specIsTrivia[spec] !== 1) kept[count++] = index;
   }
+  records[rawTokenCount * 2] = source.length;
   return {
     source,
     tokenTape: new ExternalTokenTape(
       metadata,
       source,
       records,
-      null,
-      output / TAPE_TOKEN_WORDS,
+      kept,
+      kept === null ? rawTokenCount : count,
     ),
     diagnostics,
   };
@@ -3322,6 +3297,7 @@ function analyzeExternalIslandInRust(
     resultPtr,
   );
   const view = new DataView(wasm.memory.buffer);
+  const result = wasmI32View(view, resultPtr, WASM_ISLAND_RESULT_I32_COUNT);
   if (status !== WASM_ISLAND_STATUS_OK) {
     return {
       ok: false,
@@ -3331,24 +3307,15 @@ function analyzeExternalIslandInRust(
         source,
         view,
         records,
-        resultPtr,
+        result,
         status,
         maxParserActions,
       )],
     };
   }
-  const structuralTokenCount = view.getInt32(
-    resultPtr + WASM_ISLAND_RESULT_STRUCTURAL_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const regionCount = view.getInt32(
-    resultPtr + WASM_ISLAND_RESULT_REGION_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const transitionFieldCount = view.getInt32(
-    resultPtr + WASM_ISLAND_RESULT_FIELD_COUNT * WASM_I32_BYTES,
-    true,
-  );
+  const structuralTokenCount = result[WASM_ISLAND_RESULT_STRUCTURAL_COUNT];
+  const regionCount = result[WASM_ISLAND_RESULT_REGION_COUNT];
+  const transitionFieldCount = result[WASM_ISLAND_RESULT_FIELD_COUNT];
   if (
     structuralTokenCount < 0 ||
     structuralTokenCount > records.rawTokenCount ||
@@ -3485,18 +3452,12 @@ function externalIslandStatusDiagnostic(
   source: string | ExternalSourceSnapshot,
   view: DataView,
   records: ExternalWasmIslandRecords,
-  resultPtr: number,
+  result: Int32Array,
   status: number,
   maxParserActions: number,
 ): ExternalParseDiagnostic {
-  const recordIndex = view.getInt32(
-    resultPtr + WASM_ISLAND_RESULT_ERROR_RECORD * WASM_I32_BYTES,
-    true,
-  );
-  const state = view.getInt32(
-    resultPtr + WASM_ISLAND_RESULT_ERROR_STATE * WASM_I32_BYTES,
-    true,
-  );
+  const recordIndex = result[WASM_ISLAND_RESULT_ERROR_RECORD];
+  const state = result[WASM_ISLAND_RESULT_ERROR_STATE];
   if (status === WASM_ISLAND_STATUS_LEXICAL) {
     const record = externalWasmTokenRecord(
       view,
@@ -3679,79 +3640,61 @@ function materializeExternalIslandCursorInRust(
     );
   }
   const view = new DataView(wasm.memory.buffer);
-  const returnedTokenCount = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_TOKEN_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const returnedRuleCount = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_RULE_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const returnedChildCount = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_CHILD_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const returnedFieldCount = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_FIELD_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const returnedValueCount = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_VALUE_COUNT * WASM_I32_BYTES,
-    true,
-  );
-  const rootRef = view.getInt32(
-    analysis.resultPtr + WASM_ISLAND_RESULT_ROOT_REF * WASM_I32_BYTES,
-    true,
+  const result = wasmI32View(
+    view,
+    analysis.resultPtr,
+    WASM_ISLAND_RESULT_I32_COUNT,
   );
   if (
-    returnedTokenCount !== tokenCount ||
-    returnedRuleCount !== ruleCount ||
-    returnedChildCount !== childCount ||
-    returnedFieldCount !== fieldCount ||
-    returnedValueCount !== valueCount ||
-    rootRef !== 0
+    result[WASM_ISLAND_RESULT_TOKEN_COUNT] !== tokenCount ||
+    result[WASM_ISLAND_RESULT_RULE_COUNT] !== ruleCount ||
+    result[WASM_ISLAND_RESULT_CHILD_COUNT] !== childCount ||
+    result[WASM_ISLAND_RESULT_FIELD_COUNT] !== fieldCount ||
+    result[WASM_ISLAND_RESULT_VALUE_COUNT] !== valueCount ||
+    result[WASM_ISLAND_RESULT_ROOT_REF] !== 0
   ) {
     throw new Error("Rust island materializer returned invalid tape counts.");
   }
-  const ruleRecords = copyI32Tape(
+  const ruleRecords = wasmI32View(
     view,
     rulePtr,
     ruleCount * WASM_CURSOR_RULE_RECORD_I32_COUNT,
-  );
+  ).slice();
   // Without trivia, a region's child tokens are exactly its token range.
   // Only preserved trivia requires an explicit mapping to raw token indices.
   let childRefs: Int32Array | undefined;
   if (preserveTrivia) {
+    const children = wasmI32View(
+      view,
+      childPtr,
+      childCount * WASM_CURSOR_CHILD_RECORD_I32_COUNT,
+    );
     childRefs = new Int32Array(childCount);
     for (let index = 0; index < childCount; index++) {
-      childRefs[index] = view.getInt32(
-        childPtr + index * WASM_CURSOR_CHILD_RECORD_I32_COUNT * WASM_I32_BYTES,
-        true,
-      );
+      childRefs[index] = children[index * WASM_CURSOR_CHILD_RECORD_I32_COUNT];
     }
   }
-  // The strict island materializer emits one reference per field. Resolve
-  // that indirection once, while both arrays still live in Wasm memory.
-  const fieldRecords = new Int32Array(
+  // Resolve each field's indirect value in the detached copy.
+  const fieldRecords = wasmI32View(
+    view,
+    fieldPtr,
     fieldCount * WASM_CURSOR_FIELD_RECORD_I32_COUNT,
+  ).slice();
+  const values = wasmI32View(
+    view,
+    valuePtr,
+    valueCount * WASM_CURSOR_VALUE_RECORD_I32_COUNT,
   );
   for (
-    let index = 0;
+    let index = 1;
     index < fieldRecords.length;
     index += WASM_CURSOR_FIELD_RECORD_I32_COUNT
   ) {
-    const field = fieldPtr + index * WASM_I32_BYTES;
-    const valueId = view.getInt32(field + WASM_I32_BYTES, true);
-    const value = valuePtr +
-      valueId * WASM_CURSOR_VALUE_RECORD_I32_COUNT * WASM_I32_BYTES;
-    if (
-      valueId < 0 || valueId >= valueCount ||
-      view.getInt32(value, true) !== externalCursorValueRef
-    ) {
+    const value = fieldRecords[index] * WASM_CURSOR_VALUE_RECORD_I32_COUNT;
+    if (values[value] !== externalCursorValueRef) {
       throw new Error("Rust island field has no cursor reference.");
     }
-    fieldRecords[index] = view.getInt32(field, true);
-    fieldRecords[index + 1] = view.getInt32(value + WASM_I32_BYTES, true);
+    fieldRecords[index] = values[value + 1];
   }
   // Documents already own their immutable lexer records. The Rust arena
   // is scratch space, so only ordinary parses need a detached token copy.
@@ -3764,11 +3707,11 @@ function materializeExternalIslandCursorInRust(
     }
     tokenRecords = incremental;
   } else {
-    tokenRecords = copyI32Tape(
+    tokenRecords = wasmI32View(
       view,
       analysis.records.tokenPtr,
       tokenCount * WASM_TOKEN_RECORD_I32_COUNT,
-    );
+    ).slice();
   }
   const tape = new ExternalCursorTapeView(
     metadata,
@@ -3778,18 +3721,20 @@ function materializeExternalIslandCursorInRust(
     childRefs,
     fieldRecords,
   );
-  const root = tape.cursorForRuleRef(rootRef);
+  const root = tape.cursorForRuleRef(0);
   if (incremental !== undefined) externalCursorTapeByRoot.set(root, tape);
   return root;
 }
 
-function copyI32Tape(
+// Borrow a little-endian tape for one Wasm call. Anything retained by a
+// document, token tape or cursor must own a copy before memory is reused.
+function wasmI32View(
   view: DataView,
   ptr: number,
   count: number,
 ): Int32Array {
   if (hostLittleEndian) {
-    return new Int32Array(view.buffer, ptr, count).slice();
+    return new Int32Array(view.buffer, ptr, count);
   }
   const output = new Int32Array(count);
   for (let index = 0; index < count; index++) {
