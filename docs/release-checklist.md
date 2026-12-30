@@ -5,6 +5,10 @@ Run these checks before publishing:
 ```sh
 deno fmt --check
 deno lint
+for crate in src/compiler/*_rs src/targets/runtime/*_rs; do
+  cargo fmt --manifest-path "$crate/Cargo.toml" --check
+  cargo clippy --manifest-path "$crate/Cargo.toml" --target wasm32-unknown-unknown --release --locked -- -D warnings
+done
 deno task check:grammar-rs
 deno task build:island-parser:check
 deno task build:wasm-engine:check

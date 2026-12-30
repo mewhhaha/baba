@@ -1513,17 +1513,19 @@ fn next_structural_record(
     raw_count
 }
 
+struct IslandFailure {
+    record: i32,
+    state: i32,
+}
+
 #[cold]
 #[inline(never)]
 fn analyze_island_post_error_tail(
-    tokens: i32,
-    raw_count: i32,
+    (tokens, raw_count): (i32, i32),
     mut record_index: i32,
-    max_actions: i32,
-    mut structural_count: i32,
+    (max_actions, mut structural_count): (i32, i32),
     mut parse_status: i32,
-    mut error_record: i32,
-    mut state: i32,
+    mut failure: IslandFailure,
     plan: &IslandRuntimePlan,
     result: i32,
 ) -> i32 {
@@ -1554,8 +1556,8 @@ fn analyze_island_post_error_tail(
             }
             if structural_count == max_actions {
                 parse_status = ISLAND_STATUS_TRACE_LIMIT;
-                error_record = record_index;
-                state = start_state;
+                failure.record = record_index;
+                failure.state = start_state;
             }
             structural_count += 1;
         }
@@ -1571,7 +1573,7 @@ fn analyze_island_post_error_tail(
     if parse_status == ISLAND_STATUS_INVALID {
         return ISLAND_STATUS_INVALID;
     }
-    return_island_failure(parse_status, result, error_record, state)
+    return_island_failure(parse_status, result, failure.record, failure.state)
 }
 
 #[cold]
@@ -1647,6 +1649,17 @@ pub extern "C" fn analyze_island_records(
     }
     let fused_ptr = core::ptr::addr_of!(ISLAND_FUSED_TRANS) as usize;
 
+    let post_error = |index, count, status, record, state| {
+        analyze_island_post_error_tail(
+            (tokens, raw_count),
+            index + 1,
+            (max_actions, count),
+            status,
+            IslandFailure { record, state },
+            &plan,
+            result,
+        )
+    };
     let mut structural_count = 0;
     let mut state = start_state;
     let mut region_count = 0;
@@ -1681,17 +1694,12 @@ pub extern "C" fn analyze_island_records(
                 return ISLAND_STATUS_INVALID;
             }
             if structural_count == max_actions {
-                return analyze_island_post_error_tail(
-                    tokens,
-                    raw_count,
-                    record_index + 1,
-                    max_actions,
+                return post_error(
+                    record_index,
                     structural_count + 1,
                     ISLAND_STATUS_TRACE_LIMIT,
                     record_index,
                     start_state,
-                    &plan,
-                    result,
                 );
             }
             structural_count += 1;
@@ -1711,18 +1719,7 @@ pub extern "C" fn analyze_island_records(
                 } else {
                     ISLAND_STATUS_INVALID
                 };
-                return analyze_island_post_error_tail(
-                    tokens,
-                    raw_count,
-                    record_index + 1,
-                    max_actions,
-                    structural_count,
-                    status,
-                    record_index,
-                    state,
-                    &plan,
-                    result,
-                );
+                return post_error(record_index, structural_count, status, record_index, state);
             }
             if (packed >> 8) > 0 {
                 transition_field_count += 1;
@@ -1733,17 +1730,12 @@ pub extern "C" fn analyze_island_records(
                 if accepting_mask & (1 << state) == 0 {
                     let err_rec =
                         next_structural_record(tokens, raw_count, record_index + 1, &plan);
-                    return analyze_island_post_error_tail(
-                        tokens,
-                        raw_count,
-                        record_index + 1,
-                        max_actions,
+                    return post_error(
+                        record_index,
                         structural_count,
                         ISLAND_STATUS_UNEXPECTED,
                         err_rec,
                         state,
-                        &plan,
-                        result,
                     );
                 }
                 region_count += 1;
@@ -1779,17 +1771,12 @@ pub extern "C" fn analyze_island_records(
                 return ISLAND_STATUS_INVALID;
             }
             if structural_count == max_actions {
-                return analyze_island_post_error_tail(
-                    tokens,
-                    raw_count,
-                    record_index + 1,
-                    max_actions,
+                return post_error(
+                    record_index,
                     structural_count + 1,
                     ISLAND_STATUS_TRACE_LIMIT,
                     record_index,
                     start_state,
-                    &plan,
-                    result,
                 );
             }
             structural_count += 1;
@@ -1808,18 +1795,7 @@ pub extern "C" fn analyze_island_records(
                 } else {
                     ISLAND_STATUS_INVALID
                 };
-                return analyze_island_post_error_tail(
-                    tokens,
-                    raw_count,
-                    record_index + 1,
-                    max_actions,
-                    structural_count,
-                    status,
-                    record_index,
-                    state,
-                    &plan,
-                    result,
-                );
+                return post_error(record_index, structural_count, status, record_index, state);
             }
             if unsafe {
                 core::ptr::read_unaligned((fields_ptr + (transition_index << 2)) as *const i32)
@@ -1833,17 +1809,12 @@ pub extern "C" fn analyze_island_records(
                 if accepting_mask & (1 << state) == 0 {
                     let err_rec =
                         next_structural_record(tokens, raw_count, record_index + 1, &plan);
-                    return analyze_island_post_error_tail(
-                        tokens,
-                        raw_count,
-                        record_index + 1,
-                        max_actions,
+                    return post_error(
+                        record_index,
                         structural_count,
                         ISLAND_STATUS_UNEXPECTED,
                         err_rec,
                         state,
-                        &plan,
-                        result,
                     );
                 }
                 region_count += 1;
@@ -2061,36 +2032,24 @@ pub extern "C" fn materialize_island_records(
     {
         return ISLAND_STATUS_INVALID;
     }
+    let tape = CursorTapeArena {
+        rules,
+        rule_capacity,
+        rule_count: 1,
+        children,
+        child_capacity,
+        child_count: 0,
+        fields,
+        field_capacity,
+        field_count: 0,
+        values,
+        value_capacity,
+        value_count: 0,
+    };
     if preserve_trivia == 1 {
-        materialize_island_records_impl::<true>(
-            source_length,
-            tokens,
-            raw_count,
-            rules,
-            rule_capacity,
-            children,
-            child_capacity,
-            fields,
-            field_capacity,
-            values,
-            value_capacity,
-            result,
-        )
+        materialize_island_records_impl::<true>(source_length, tokens, raw_count, tape, result)
     } else {
-        materialize_island_records_impl::<false>(
-            source_length,
-            tokens,
-            raw_count,
-            rules,
-            rule_capacity,
-            children,
-            child_capacity,
-            fields,
-            field_capacity,
-            values,
-            value_capacity,
-            result,
-        )
+        materialize_island_records_impl::<false>(source_length, tokens, raw_count, tape, result)
     }
 }
 
@@ -2098,14 +2057,7 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
     source_length: i32,
     tokens: i32,
     raw_count: i32,
-    rules: i32,
-    rule_capacity: i32,
-    children: i32,
-    child_capacity: i32,
-    fields: i32,
-    field_capacity: i32,
-    values: i32,
-    value_capacity: i32,
+    arena: CursorTapeArena,
     result: i32,
 ) -> i32 {
     let plan = load_island_runtime_plan();
@@ -2131,20 +2083,7 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
     let fused_ptr = core::ptr::addr_of!(ISLAND_FUSED_TRANS) as usize;
     let mut state = start_state;
     let mut cursor_token_count = 0;
-    let mut tape = CursorTapeArena {
-        rules,
-        rule_capacity,
-        rule_count: 1,
-        children,
-        child_capacity,
-        child_count: 0,
-        fields,
-        field_capacity,
-        field_count: 0,
-        values,
-        value_capacity,
-        value_count: 0,
-    };
+    let mut tape = arena;
     let mut region_count = 0;
     let mut region_token_count = 0;
     let mut region_rule = -1;
@@ -2300,8 +2239,9 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
         raw_ptr += 16;
         record_index += 1;
     }
-    if PRESERVE_TRIVIA && pending_region {
-        if !finalize_cursor_region(
+    if PRESERVE_TRIVIA
+        && pending_region
+        && !finalize_cursor_region(
             tokens,
             &tape,
             RegionCursorRange {
@@ -2314,9 +2254,9 @@ fn materialize_island_records_impl<const PRESERVE_TRIVIA: bool>(
                 field_count: region_field_count,
             },
             region_rule_id,
-        ) {
-            return ISLAND_STATUS_INVALID;
-        }
+        )
+    {
+        return ISLAND_STATUS_INVALID;
     }
     if region_token_count != 0 || tape.rule_count != region_count + 1 {
         return ISLAND_STATUS_INVALID;

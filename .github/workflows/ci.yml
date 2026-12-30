@@ -29,8 +29,15 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install 1.94.0 --profile minimal
+          rustup toolchain install 1.94.0 --profile minimal --component rustfmt,clippy
           rustup target add wasm32-unknown-unknown --toolchain 1.94.0
+
+      - name: Check Rust formatting and Wasm targets
+        run: |
+          for crate in src/compiler/*_rs src/targets/runtime/*_rs; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --check
+            cargo clippy --manifest-path "$crate/Cargo.toml" --target wasm32-unknown-unknown --release --locked -- -D warnings
+          done
 
       - uses: bytecodealliance/actions/wasm-tools/setup@v1
 
