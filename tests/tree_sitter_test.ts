@@ -250,13 +250,35 @@ Deno.test("all targets emit grammar.js and the Wasm bundle", () => {
   assert(paths.includes("wasm/parser.wasm"));
 });
 
-Deno.test("generated grammar.js builds and parses with Tree-sitter", async () => {
+Deno.test("Tree-sitter queries match aliases, inline rules and token wrappers", async () => {
   const metadata = parseMetadata(JSON.stringify({
     version: 2,
+    inline: ["flags", "mark"],
+    queries: {
+      highlights: {
+        entries: [
+          { literal: "yes", capture: "keyword" },
+          {
+            literal: "yes",
+            parent: "module",
+            field: "second",
+            capture: "constant",
+          },
+          { literal: "on", capture: "keyword" },
+        ],
+      },
+    },
     rules: {
       module: {
-        paths: { name: { alias_ref: "function_name" } },
+        paths: {
+          name: { alias_ref: "function_name" },
+          words: { alias_ref: "entries" },
+          body: { alias_node: "commands" },
+          first: { alias_ref: "start" },
+          second: { alias_ref: "finish" },
+        },
       },
+      unit: { token: { kind: "token" } },
       hidden_name: {
         paths: { "": { hidden_path: true } },
       },
@@ -266,18 +288,35 @@ Deno.test("generated grammar.js builds and parses with Tree-sitter", async () =>
     `
       token IDENT = /[a-z]+/ ;
       skip WS = /[ \\t\\r\\n]+/ ;
-      module = name:IDENT hidden_name ;
-      hidden_name = "(" IDENT ")" ;
+      module = name:IDENT hidden_name words:list body:("do"+) flags mark unit
+               first:answer number second:answer ;
+      answer = "yes" ;
+      number = "" ;
+      hidden_name = "(" "fn" IDENT ")" ;
+      list = "as"+ ;
+      flags = "var"+ ;
+      mark = "on" ;
+      unit = "x" "y" ;
     `,
     { name: "tiny", targets: ["tree-sitter"], metadata },
   );
   assert(result.bundle);
 
   await withTreeSitter(result.bundle, async (directory) => {
-    await Deno.writeTextFile(`${directory}/sample.tiny`, "name(other)");
+    await Deno.writeTextFile(
+      `${directory}/sample.tiny`,
+      "name(fn other) as do var on xy yes yes",
+    );
     const parsed = await runTreeSitter(directory, ["parse", "sample.tiny"]);
     assertIncludes(parsed, "(source_file");
     assertNotIncludes(parsed, "ERROR");
+    const captures = await runTreeSitter(directory, [
+      "query",
+      "queries/generated-highlights.scm",
+      "sample.tiny",
+    ]);
+    assertEquals(captures.match(/ - keyword,/g)?.length, 7);
+    assertEquals(captures.match(/ - constant,/g)?.length, 1);
   });
 });
 

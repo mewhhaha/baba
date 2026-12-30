@@ -187,6 +187,12 @@ root-level `extras` array adds regex or rule extras beyond those declarations.
 `word`, `supertypes`, `conflicts`, `inline`, and `rules` are validated against
 the analyzed grammar before `grammar.js` is emitted.
 
+Generated highlights follow aliases and inline rules to the nodes visible in the
+parse tree. A literal selector on a rule renamed at multiple use sites matches
+those aliases. Specify `parent` and `field` to select one occurrence. Literals
+inside a compound `token` have no separate nodes, so use the named token in a
+query.
+
 For highlight selectors, choose exactly one of `node` and `literal`. A `field`
 requires a `parent`. Entries in `queries.highlights.defaults.ignore` always
 require a `parent`. Invalid selectors report `METADATA_SHAPE_ERROR` with the

@@ -5,6 +5,7 @@ import type {
   TreeSitterCaptureQueryEntry,
   TreeSitterCaptureSelectorMetadata,
   TreeSitterInjectionQueryEntry,
+  TreeSitterPathMetadata,
   TreeSitterRainbowsMetadata,
 } from "../ast.ts";
 import type { AnalyzedExpression, AnalyzedGrammar } from "../compiler/ir.ts";
@@ -72,28 +73,23 @@ export function generateAnalyzedTreeSitterQueries(
     }
   }
 
-  const reachableLiterals = new Set<string>();
   for (const literalId of analyzed.reachableLiterals) {
     const literal = analyzed.literals[literalId];
     if (literal === undefined) {
       throw new Error("Tree-sitter query generation found an unknown literal.");
     }
-    reachableLiterals.add(literal.value);
   }
 
   const queries = metadata.queries;
+  const inferred = collectHighlights(analyzed, metadata);
   return {
-    "highlights.scm": generateHighlightsQuery(
-      analyzed,
-      reachableLiterals,
-      metadata,
-    ),
+    "highlights.scm": generateHighlightsQuery(analyzed, metadata, inferred),
     "locals.scm": renderCaptureQuery(queries?.locals),
     "folds.scm": renderCaptureQuery(queries?.folds),
     "indents.scm": renderCaptureQuery(queries?.indents),
     "tags.scm": renderCaptureQuery(queries?.tags),
     "textobjects.scm": renderCaptureQuery(queries?.textobjects),
-    "rainbows.scm": generateRainbowsQuery(reachableLiterals, queries?.rainbows),
+    "rainbows.scm": generateRainbowsQuery(inferred.literals, queries?.rainbows),
     "injections.scm": generateInjectionsQuery(queries?.injections),
   };
 }
@@ -239,17 +235,13 @@ function indexSuppressions(
 
 function generateHighlightsQuery(
   analyzed: AnalyzedGrammar,
-  literals: ReadonlySet<string>,
   metadata: BabaMetadata,
+  { rich, literals, named, wrappers, keywords, identifiers, uses }: ReturnType<
+    typeof collectHighlights
+  >,
 ): string {
   const highlights = metadata.queries?.highlights;
-  const rich = highlights?.defaults?.mode !== "minimal";
   const suppressed = indexSuppressions(highlights?.defaults?.suppress);
-  const { named, wrappers, keywords, identifiers } = collectHighlights(
-    analyzed,
-    rich,
-    highlights?.entries.some((entry) => "literal" in entry) === true,
-  );
   const seen = new Set<string>();
   const lines: string[] = [];
   if (highlights !== undefined) {
@@ -258,24 +250,41 @@ function generateHighlightsQuery(
         lines.push(capture.pattern);
         continue;
       }
-      let entry = capture;
-      if (capture.literal !== undefined) {
-        const wrapper = wrappers.get(capture.literal);
-        if (wrapper !== undefined && wrapper !== null) {
-          entry = {
-            parent: capture.parent,
-            field: capture.field,
-            node: wrapper,
-            capture: capture.capture,
-          };
-        }
+      const wrapper = capture.literal && wrappers.get(capture.literal);
+      if (!wrapper) {
+        explicit(capture);
+        continue;
       }
-      seen.add(captureSelectorKey(entry));
-      lines.push(renderCaptureMetadata(entry));
+
+      // A literal wrapper may be visible by more than one name. Keep a
+      // literal selector too when an inline use exposes the literal itself.
+      const { parent, field } = capture;
+      const use = uses.get(wrapper);
+      let resolved = false;
+      for (const node of use?.names || [wrapper]) {
+        if (
+          parent && use?.selectors &&
+          !use.selectors.has(captureSelectorKey({ parent, field, node }))
+        ) continue;
+        explicit({ parent, field, node, capture: capture.capture });
+        resolved = true;
+      }
+      if (
+        !resolved ||
+        use?.callers.some((site) =>
+          (!parent || site.parent === parent) &&
+          (!field || site.field === field)
+        )
+      ) explicit(capture);
     }
   }
 
-  function push(
+  function explicit(entry: TreeSitterCaptureMetadata) {
+    seen.add(captureSelectorKey(entry));
+    lines.push(renderCaptureMetadata(entry));
+  }
+
+  function emit(
     entry: TreeSitterCaptureMetadata,
     key = captureSelectorKey(entry),
   ) {
@@ -283,6 +292,35 @@ function generateHighlightsQuery(
     seen.add(key);
     lines.push(renderCaptureMetadata(entry));
   }
+
+  // Native inlining takes the outer field. Baba path expansion renders
+  // the child expression directly, preserving its own field instead.
+  function addDefault(entry: TreeSitterCaptureMetadata, key?: string) {
+    const source = entry.parent || entry.node;
+    const use = source && uses.get(source);
+    if (!use) return emit(entry, key);
+    if (suppressed(entry)) return;
+    if (!entry.parent) {
+      for (const node of use.names) emit({ ...entry, node });
+      return;
+    }
+    for (const parent of use.names) emit({ ...entry, parent });
+    if (!use.callers.length) return;
+    const pending = new Set(use.callers);
+    for (const site of pending) {
+      let field = site.field || entry.field;
+      if (site.expanded && entry.field) field = entry.field;
+      const inherited = uses.get(site.parent);
+      if (!inherited) emit({ ...entry, parent: site.parent, field });
+      else {
+        for (const parent of inherited.names) {
+          emit({ ...entry, parent, field });
+        }
+        for (const parent of inherited.callers) pending.add(parent);
+      }
+    }
+  }
+
   for (const literal of [...literals].sort()) {
     if (named.has(literal)) continue;
     let capture = "operator";
@@ -291,19 +329,22 @@ function generateHighlightsQuery(
       capture = "keyword";
     } else if (BRACKETS.includes(literal)) capture = "punctuation.bracket";
     else if (DELIMITERS.includes(literal)) capture = "punctuation.delimiter";
-    push({ literal, capture });
+    addDefault({ literal, capture });
   }
 
   if (rich) {
     for (const [key, entry] of sortedCaptures(keywords)) {
       if (entry.literal !== undefined && !named.has(entry.literal)) {
-        push(entry, key);
+        addDefault(entry, key);
       }
     }
     for (const rule of analyzed.rules) {
-      if (!analyzed.reachableRules.has(rule.id)) continue;
+      if (
+        !analyzed.reachableRules.has(rule.id) ||
+        analyzed.emptyOnlyRules.has(rule.id)
+      ) continue;
       const capture = namedCapture(rule.name);
-      if (capture !== undefined) push({ node: rule.name, capture });
+      if (capture !== undefined) addDefault({ node: rule.name, capture });
     }
     for (const token of analyzed.tokens) {
       if (token.kind !== "skip" && !analyzed.reachableTokens.has(token.id)) {
@@ -311,9 +352,11 @@ function generateHighlightsQuery(
       }
       const capture = namedCapture(token.name);
       if (token.kind === "skip" && capture !== "comment") continue;
-      if (capture !== undefined) push({ node: token.name, capture });
+      if (capture !== undefined) addDefault({ node: token.name, capture });
     }
-    for (const [key, entry] of sortedCaptures(identifiers)) push(entry, key);
+    for (const [key, entry] of sortedCaptures(identifiers)) {
+      addDefault(entry, key);
+    }
   }
   if (!lines.length) return "";
   return `${lines.join("\n")}\n`;
@@ -330,9 +373,13 @@ function sortedCaptures(entries: Captures) {
 // selector. Any anonymous occurrence prevents that wrapper substitution.
 function collectHighlights(
   analyzed: AnalyzedGrammar,
-  rich: boolean,
-  resolveWrappers: boolean,
+  metadata: BabaMetadata,
 ) {
+  const highlights = metadata.queries?.highlights;
+  const rich = highlights?.defaults?.mode !== "minimal";
+  const resolveWrappers =
+    highlights?.entries.some((entry) => "literal" in entry) === true;
+  const literals = new Set<string>();
   const named = new Set<string>();
   const wrappers = new Map<string, string | null>();
   const keywords: Captures = new Map();
@@ -340,36 +387,60 @@ function collectHighlights(
   const identifierNames = new Map<string, boolean>();
   const terminals: string[] = [];
   let literalOnly: boolean;
+  let expressionRoot: AnalyzedExpression;
+  let paths: Record<string, TreeSitterPathMetadata> | undefined;
+  const inline = new Set(metadata.inline);
+  type Site = { parent: string; field?: string; expanded: boolean };
+  type Use = {
+    names: Set<string>;
+    callers: Site[];
+    selectors?: Set<string>;
+  };
+  const uses = new Map<string, Use>();
 
   for (const rule of analyzed.rules) {
     if (!analyzed.reachableRules.has(rule.id)) continue;
     const { name: parent, expression } = rule;
-    if (expression.kind === "literal") {
-      const literal = expression.value;
-      named.add(literal);
-      if (resolveWrappers && wrappers.get(literal) !== null) {
-        wrappers.set(literal, parent);
-      }
-      continue;
-    }
+    const shape = metadata.rules?.[parent];
+    if (shape?.token && expression.kind !== "literal") continue;
+    expressionRoot = expression;
+    paths = shape?.paths;
 
     literalOnly = true;
     terminals.length = 0;
-    visit(expression, parent);
+    let root = paths?.[""];
+    if (root?.hidden_path) root = undefined;
+    visit(expression, parent, undefined, root);
     if (literalOnly) {
       for (const terminal of terminals) named.add(terminal);
     }
   }
-  return { named, wrappers, keywords, identifiers };
+  const root = analyzed.rules[analyzed.rootRule].name;
+  uses.get(root)?.names.add(root);
+  return { rich, literals, named, wrappers, keywords, identifiers, uses };
 
   function visit(
     node: AnalyzedExpression,
     parent: string,
     field?: string,
+    path?: TreeSitterPathMetadata,
   ): void {
+    if (path?.alias_node) {
+      parent = path.alias_node;
+      field = undefined;
+    }
     switch (node.kind) {
       case "literal": {
         const literal = node.value;
+        if (!literal) return;
+        if (path?.alias_node || node === expressionRoot) {
+          named.add(literal);
+          if (resolveWrappers && wrappers.get(literal) !== null) {
+            wrappers.set(literal, parent);
+          }
+          return;
+        }
+        literals.add(literal);
         if (resolveWrappers) wrappers.set(literal, null);
         if (literalOnly) terminals.push(literal);
         if (rich && isWordLikeLiteral(literal)) {
@@ -378,9 +449,14 @@ function collectHighlights(
         }
         return;
       }
-      case "field":
-        visit(node.expression, parent, node.name);
+      case "field": {
+        let selected: string | undefined;
+        if (field === undefined || node.expression.kind === "ref") {
+          selected = node.name;
+        }
+        visit(node.expression, parent, selected, paths?.[node.name]);
         return;
+      }
       case "choice":
         for (const option of node.options) visit(option, parent, field);
         return;
@@ -388,6 +464,44 @@ function collectHighlights(
     literalOnly = false;
     switch (node.kind) {
       case "ref": {
+        if (
+          node.reference.kind === "rule" &&
+          analyzed.emptyOnlyRules.has(node.reference.ruleId)
+        ) return;
+        let visible = node.name;
+        if (metadata.rules || inline.size || node.name.startsWith("_")) {
+          let use = uses.get(node.name);
+          if (!use) {
+            use = { names: new Set(), callers: [] };
+            uses.set(node.name, use);
+          }
+          if (path?.alias_ref) visible = path.alias_ref;
+          else if (
+            path?.inline_path || path?.hidden_path || inline.has(node.name) ||
+            node.name.startsWith("_") ||
+            metadata.rules?.[node.name]?.paths?.[""]?.hidden_path
+          ) {
+            use.callers.push({
+              parent,
+              field,
+              expanded: Boolean(path?.inline_path || path?.hidden_path),
+            });
+            return;
+          }
+          use.names.add(visible);
+          if (
+            resolveWrappers && node.reference.kind === "rule" &&
+            analyzed.rules[node.reference.ruleId].expression.kind === "literal"
+          ) {
+            if (!use.selectors) use.selectors = new Set();
+            use.selectors.add(captureSelectorKey({ parent, node: visible }));
+            if (field) {
+              use.selectors.add(
+                captureSelectorKey({ parent, field, node: visible }),
+              );
+            }
+          }
+        }
         if (!rich || field === undefined) return;
         let identifier = identifierNames.get(node.name);
         if (identifier === undefined) {
@@ -400,7 +514,7 @@ function collectHighlights(
         let capture = fieldCapture(field);
         if (capture === "name") capture = parentCapture(parent);
         if (capture !== undefined) {
-          const entry = { parent, field, node: node.name, capture };
+          const entry = { parent, field, node: visible, capture };
           identifiers.set(captureSelectorKey(entry), entry);
         }
         return;

@@ -262,8 +262,17 @@ function renderRuleExpression(
   const { nullableRules } = context;
   let listDepth = 0;
   let result = render(expression, nullableRules.has(id));
-  if (result) result = applyToken(result, metadata?.token);
-  else result = "blank()";
+  if (!result) result = "blank()";
+  else {
+    result = applyToken(result, metadata?.token);
+    // Tree-sitter can inline syntax, but rejects a bare lexical rule.
+    if (
+      context.inlineRules.has(ruleName) &&
+      (metadata?.token ||
+        (expression.kind === "literal" &&
+          !metadata?.paths.get(expression)?.wrap))
+    ) result = `prec(0, ${result})`;
+  }
   context.rendered.set(ruleName, result);
   return result;
 

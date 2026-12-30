@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Match generated Tree-sitter highlights to the visible aliases, fields and
+  inline parents. Skip empty nodes and literals folded into compound tokens.
 - Keep Tree-sitter output compact for nested lists by combining equivalent
   separators and sharing the grammar for bracketed list items.
 - Generate valid Tree-sitter rules for nullable roots, helpers and aliases,
