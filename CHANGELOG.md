@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Expand deep helper rules without exhausting the host stack. Set
+  `gpuFrontend.limits.maxIslandExpressions` to adjust the default limit of
+  100,000 expression visits per island.
 - Resolve every possible starting terminal in mutually recursive GPU islands and
   count each island once when sizing candidate buffers.
 - Check strict island roots and terminators before emitting or loading a parser.

@@ -95,6 +95,12 @@ root must repeat one terminated, terminal-only island with at most seven states.
 GPU Duck has a root loop but its declarations contain nested islands. Funcfuck
 has no single repeated root island.
 
+`limits.maxIslandExpressions` defaults to 100,000 expression visits per island.
+The compiler counts each use of a helper rule when it expands that rule inline.
+Exceeding the limit reports `GPU_FRONTEND_ISLAND_EXPANSION_LIMIT` before the
+compiler builds transition tables. Use a smaller positive integer to bound
+expansion more tightly, or raise it for grammars that require more inlining.
+
 `limits.maxContractionRounds` is an explicit source-shape budget. Each pass
 resolves one additional level in a nested island chain. Lower values remove two
 GPU dispatches per omitted round, one during contraction and one during the

@@ -3,7 +3,6 @@ import type {
   Diagnostic,
   GpuFrontendBoundaryMetadata,
   GpuFrontendMetadata,
-  SourceSpan,
 } from "../ast.ts";
 import type {
   AnalyzedExpression,
@@ -41,6 +40,8 @@ import {
 const DEFAULT_MAX_LEXER_STATES = 50_000;
 const DEFAULT_MAX_ISLAND_STATES = 20_000;
 const DEFAULT_MAX_ISLAND_TRANSITIONS = 100_000;
+// Bound inlining before the configured limits on determinized tables apply.
+const DEFAULT_MAX_ISLAND_EXPRESSIONS = 100_000;
 const DEFAULT_MAX_SEMANTIC_OPCODES = 4_096;
 const DEFAULT_MAX_PLAN_BYTES = 16 * 1024 * 1024;
 const MAX_CONTRACTION_ROUNDS = 33;
@@ -258,6 +259,7 @@ export function compileGpuFrontendPlan(
   const { limits = {}, semantics } = metadata;
   const {
     maxLexerStates = DEFAULT_MAX_LEXER_STATES,
+    maxIslandExpressions = DEFAULT_MAX_ISLAND_EXPRESSIONS,
     maxIslandStates = DEFAULT_MAX_ISLAND_STATES,
     maxIslandTransitions = DEFAULT_MAX_ISLAND_TRANSITIONS,
     maxSemanticOpcodes = DEFAULT_MAX_SEMANTIC_OPCODES,
@@ -314,12 +316,7 @@ export function compileGpuFrontendPlan(
       symbols: new Map(),
       nextState: 0,
     };
-    const fragment = compileExpression(
-      rule.expression,
-      context,
-      new Set([rule.id]),
-      -1,
-    );
+    const fragment = compileExpression(rule, context, maxIslandExpressions);
     if (!fragment) continue;
     const result = determinizeIsland(
       rule,
@@ -979,211 +976,188 @@ function validateSemanticMetadata(
   }
 }
 
+interface ExpansionFrame {
+  readonly expression: Exclude<
+    AnalyzedExpression,
+    { kind: "literal" | "ref" | "field" }
+  >;
+  readonly field: number;
+  readonly start: NfaState;
+  end: NfaState;
+  next: number;
+  item?: NfaFragment;
+}
+
+// Postorder expansion keeps the original NFA construction order. Child calls
+// return a fragment to the waiting expression, while direct aliases need only
+// a rule id to remove from the active path.
 function compileExpression(
-  expression: AnalyzedExpression,
+  rule: AnalyzedRule,
   context: IslandCompilationContext,
-  activeRules: Set<RuleId>,
-  inheritedField: number,
+  limit: number,
 ): NfaFragment | undefined {
-  if (expression.kind === "field") {
-    const field = context.fieldIds.get(expression.name);
-    if (field === undefined) {
-      context.diagnostics.push({
-        code: "GPU_FRONTEND_INVALID_FIELD",
-        severity: "error",
-        backend: "webgpu",
-        message: `GPU frontend cannot resolve field '${expression.name}'.`,
-        span: expression.span,
-      });
+  const activeRules = new Set([rule.id]);
+  const stack: (ExpansionFrame | RuleId)[] = [];
+  let expression = rule.expression;
+  let field = -1;
+  let expanded = 0;
+  while (true) {
+    if (++expanded > limit) {
+      diagnose(
+        "GPU_FRONTEND_ISLAND_EXPANSION_LIMIT",
+        `GPU frontend island '${rule.name}' exceeds the expansion limit of ${limit} expressions.`,
+      );
       return undefined;
     }
-    return compileExpression(
-      expression.expression,
-      context,
-      activeRules,
-      field,
-    );
-  }
-  if (expression.kind === "literal") {
-    const terminal = context.terminalByLiteralId.get(expression.literalId);
-    return terminalFragment(
-      terminal,
-      context,
-      inheritedField,
-      expression.span,
-    );
-  }
-  if (expression.kind === "ref") {
-    if (
-      expression.reference.kind === "token" ||
-      expression.reference.kind === "skip"
-    ) {
-      const terminal = context.terminalByTokenId.get(
-        expression.reference.tokenId,
+    let fragment: NfaFragment | undefined;
+    if (expression.kind === "field") {
+      const id = context.fieldIds.get(expression.name);
+      if (id === undefined) {
+        diagnose(
+          "GPU_FRONTEND_INVALID_FIELD",
+          `GPU frontend cannot resolve field '${expression.name}'.`,
+        );
+      } else {
+        field = id;
+        expression = expression.expression;
+        continue;
+      }
+    } else if (expression.kind === "literal") {
+      fragment = terminal(
+        context.terminalByLiteralId.get(expression.literalId),
       );
-      return terminalFragment(
-        terminal,
-        context,
-        inheritedField,
-        expression.span,
-      );
-    }
-    if (expression.reference.kind !== "rule") {
-      context.diagnostics.push({
-        code: "GPU_FRONTEND_UNKNOWN_REFERENCE",
-        severity: "error",
-        backend: "webgpu",
-        message:
+    } else if (expression.kind === "ref") {
+      const ref = expression.reference;
+      if (ref.kind === "token" || ref.kind === "skip") {
+        fragment = terminal(context.terminalByTokenId.get(ref.tokenId));
+      } else if (ref.kind !== "rule") {
+        diagnose(
+          "GPU_FRONTEND_UNKNOWN_REFERENCE",
           `GPU frontend island contains unresolved reference '${expression.name}'.`,
-        span: expression.span,
-      });
-      return undefined;
-    }
-    const ruleId = expression.reference.ruleId;
-    const nestedIsland = context.islandByRule.get(ruleId);
-    const selfPlaceholder = nestedIsland === context.currentIsland &&
-      context.selfPlaceholderAllowed;
-    if (!selfPlaceholder && activeRules.has(ruleId)) {
-      const referenced = context.analyzed.rules[ruleId];
-      context.diagnostics.push({
-        code: "GPU_FRONTEND_RESIDUAL_RECURSION",
-        severity: "error",
-        backend: "webgpu",
-        message:
-          `GPU frontend island retains recursive reference to rule '${referenced.name}' after nested islands are replaced with placeholders.`,
-        span: expression.span,
-      });
-      return undefined;
-    }
-    if (nestedIsland !== undefined) {
-      return consumingFragment(context, "island", nestedIsland, inheritedField);
-    }
-    activeRules.add(ruleId);
-    const fragment = compileExpression(
-      context.analyzed.rules[ruleId].expression,
-      context,
-      activeRules,
-      inheritedField,
-    );
-    activeRules.delete(ruleId);
-    return fragment;
-  }
-  if (expression.kind === "sequence") {
-    const start = nfaState(context);
-    let previous = start;
-    for (const child of expression.items) {
-      const fragment = compileExpression(
-        child,
-        context,
-        activeRules,
-        inheritedField,
-      );
-      if (fragment === undefined) {
-        return undefined;
+        );
+      } else {
+        const { ruleId } = ref;
+        const island = context.islandByRule.get(ruleId);
+        const selfPlaceholder = island === context.currentIsland &&
+          context.selfPlaceholderAllowed;
+        if (!selfPlaceholder && activeRules.has(ruleId)) {
+          const referenced = context.analyzed.rules[ruleId];
+          diagnose(
+            "GPU_FRONTEND_RESIDUAL_RECURSION",
+            `GPU frontend island retains recursive reference to rule '${referenced.name}' after nested islands are replaced with placeholders.`,
+          );
+        } else if (island !== undefined) {
+          fragment = consumingFragment(context, "island", island, field);
+        } else {
+          stack.push(ruleId);
+          activeRules.add(ruleId);
+          expression = context.analyzed.rules[ruleId].expression;
+          continue;
+        }
       }
-      previous.epsilon.push(fragment.start);
-      previous = fragment.end;
-    }
-    return { start, end: previous };
-  }
-  if (expression.kind === "choice") {
-    const start = nfaState(context);
-    const end = nfaState(context);
-    for (const option of expression.options) {
-      const fragment = compileExpression(
-        option,
-        context,
-        activeRules,
-        inheritedField,
-      );
-      if (fragment === undefined) {
-        return undefined;
-      }
-      start.epsilon.push(fragment.start);
-      fragment.end.epsilon.push(end);
-    }
-    return { start, end };
-  }
-  if (
-    expression.kind === "optional" || expression.kind === "repeat" ||
-    expression.kind === "repeat1"
-  ) {
-    if (
-      expression.kind !== "optional" &&
+    } else if (
+      (expression.kind === "repeat" || expression.kind === "repeat1") &&
       isExpressionNullable(
         expression.expression,
         context.analyzed.nullableRules,
       )
     ) {
-      context.diagnostics.push({
-        code: "GPU_FRONTEND_ZERO_WIDTH_OUTPUT_CYCLE",
-        severity: "error",
-        backend: "webgpu",
-        message:
-          `GPU frontend island repetition in rule expression ${expression.id} can cycle without consuming a terminal.`,
-        span: expression.span,
-      });
-      return undefined;
+      diagnose(
+        "GPU_FRONTEND_ZERO_WIDTH_OUTPUT_CYCLE",
+        `GPU frontend island repetition in rule expression ${expression.id} can cycle without consuming a terminal.`,
+      );
+    } else {
+      const start = nfaState(context);
+      let end = start;
+      if (expression.kind !== "sequence") end = nfaState(context);
+      let child: AnalyzedExpression | undefined;
+      if (expression.kind === "sequence") child = expression.items[0];
+      else if (expression.kind === "choice") child = expression.options[0];
+      else if (expression.kind === "separated") child = expression.item;
+      else child = expression.expression;
+      if (child !== undefined) {
+        stack.push({ expression, field, start, end, next: 1 });
+        expression = child;
+        continue;
+      }
+      fragment = { start, end };
     }
-    const start = nfaState(context);
-    const end = nfaState(context);
-    const fragment = compileExpression(
-      expression.expression,
-      context,
-      activeRules,
-      inheritedField,
-    );
-    if (fragment === undefined) {
-      return undefined;
+    while (true) {
+      const frame = stack.pop();
+      if (frame === undefined) return fragment;
+      if (typeof frame === "number") {
+        activeRules.delete(frame);
+        continue;
+      }
+      const { expression: parent, start, end } = frame;
+      field = frame.field;
+      if (parent.kind === "separated") {
+        // Both children are checked even if the first fails.
+        if (frame.next === 1) {
+          frame.item = fragment;
+          frame.next++;
+          stack.push(frame);
+          expression = parent.separator;
+          break;
+        }
+        const item = frame.item;
+        if (!item || !fragment) {
+          fragment = undefined;
+          continue;
+        }
+        start.epsilon.push(item.start);
+        item.end.epsilon.push(end, fragment.start);
+        fragment.end.epsilon.push(item.start);
+      } else if (!fragment) {
+        continue;
+      } else if (parent.kind === "sequence" || parent.kind === "choice") {
+        let next: AnalyzedExpression | undefined;
+        if (parent.kind === "sequence") {
+          end.epsilon.push(fragment.start);
+          frame.end = fragment.end;
+          next = parent.items[frame.next++];
+        } else {
+          start.epsilon.push(fragment.start);
+          fragment.end.epsilon.push(end);
+          next = parent.options[frame.next++];
+        }
+        if (next !== undefined) {
+          stack.push(frame);
+          expression = next;
+          break;
+        }
+      } else {
+        if (parent.kind !== "repeat1") start.epsilon.push(end);
+        start.epsilon.push(fragment.start);
+        if (parent.kind !== "optional") {
+          fragment.end.epsilon.push(fragment.start);
+        }
+        fragment.end.epsilon.push(end);
+      }
+      fragment = { start, end: frame.end };
     }
-    if (expression.kind !== "repeat1") start.epsilon.push(end);
-    start.epsilon.push(fragment.start);
-    if (expression.kind !== "optional") {
-      fragment.end.epsilon.push(fragment.start);
-    }
-    fragment.end.epsilon.push(end);
-    return { start, end };
   }
-  const start = nfaState(context);
-  const end = nfaState(context);
-  const item = compileExpression(
-    expression.item,
-    context,
-    activeRules,
-    inheritedField,
-  );
-  const separator = compileExpression(
-    expression.separator,
-    context,
-    activeRules,
-    inheritedField,
-  );
-  if (item === undefined || separator === undefined) {
-    return undefined;
-  }
-  start.epsilon.push(item.start);
-  item.end.epsilon.push(end, separator.start);
-  separator.end.epsilon.push(item.start);
-  return { start, end };
-}
 
-function terminalFragment(
-  terminal: TerminalInfo | undefined,
-  context: IslandCompilationContext,
-  field: number,
-  span: SourceSpan,
-): NfaFragment | undefined {
-  if (terminal === undefined) {
+  function diagnose(code: string, message: string): void {
     context.diagnostics.push({
-      code: "GPU_FRONTEND_TERMINAL_IDENTITY",
+      code,
       severity: "error",
       backend: "webgpu",
-      message: "GPU frontend grammar symbol has no runtime terminal identity.",
-      span,
+      message,
+      span: expression.span,
     });
-    return undefined;
   }
-  return consumingFragment(context, "terminal", terminal.id, field);
+
+  function terminal(symbol: TerminalInfo | undefined): NfaFragment | undefined {
+    if (symbol === undefined) {
+      diagnose(
+        "GPU_FRONTEND_TERMINAL_IDENTITY",
+        "GPU frontend grammar symbol has no runtime terminal identity.",
+      );
+      return undefined;
+    }
+    return consumingFragment(context, "terminal", symbol.id, field);
+  }
 }
 
 // Each consuming edge owns its destination. Epsilon edges only enter

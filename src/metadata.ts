@@ -297,6 +297,7 @@ function parseGpuFrontendLimits(
   const object = expectObject(value, path);
   const keys = [
     "maxLexerStates",
+    "maxIslandExpressions",
     "maxIslandStates",
     "maxIslandTransitions",
     "maxSemanticOpcodes",

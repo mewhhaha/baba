@@ -83,6 +83,8 @@ export interface GpuFrontendRuleSemanticMetadata {
 
 export interface GpuFrontendLimitMetadata {
   maxLexerStates?: number;
+  /** Maximum expression visits per island, including each inlined helper. */
+  maxIslandExpressions?: number;
   maxIslandStates?: number;
   maxIslandTransitions?: number;
   maxSemanticOpcodes?: number;
