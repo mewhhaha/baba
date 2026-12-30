@@ -653,7 +653,7 @@ Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", as
   }
 });
 
-function islandPlan(grammar: string, rules: string[]) {
+function islandPlan(grammar: string, rules: string[], rounds = 4) {
   const metadata = rootIslandMetadata(...rules);
   assert(metadata.gpuFrontend);
   for (const island of metadata.gpuFrontend.islands) {
@@ -661,12 +661,52 @@ function islandPlan(grammar: string, rules: string[]) {
       island.boundary = { kind: "paired", open: "(", close: ")" };
     }
   }
-  metadata.gpuFrontend.limits = { maxContractionRounds: 4 };
+  metadata.gpuFrontend.limits = { maxContractionRounds: rounds };
   const file = compile('skip WS = " " ; ' + grammar, { metadata }).bundle?.files
     .find((f) => f.path === "wasm/parser.plan");
   assert(file?.encoding === "binary");
   return file.content;
 }
+
+const BRANCHED = `
+  module = first ;
+  first = plain | call | post ;
+  plain = "x" first? ;
+  call = "x" first? "!" ;
+  post = "x" first? "?" ;
+`;
+const BRANCHES = ["first", "plain", "call", "post"];
+
+Deno.test("overlapping recursive islands retain selected children and failure context", () => {
+  const cpu = CpuFrontend.create(islandPlan(BRANCHED, BRANCHES, 33));
+  const text = "x".repeat(16);
+  const result = cpu.ingest(text + "! ?");
+  assert(result.ok);
+  assertEquals(
+    result.program.nodes.filter((_, i) => i % 8 === 0).join(),
+    "0" + ",1,2".repeat(14) + ",1,4,1,3",
+  );
+  for (
+    const [source, expected] of [
+      [text + "x", "3,16,17,16,0,1,0,0"],
+      [text + "?".repeat(17), "3,32,33,32,0,1,0,0"],
+    ]
+  ) {
+    const rejected = cpu.ingest(source);
+    assert(!rejected.ok);
+    assertEquals(rejected.diagnostics[0].record.join(), expected);
+  }
+
+  // A losing branch spans more than the temporary match allowance.
+  const large = CpuFrontend.create(islandPlan(
+    'module = short | middle | full ; short = item+ "!" ; middle = item+ "?" ; full = item+ ; item = "x" ;',
+    ["short", "middle", "full", "item"],
+  ));
+  const wide = large.ingest("x".repeat(1000));
+  assert(wide.ok);
+  assertEquals(wide.program.nodes.length, 1002 * 8);
+  assertEquals(wide.program.nodes[8], 3);
+});
 
 // The same unpaired island starts twice on the opening token, first at
 // the incoming limit and again at the paired rule's closing token.
@@ -1167,6 +1207,15 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       // Each fixture owns its plan. Release the shared lexer slot as well.
       (await runtime.compileLexer(plan)).dispose();
     }
+
+    const branches = islandPlan(BRANCHED, BRANCHES, 33);
+    const gpuBranches = await runtime.compileFrontend(branches);
+    await compareIslandCases(CpuFrontend.create(branches), gpuBranches, [
+      ["x".repeat(16) + "! ?", true],
+      ["x".repeat(16) + "?".repeat(17), false],
+      ["x".repeat(17), false],
+    ]);
+    gpuBranches.dispose();
 
     const gpuDuckPlan = await examplePlan("gpu-duck");
     const gpuDuckSource = await Deno.readTextFile(

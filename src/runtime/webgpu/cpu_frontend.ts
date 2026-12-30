@@ -1,3 +1,4 @@
+import { leadingIslandSlots } from "../island_plan.ts";
 import {
   assertFrontendAllocationLimits,
   type CompactFrontendProgram,
@@ -93,6 +94,7 @@ interface PreparedIsland {
 }
 
 interface PreparedCpuPlan {
+  readonly leading: Uint8Array;
   readonly contractionRounds: number;
   readonly terminalClassification: Int32Array;
   readonly closeByOpen: Int32Array;
@@ -117,7 +119,23 @@ interface SyntaxView {
   readonly count: number;
 }
 
+interface IslandChoices {
+  readonly matches: Map<number, IslandMatch>;
+  readonly edgeLimit: number;
+}
+
+interface IslandMatch {
+  start: number;
+  limit: number;
+  node: number;
+  next: number;
+  farthest: number;
+  island: number;
+  state: number;
+}
+
 interface IslandExecutionContext {
+  calls: number;
   readonly tokenRecords: Int32Array;
   readonly syntaxOutputIndex: Int32Array;
   readonly syntaxTerminal: Int32Array;
@@ -374,6 +392,7 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
   }
 
   const prepared: PreparedCpuPlan = {
+    leading: leadingIslandSlots(plan.islands, plan.boundaries),
     contractionRounds: plan.statistics.contractionRounds,
     terminalClassification,
     closeByOpen,
@@ -774,6 +793,7 @@ function createIslandExecutionContext(
     syntaxCount: syntax.count,
     prepared,
     frames: scratch.frames,
+    calls: 0,
     nodeArena: scratch.nodeArena,
     nodeCapacity: (scratch.nodeArena.length / NODE_ARENA_WORDS) | 0,
     nodeCount: 0,
@@ -802,7 +822,7 @@ function executeRootIsland(
     prepared,
     scratch,
   );
-  const rootSlot = runIsland(rootIsland, 0, syntax.count, exec, 0);
+  const rootSlot = runIsland(rootIsland, 0, syntax.count, exec, 0, undefined);
   scratch.nodeArena = exec.nodeArena;
   scratch.edgeArena = exec.edgeArena;
   if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
@@ -843,30 +863,75 @@ function growEdgeArena(exec: IslandExecutionContext): Int32Array {
   return grown;
 }
 
+// Cache only within a single expensive choice. Each depth and island keeps
+// its latest span. A cyclic leading call can depend on the caller stack.
+function reuseIsland(
+  cache: IslandChoices,
+  id: number,
+  start: number,
+  limit: number,
+  exec: IslandExecutionContext,
+  depth: number,
+): number {
+  const key = depth * exec.prepared.islands.length + id;
+  const hit = cache.matches.get(key);
+  if (hit && hit.start === start && hit.limit === limit) {
+    if (hit.island >= 0 && hit.farthest >= exec.farthestToken) {
+      exec.farthestToken = hit.farthest;
+      exec.farthestIsland = hit.island;
+      exec.farthestState = hit.state;
+    }
+    exec.lastNextToken = hit.next;
+    return hit.node;
+  }
+  // The farthest position only increases. Record whether this call set
+  // its context, including ties, so a replay preserves diagnostics.
+  const prior = exec.farthestIsland;
+  exec.farthestIsland = -1;
+  const node = runIsland(id, start, limit, exec, depth, cache);
+  cache.matches.set(key, {
+    start,
+    limit,
+    node,
+    next: exec.lastNextToken,
+    farthest: exec.farthestToken,
+    island: exec.farthestIsland,
+    state: exec.farthestState,
+  });
+  if (exec.farthestIsland < 0) exec.farthestIsland = prior;
+  return node;
+}
+
 function runIsland(
   islandId: number,
   start: number,
   limit: number,
   exec: IslandExecutionContext,
   activeDepth: number,
+  cache: IslandChoices | undefined,
 ): number {
-  // Active frames have monotonically non-decreasing start and non-increasing
-  // limit, so any matching (start, limit) frame sits contiguously at the top.
-  const frames = exec.frames;
-  const offset = activeDepth * 3;
-  for (let frame = offset - 3; frame >= 0; frame -= 3) {
-    if (frames[frame] !== start || frames[frame + 1] !== limit) break;
-    if (frames[frame + 2] === islandId) return -1;
-  }
+  exec.calls++;
   const prepared = exec.prepared;
   const island = prepared.islands[islandId];
   if (island === undefined) {
     throw new Error(`GPU frontend plan has no island ${islandId}.`);
   }
 
-  frames[offset] = start;
-  frames[offset + 1] = limit;
-  frames[offset + 2] = islandId;
+  // An active cycle can only cross leading calls at the same token and
+  // limit. A noncyclic island ends the contiguous run of possible callers.
+  const frames = exec.frames;
+  const offset = activeDepth * 3;
+  if (prepared.leading[islandId]) {
+    for (let frame = offset - 3; frame >= 0; frame -= 3) {
+      if (frames[frame] !== start || frames[frame + 1] !== limit) break;
+      if (frames[frame + 2] === islandId) return -1;
+    }
+    frames[offset] = start;
+    frames[offset + 1] = limit;
+    frames[offset + 2] = islandId;
+  } else {
+    frames[offset] = -1;
+  }
 
   const allowNested = activeDepth < prepared.contractionRounds;
   const states = island.states;
@@ -915,6 +980,9 @@ function runIsland(
     const rowStarts = statePlan.islandRowStarts;
     if (allowNested && tokenTerminal + 1 < rowStarts.length) {
       const end = rowStarts[tokenTerminal + 1];
+      const before = exec.calls;
+      if (cache && exec.edgeCount > cache.edgeLimit) cache = undefined;
+      let choices = cache;
       for (let iter = rowStarts[tokenTerminal]; iter < end; iter++) {
         const index = statePlan.islandByTerminal[iter];
         const nestedIsland = statePlan.islandInputs[index];
@@ -942,18 +1010,43 @@ function runIsland(
         }
         const savedNodeCount = exec.nodeCount;
         const savedEdgeCount = exec.edgeCount;
-        const childSlot = runIsland(
-          nestedIsland,
-          cursor,
-          nestedLimit,
-          exec,
-          activeDepth + 1,
-        );
+        // Only a competing path can pay for a cache. Wait until earlier
+        // alternatives at this token took more than 32 nested calls.
+        if (!choices && exec.calls - before > 32) {
+          choices = { matches: new Map(), edgeLimit: exec.edgeCount + 256 };
+        }
+        let childSlot: number;
+        if (
+          choices && exec.edgeCount <= choices.edgeLimit &&
+          !prepared.leading[nestedIsland]
+        ) {
+          childSlot = reuseIsland(
+            choices,
+            nestedIsland,
+            cursor,
+            nestedLimit,
+            exec,
+            activeDepth + 1,
+          );
+        } else {
+          childSlot = runIsland(
+            nestedIsland,
+            cursor,
+            nestedLimit,
+            exec,
+            activeDepth + 1,
+            choices,
+          );
+        }
         const childNext = exec.lastNextToken;
         if (
           childSlot < 0 || (requiresExactLimit && childNext !== nestedLimit) ||
           bestNestedNext > childNext
         ) {
+          // Another alternative can refer to these slots. Drop the cache
+          // before reusing them if a large branch exceeds its allowance.
+          if (choices && exec.edgeCount <= choices.edgeLimit) continue;
+          if (choices) choices.matches.clear();
           exec.nodeCount = savedNodeCount;
           exec.edgeCount = savedEdgeCount;
           continue;

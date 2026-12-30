@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reuse nested CPU island matches across expensive competing rules while
+  preserving the selected subtree and error context.
 - Reduce WebGPU shader compilation memory on software adapters by using smaller
   workgroups for long islands. Hardware adapters keep 256 lanes.
 - Snapshot WebGPU plan inputs before asynchronous compilation. Keep the runtime

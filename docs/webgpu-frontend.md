@@ -219,6 +219,14 @@ empty. Write `child?` in the parent when a nested island can be absent. Both
 frontends use the plan's FIRST sets for diagnostics as well as successful
 matches. GPU ingestion never falls back to a scalar parser.
 
+On the CPU, alternatives with the same prefix can revisit a nested match. If
+earlier alternatives at one token have already made more than 32 nested calls,
+the remaining alternatives can share results. Each island and depth keeps only
+its latest match, with the same starting token and closing limit. The cache
+skips leading cycles, which depend on the caller stack. Losing branches can
+retain up to 256 additional edges in that choice before their storage is
+reclaimed. Caches never carry over to another input.
+
 The root can itself be a child of another island. Nodes starting at the same
 token are emitted parent first, regardless of the declaration order of the other
 islands.
