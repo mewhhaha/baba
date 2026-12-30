@@ -242,24 +242,29 @@ device:
 - `throughput`: the selected profile, `general` or `strict`;
 - `rootLoopIsland`: the repeated island ID or `null`, in either profile;
 - `parallelLongRegionIslands`: islands eligible for bounded chunk composition;
-- `maxCandidateMultiplicity`: the worst number of island candidates allocated
-  per token;
+- `maxCandidateMultiplicity`: the compiler's upper bound on island candidates
+  per token, including the root locator;
 - `denseTransitionBytes`: immutable device table size;
 - `contractionRounds`: the configured nested-island dispatch bound;
 - `scratchExpansionFactors`: worst-case region, candidate, summary, node, edge,
   and diagnostic allocation per token;
 - `packedBytes`: the version-3 runtime section size.
 
-GPU Duck currently has candidate multiplicity 9. The reusable buffers still
-reserve that worst-case capacity because the actual token terminals are not
-known until the one submission is running. Recognition now flags those slots,
-scans real locators into dense candidate IDs, and uses indirect dispatches sized
-from the device count. Both direct and indirect work wrap at 65,535 workgroups
-per row. Workgroups share a single decision about whether to skip a parallel
-region or scan block. The remaining affine cost is reserved capacity plus a
-one-word lookup per candidate slot of a live token. First-level candidate and
-allocation scans skip inactive capacity padding after clearing its block sums,
-so upper scan levels remain correct when grow-only scratch buffers are reused.
+The executor reserves the root once. It sizes the candidate buffers from the
+largest number of non-root locators sharing a terminal. Funcfuck needs one slot
+per token despite a compiler bound of two. GPU Duck needs all nine. Recognition
+scans the matching slots into dense candidate IDs. Both direct and indirect work
+wrap at 65,535 workgroups per row.
+
+If the Wasm shape check proves the entire root is a sequence of one terminated
+region, only the first syntax token and tokens after a terminator can start a
+region. A long region then scans at most to the start of the next one. Other
+grammars keep all possible starts. Inputs with at most 256 token slots skip both
+long-region dispatches.
+
+First-level candidate and allocation scans skip inactive capacity padding after
+clearing its block sums, so upper scan levels remain correct when grow-only
+scratch buffers are reused.
 
 ## Benchmarks
 

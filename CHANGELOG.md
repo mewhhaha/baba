@@ -8,7 +8,8 @@
   pipeline for each sweep stage across all five segment sizes.
 - Reserve a GPU node for the root and preserve nested results with even
   contraction limits. Flat grammars run one contraction pass and skip
-  reachability.
+  reachability. Reuse the Wasm boundary proof to skip overlapping scans in
+  repeated terminated regions.
 - Batch Wasm lexer scans when edits shift token boundaries. Skip untouched gaps
   between distant edits and reuse parser work across length changes. Compact
   adjacent token chunks in one pass per group.

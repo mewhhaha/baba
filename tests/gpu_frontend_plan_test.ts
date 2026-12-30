@@ -627,10 +627,13 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       gpuLong.ok,
       gpuLong.diagnostics.map((diagnostic) => diagnostic.message).join("\n"),
     );
+    const chunk = `${"x ".repeat(257)};`;
     for (
       const sample of [
-        // The long chunk starts after 65,535 other regions.
-        `${";".repeat(65_535)}${"x ".repeat(257)};`,
+        // A seven-group grid selects lanes 31, 32 and 33. The second grid
+        // selects lane 255 in group zero, the final bit of the last word.
+        `${";".repeat(222)}${chunk.repeat(2)};;;;;;${chunk}`,
+        `${";".repeat(65_534)}${"x".repeat(256)};`,
         ";",
         "",
         ";\n",
@@ -652,6 +655,8 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         assert("contraction_0" in stages);
         assert(!("contraction_1" in stages));
         assert(!("reachability_0" in stages));
+        assertEquals("long_contraction" in stages, sample.length > 256);
+        assertEquals("emit_long_regions" in stages, sample.length > 256);
       }
       for (const section of ["tokens", "nodes", "edges"] as const) {
         const words = actual.program[section];

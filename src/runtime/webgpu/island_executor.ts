@@ -1,3 +1,4 @@
+import { checkStrictIslandShape } from "../island_plan.ts";
 import type { CompactFrontendProgram } from "./frontend.ts";
 import { GpuFrontendCapacityError } from "./frontend_capacity.ts";
 import {
@@ -59,6 +60,7 @@ const INDIRECT_CANDIDATE_WORKGROUP_OFFSET = 3 * Uint32Array.BYTES_PER_ELEMENT;
 const INDIRECT_ROOT_CHAIN_OFFSET = 6 * Uint32Array.BYTES_PER_ELEMENT;
 const INDIRECT_ALLOCATION_SCAN_OFFSET = 9 * Uint32Array.BYTES_PER_ELEMENT;
 const INDIRECT_BUFFER_WORDS = 12;
+const LONG_REGION_THRESHOLD = 256;
 const SCAN_BLOCK_SIZE = 1024;
 const ERROR_SENTINEL = new Uint32Array([0xffffffff]);
 
@@ -267,6 +269,8 @@ function islandDispatchLabels(
   structural: StructuralLayout,
   features: PipelineFeatures,
 ): readonly IslandDispatch[] {
+  const longRegions = features.longRegions &&
+    candidateScan.levels[0].count > LONG_REGION_THRESHOLD;
   let classifyMode = 0;
   if (features.delimiters) {
     classifyMode = 1;
@@ -355,7 +359,7 @@ function islandDispatchLabels(
       candidateScan.totalOffset,
     ],
   });
-  if (features.longRegions) {
+  if (longRegions) {
     dispatches.push({
       entryPoint: "contract_long_regions",
       label: "long_contraction",
@@ -487,7 +491,7 @@ function islandDispatchLabels(
       indirectOffset: INDIRECT_CANDIDATE_DOMAIN_OFFSET,
     },
   );
-  if (features.longRegions) {
+  if (longRegions) {
     dispatches.push({
       entryPoint: "emit_long_regions",
       label: "emit_long_regions",
@@ -523,6 +527,7 @@ export class GpuIslandExecutor {
   readonly #bindGroupLayout: GPUBindGroupLayout;
   readonly #planBuffer: GPUBuffer;
   readonly #features: PipelineFeatures;
+  readonly #candidateMultiplicity: number;
   readonly #contractionRounds: number;
   readonly #slots = new Map<WebGpuLexer, ExecutionSlot>();
 
@@ -533,6 +538,7 @@ export class GpuIslandExecutor {
     bindGroupLayout: GPUBindGroupLayout,
     planBuffer: GPUBuffer,
     features: PipelineFeatures,
+    candidateMultiplicity: number,
   ) {
     this.device = device;
     this.plan = plan;
@@ -540,6 +546,7 @@ export class GpuIslandExecutor {
     this.#bindGroupLayout = bindGroupLayout;
     this.#planBuffer = planBuffer;
     this.#features = features;
+    this.#candidateMultiplicity = candidateMultiplicity;
     // Without grandchildren the root already selects every reachable node.
     this.#contractionRounds = 1;
     if (features.nested) {
@@ -558,8 +565,9 @@ export class GpuIslandExecutor {
         device.limits.maxStorageBuffersPerShaderStage,
       );
     }
+    const { words: packedPlan, candidateMultiplicity, nested } = packPlan(plan);
     const module = device.createShaderModule({
-      code: buildIslandExecutorWgsl(plan.execution.bounds.candidatesPerToken),
+      code: buildIslandExecutorWgsl(candidateMultiplicity),
     });
     const bindings: GPUBufferBindingLayout[] = [
       { type: "read-only-storage" }, // compact records
@@ -587,16 +595,11 @@ export class GpuIslandExecutor {
       delimiters: plan.boundaries.some((boundary) =>
         boundary.kind === "paired" || boundary.kind === "separated"
       ),
-      longRegions: plan.execution.longRegions.length > 0,
-      rootChain: plan.execution.rootLoop !== null,
-      nested: plan.islands.some((island) =>
-        island.id !== plan.rootIsland &&
-        island.states.some((state) =>
-          state.transitions.some((transition) =>
-            transition.inputKind === "island"
-          )
-        )
+      longRegions: plan.execution.longRegions.some((region) =>
+        region.island !== plan.rootIsland
       ),
+      rootChain: plan.execution.rootLoop !== null,
+      nested,
     };
     const pipelines = new Map<string, GPUComputePipeline>();
     for (const [entryPoint, feature] of Object.entries(PIPELINE_FEATURES)) {
@@ -609,7 +612,6 @@ export class GpuIslandExecutor {
         }),
       );
     }
-    const packedPlan = packPlan(plan);
     const planLimit = Math.min(
       device.limits.maxBufferSize,
       device.limits.maxStorageBufferBindingSize,
@@ -640,6 +642,7 @@ export class GpuIslandExecutor {
       bindGroupLayout,
       planBuffer,
       enabled,
+      candidateMultiplicity,
     );
   }
 
@@ -724,14 +727,14 @@ export class GpuIslandExecutor {
         Math.min(sourceUnits.length, maximumTokens),
       );
     }
+    const candidateSlots = tokenCapacity * this.#candidateMultiplicity;
     const layout = executionLayout(
       tokenCapacity,
+      candidateSlots,
       this.plan,
       maximumNodes,
       maximumEdges,
     );
-    const candidateMultiplicity = this.plan.execution.bounds.candidatesPerToken;
-    const candidateSlots = tokenCapacity * candidateMultiplicity;
     const candidateCount = 1 + candidateSlots;
     const contractionRounds = this.#contractionRounds;
     let slot = this.#slots.get(lexer);
@@ -758,8 +761,8 @@ export class GpuIslandExecutor {
         contractionRounds,
         chainRounds,
         tokenWorkgroups,
-        Math.max(1, Math.ceil(Math.max(1, candidateSlots) / 256)),
-        Math.max(1, candidateSlots),
+        Math.ceil(candidateSlots / 256),
+        candidateSlots,
         candidateWorkgroups,
         candidateScan,
         allocationScan,
@@ -951,7 +954,7 @@ export class GpuIslandExecutor {
       header[19] = layout.delimiterIndexStackOffset;
       header[20] = candidateCount;
       header[21] = contractionRounds;
-      header[22] = candidateMultiplicity;
+      header[22] = this.#candidateMultiplicity;
       header[23] = sourceUnits.length;
       header[24] = candidateSplit;
       header[25] = layout.rootFieldOffset;
@@ -1353,6 +1356,7 @@ function decodeStageTimings(
 
 function executionLayout(
   tokenCapacity: number,
+  candidateSlots: number,
   plan: GpuFrontendPlan,
   maximumNodes: number | undefined,
   maximumEdges: number | undefined,
@@ -1375,8 +1379,6 @@ function executionLayout(
     tokenCapacity;
   const rootFieldOffset = delimiterIndexStackOffset + tokenCapacity;
   const candidateLookupOffset = rootFieldOffset + tokenCapacity;
-  const candidateMultiplicity = plan.execution.bounds.candidatesPerToken;
-  const candidateSlots = tokenCapacity * candidateMultiplicity;
   const syntaxPrefixOffset = candidateLookupOffset + candidateSlots;
   const arenaWords = syntaxPrefixOffset + tokenCapacity;
   const stagingWords = delimiterOffset;
@@ -1398,19 +1400,21 @@ function executionLayout(
   };
 }
 
-function packPlan(plan: GpuFrontendPlan): Uint32Array {
+function packPlan(plan: GpuFrontendPlan) {
   const headerWords = 20;
   const islandWords = 8;
   const stateWords = 3;
   // Only island transitions are read from the per-state list; terminal
   // transitions always use the dense transition table.
   const transitionWords = 3;
+  let nested = false;
   let islandOnlyTransitionCount = 0;
   for (const island of plan.islands) {
     for (const state of island.states) {
       for (const transition of state.transitions) {
         if (transition.inputKind === "island") {
           islandOnlyTransitionCount += 1;
+          if (island.id !== plan.rootIsland) nested = true;
         }
       }
     }
@@ -1430,8 +1434,37 @@ function packPlan(plan: GpuFrontendPlan): Uint32Array {
   const locatorOffset = denseKindOffset +
     plan.execution.denseTransitions.kinds.length;
   const terminalSymbols = plan.execution.denseTransitions.terminalSymbols;
-  const locatorWords = terminalSymbols *
-    plan.execution.bounds.candidatesPerToken;
+  // The root has a dedicated candidate. Only non-root locators need a
+  // per-token slot. Keep one lane for the root initializer in root-only plans.
+  const locatorCounts = new Uint32Array(terminalSymbols);
+  for (const locator of plan.execution.locators) {
+    for (const terminal of locator.startTerminals) {
+      if (
+        !Number.isInteger(terminal) || terminal < 0 ||
+        terminal >= terminalSymbols
+      ) {
+        throw new Error(
+          `Invalid GPU frontend start terminal ${terminal}.`,
+        );
+      }
+      const count = ++locatorCounts[terminal];
+      if (count > plan.execution.bounds.candidatesPerToken) {
+        throw new Error(
+          `GPU frontend terminal ${terminal} exceeds compiler-proven candidate multiplicity ${plan.execution.bounds.candidatesPerToken}.`,
+        );
+      }
+    }
+  }
+  const root = plan.execution.locators.find((l) =>
+    l.island === plan.rootIsland
+  );
+  if (!root) throw new Error("Missing GPU frontend root locator.");
+  for (const terminal of root.startTerminals) locatorCounts[terminal] -= 1;
+  let candidateMultiplicity = 1;
+  for (const count of locatorCounts) {
+    candidateMultiplicity = Math.max(candidateMultiplicity, count);
+  }
+  const locatorWords = terminalSymbols * candidateMultiplicity;
   const locatorCountOffset = locatorOffset + locatorWords;
   const delimiterExpectedCloseOffset = locatorCountOffset + terminalSymbols;
   const delimiterIsCloseOffset = delimiterExpectedCloseOffset + terminalSymbols;
@@ -1451,7 +1484,12 @@ function packPlan(plan: GpuFrontendPlan): Uint32Array {
   words[10] = plan.execution.denseTransitions.symbols;
   words[11] = terminalSymbols;
   words[12] = locatorOffset;
-  words[13] = plan.execution.bounds.candidatesPerToken;
+  // Share the Wasm proof that only the first syntax token after a boundary
+  // can begin a new region. Zero keeps the general locator path.
+  if (plan.islands.length === 2 && plan.execution.rootLoop !== null) {
+    const shape = checkStrictIslandShape(plan);
+    if (!("diagnostics" in shape)) words[13] = shape.boundaryTerminal + 1;
+  }
   if (plan.execution.rootLoop !== null) {
     let rootStateOffset = 0;
     for (let island = 0; island < plan.rootIsland; island += 1) {
@@ -1582,35 +1620,15 @@ function packPlan(plan: GpuFrontendPlan): Uint32Array {
     }
     denseStateOffset += island.states.length;
   }
-  const locatorCounts = new Uint32Array(terminalSymbols);
-  // Pack non-root locators (island > 0) before the root locator (island == 0)
-  // so every active locator at slot index s maps directly to base + 1 + s.
-  for (let pass = 0; pass < 2; pass += 1) {
-    for (const locator of plan.execution.locators) {
-      if (pass === 0 && locator.island === 0) {
-        continue;
-      }
-      if (pass === 1 && locator.island !== 0) {
-        continue;
-      }
-      for (const terminal of locator.startTerminals) {
-        const slot = locatorCounts[terminal];
-        if (slot >= plan.execution.bounds.candidatesPerToken) {
-          throw new Error(
-            `GPU frontend terminal ${terminal} exceeds compiler-proven candidate multiplicity ${plan.execution.bounds.candidatesPerToken}.`,
-          );
-        }
-        const index = locatorOffset +
-          terminal * plan.execution.bounds.candidatesPerToken + slot;
-        words[index] = locator.island + 1;
-        locatorCounts[terminal] = slot + 1;
-        if (locator.island > 0) {
-          words[locatorCountOffset + terminal] += 1;
-        }
-      }
+  for (const locator of plan.execution.locators) {
+    if (locator.island === plan.rootIsland) continue;
+    for (const terminal of locator.startTerminals) {
+      const slot = words[locatorCountOffset + terminal]++;
+      words[locatorOffset + terminal * candidateMultiplicity + slot] =
+        locator.island + 1;
     }
   }
-  return words;
+  return { words, candidateMultiplicity, nested };
 }
 
 function decodeExecution(
@@ -1725,7 +1743,8 @@ var<workgroup> long_entries: array<u32, 256>;
 var<workgroup> rc_count: atomic<u32>;
 var<workgroup> rc_base: u32;
 var<workgroup> group_value: u32;
-var<workgroup> long_mask: atomic<u32>;
+var<workgroup> long_mask: array<atomic<u32>, 8>;
+var<workgroup> long_bits: array<u32, 8>;
 
 // Both direct and indirect dispatches wrap at the portable X-axis limit.
 const GRID_WIDTH: u32 = ${GRID_WIDTH}u;
@@ -2383,11 +2402,20 @@ fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
   );
 }
 
+// A proven repeated region ends by the start of the next candidate. The
+// compacted IDs are ordered by token, so disjoint regions need no suffix scan.
+fn long_region_limit(candidate: u32) -> u32 {
+  if (plan[13u] != 0u && candidate + 1u < arena[20u]) {
+    return candidate_word(candidate + 1u, 1u);
+  }
+  return candidate_word(candidate, 15u);
+}
+
 fn is_parallel_long_candidate(candidate: u32) -> bool {
   if (plan[19u] == 0u || candidate == 0u) {
     return false;
   }
-  let limit = candidate_word(candidate, 15u);
+  let limit = long_region_limit(candidate);
   if (limit == 0xffffffffu) {
     return false;
   }
@@ -2396,13 +2424,36 @@ fn is_parallel_long_candidate(candidate: u32) -> bool {
     return false;
   }
   let start = candidate_word(candidate, 1u);
-  if (limit - start <= 256u) {
+  if (limit - start <= ${LONG_REGION_THRESHOLD}u) {
     return false;
   }
   // Terminated candidates use EOF as their upper bound. A leading terminator
   // is cheap to recognize in the ordinary pass even far from EOF.
   return island_word(island, 2u) != 2u ||
     u32(terminal(start)) != island_word(island, 4u);
+}
+
+fn starts_region(index: u32) -> bool {
+  if (plan[13u] == 0u) {
+    return true;
+  }
+  var previous = index;
+  while (previous > 0u) {
+    previous -= 1u;
+    let symbol = terminal(previous);
+    if (symbol >= 0i) {
+      return u32(symbol) + 1u == plan[13u];
+    }
+  }
+  return true;
+}
+
+fn locator_count(index: u32) -> u32 {
+  let symbol = u32(terminal(index));
+  if (symbol >= plan[11u] || !starts_region(index)) {
+    return 0u;
+  }
+  return plan[plan[16u] + symbol];
 }
 
 @compute @workgroup_size(256)
@@ -2427,7 +2478,13 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let total_candidates = scan_scratch[dispatch_params.block_sums_offset] + 1u;
     arena[20u] = total_candidates;
     write_dispatch(32u, (total_candidates + 255u) / 256u);
-    write_dispatch(35u, (total_candidates + 31u) / 32u);
+    // Disjoint long regions each consume over 256 tokens. Schedule enough
+    // groups for all of them and at least one lane per candidate incl. root.
+    var long_groups = (total_candidates + 31u) / 32u;
+    if (plan[13u] != 0u) {
+      long_groups = min(total_candidates, token_count / 256u + 1u);
+    }
+    write_dispatch(35u, long_groups);
     let root_start = next_syntax(0u, token_count);
     atomicStore(&candidates[0u], plan[6u]);
     atomicStore(&candidates[1u], root_start);
@@ -2462,7 +2519,7 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     return;
   }
   let lookup_cell = arena[26u] + candidate_slot;
-  if (located == 1u) {
+  if (!starts_region(token_index)) {
     arena[lookup_cell] = 0xffffffffu;
     return;
   }
@@ -2620,22 +2677,35 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
   }
 }
 
-// Filter 32 candidates per group. Workgroup memory starts at zero. Broadcast
-// the mask so all lanes enter the same chunk loops and reach every barrier.
-fn parallel_mask(first: u32, lane: u32, emitting: bool) -> u32 {
-  let candidate = first + lane;
+// Stripe adjacent regions across groups. Each lane filters one candidate.
+// Broadcast the mask so all lanes enter the same chunk loops.
+fn parallel_regions(first: u32, stride: u32, lane: u32, emitting: bool) {
+  let candidate = first + lane * stride;
   if (
-    lane < 32u && arena[0u] == 0u && candidate < arena[20u] &&
+    arena[0u] == 0u && candidate < arena[20u] &&
     (!emitting || candidate_word(candidate, 2u) != 0u) &&
     is_parallel_long_candidate(candidate)
   ) {
-    atomicOr(&long_mask, 1u << lane);
+    atomicOr(&long_mask[lane / 32u], 1u << (lane % 32u));
   }
   workgroupBarrier();
-  if (lane == 0u) {
-    group_value = atomicLoad(&long_mask);
+  if (lane < 8u) {
+    long_bits[lane] = atomicLoad(&long_mask[lane]);
   }
-  return workgroupUniformLoad(&group_value);
+  let masks = workgroupUniformLoad(&long_bits);
+  for (var index = 0u; index < 8u; index += 1u) {
+    var mask = masks[index];
+    while (mask != 0u) {
+      let selected = first + (index * 32u + firstTrailingBit(mask)) * stride;
+      if (emitting) {
+        emit_long_region(selected, lane);
+      } else {
+        contract_long_region(selected, lane);
+      }
+      mask &= mask - 1u;
+      workgroupBarrier();
+    }
+  }
 }
 
 // Pack the transition outcome and event count alongside the stopping cursor.
@@ -2673,14 +2743,9 @@ fn chunk_transition(
 fn contract_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-  let first = linear_workgroup_index(workgroup) * 32u;
-  var mask = parallel_mask(first, lane, false);
-  while (mask != 0u) {
-    contract_long_region(first + firstTrailingBit(mask), lane);
-    mask &= mask - 1u;
-    workgroupBarrier();
-  }
+  parallel_regions(linear_workgroup_index(workgroup), grid.x * grid.y, lane, false);
 }
 
 fn contract_long_region(candidate: u32, lane: u32) {
@@ -2688,7 +2753,7 @@ fn contract_long_region(candidate: u32, lane: u32) {
   let state_count = island_word(island, 7u);
   let state_offset = island_word(island, 5u);
   let start = candidate_word(candidate, 1u);
-  let limit = candidate_word(candidate, 15u);
+  let limit = long_region_limit(candidate);
   let region_length = limit - start;
   let chunk_size = (region_length + 255u) / 256u;
   let chunk_start = min(limit, start + lane * chunk_size);
@@ -3318,22 +3383,10 @@ fn scan_level(
       if (base + 2u < lim && terminal(base + 2u) >= 0i) { v2 = 1u; }
       if (base + 3u < lim && terminal(base + 3u) >= 0i) { v3 = 1u; }
     } else if (mode == 5u) {
-      let term_lim = plan[11u];
-      let count_off = plan[16u];
-      let t0 = terminal(base);
-      if (t0 >= 0i && u32(t0) < term_lim) { v0 = plan[count_off + u32(t0)]; }
-      if (base + 1u < count) {
-        let t1 = terminal(base + 1u);
-        if (t1 >= 0i && u32(t1) < term_lim) { v1 = plan[count_off + u32(t1)]; }
-      }
-      if (base + 2u < count) {
-        let t2 = terminal(base + 2u);
-        if (t2 >= 0i && u32(t2) < term_lim) { v2 = plan[count_off + u32(t2)]; }
-      }
-      if (base + 3u < count) {
-        let t3 = terminal(base + 3u);
-        if (t3 >= 0i && u32(t3) < term_lim) { v3 = plan[count_off + u32(t3)]; }
-      }
+      v0 = locator_count(base);
+      if (base + 1u < count) { v1 = locator_count(base + 1u); }
+      if (base + 2u < count) { v2 = locator_count(base + 2u); }
+      if (base + 3u < count) { v3 = locator_count(base + 3u); }
     }
   }
   let s1 = v0;
@@ -3609,14 +3662,9 @@ fn emit(@builtin(global_invocation_id) invocation: vec3<u32>) {
 fn emit_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
+  @builtin(num_workgroups) grid: vec3<u32>,
 ) {
-  let first = linear_workgroup_index(workgroup) * 32u;
-  var mask = parallel_mask(first, lane, true);
-  while (mask != 0u) {
-    emit_long_region(first + firstTrailingBit(mask), lane);
-    mask &= mask - 1u;
-    workgroupBarrier();
-  }
+  parallel_regions(linear_workgroup_index(workgroup), grid.x * grid.y, lane, true);
 }
 
 fn emit_long_region(candidate: u32, lane: u32) {
@@ -3624,7 +3672,7 @@ fn emit_long_region(candidate: u32, lane: u32) {
   let state_count = island_word(island, 7u);
   let state_offset = island_word(island, 5u);
   let start = candidate_word(candidate, 1u);
-  let limit = candidate_word(candidate, 15u);
+  let limit = long_region_limit(candidate);
   let region_length = limit - start;
   let chunk_size = (region_length + 255u) / 256u;
   let chunk_start = min(limit, start + lane * chunk_size);

@@ -57,6 +57,19 @@ await using server = Deno.serve(
     return new Response(html, { headers: { "content-type": "text/html" } });
   },
 );
+async function removeProfile(path: string) {
+  // Chromium helpers may finish writing the profile after the parent exits.
+  for (let attempt = 1;; attempt++) {
+    try {
+      await Deno.remove(path, { recursive: true });
+      return;
+    } catch (error) {
+      if (attempt === 5) throw error;
+      await new Promise((done) => setTimeout(done, 50 * attempt));
+    }
+  }
+}
+
 const profile = await Deno.makeTempDir();
 try {
   await using browser = new Deno.Command(executable, {
@@ -87,5 +100,5 @@ try {
   if (result !== "ok") throw new Error(result);
   console.log("Chromium compiled the WebGPU lexer and island executor.");
 } finally {
-  await Deno.remove(profile, { recursive: true });
+  await removeProfile(profile);
 }
