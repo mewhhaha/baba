@@ -1,12 +1,3 @@
-/**
- * Shared ownership for experimental WebGPU lexer work.
- *
- * A WebGPU device is expensive to acquire and device loss affects every
- * command submitted through it. This module makes that ownership explicit:
- * one runtime owns one device, compiled plans are cached by their exact bytes,
- * and every submission holds a bounded runtime lease.
- */
-
 import type { AlphabetTables } from "./alphabet.ts";
 import type { PackedTables } from "./kernel_wgsl.ts";
 import type { LexerPlanTables } from "./plan_tables.ts";
@@ -17,32 +8,49 @@ import type {
   WebGpuLexer,
 } from "./lexer.ts";
 
+/** Exclusive access to a lexer worker for one submission. */
 export interface WebGpuIntegratedLexerLease {
+  /** Borrowed until release. */
   readonly lexer: WebGpuLexer;
+  /** Return this worker to the pool. */
   release(): void;
 }
 
 /** Limits fixed when the runtime acquires its device. */
 export interface WebGpuRuntimeLimits {
+  /** Bytes per storage binding. */
   readonly maxStorageBufferBindingSize: number;
+  /** Bytes per buffer. */
   readonly maxBufferSize: number;
+  /** Workgroups along each dispatch axis. */
   readonly maxComputeWorkgroupsPerDimension: number;
+  /** Shared bytes per workgroup. */
   readonly maxComputeWorkgroupStorageSize: number;
+  /** Threads per workgroup. */
   readonly maxComputeInvocationsPerWorkgroup: number;
+  /** Storage bindings per stage. */
   readonly maxStorageBuffersPerShaderStage: number;
 }
 
 /** Immutable facts about the adapter selected for this runtime. */
 export interface WebGpuRuntimeCapabilities {
+  /** Whether the adapter reports software fallback. */
   readonly isFallbackAdapter: boolean;
+  /** Reported vendor. */
   readonly vendor: string;
+  /** Reported GPU family. */
   readonly architecture: string;
+  /** Adapter device identifier. */
   readonly device: string;
+  /** Adapter description. */
   readonly description: string;
+  /** Enables per-stage GPU timings. */
   readonly hasTimestampQueries: boolean;
+  /** Limits of the acquired device. */
   readonly limits: WebGpuRuntimeLimits;
 }
 
+/** Adapter selection and runtime budgets. */
 export interface WebGpuRuntimeCreateOptions {
   /** Prefer an adapter suited to sustained compute work. */
   readonly powerPreference?: GPUPowerPreference;
@@ -54,6 +62,7 @@ export interface WebGpuRuntimeCreateOptions {
   readonly maxCompiledPlans?: number;
 }
 
+/** Overrides for a compiled plan. */
 export interface WebGpuLexerContextOptions {
   /** See `WebGpuLexerCreateOptions.simulateWorkgroupStorageLimit`. */
   readonly simulateWorkgroupStorageLimit?: number;
@@ -61,7 +70,9 @@ export interface WebGpuLexerContextOptions {
 
 /** A lease reserves one of the runtime's bounded concurrent submissions. */
 export interface WebGpuRuntimeLease {
+  /** Runtime device shared by all leases. */
   readonly device: GPUDevice;
+  /** Free the slot. Safe to repeat. */
   release(): void;
 }
 
@@ -75,24 +86,28 @@ interface WorkerWaiter {
   reject: (reason: Error) => void;
 }
 
-interface RuntimeFrontend {
+/** A frontend managed by a shared runtime. */
+export interface RuntimeFrontend {
+  /** True after disposal. */
   readonly isDisposed: boolean;
+  /** Throw if work or results are outstanding. */
   assertDisposable(): void;
+  /** Free idle resources. */
   dispose(): void;
 }
 
 /**
- * A single, explicitly-owned WebGPU device shared by one or more lexer plans.
- *
- * `dispose()` must be called after all contexts are disposed. It intentionally
- * refuses to tear down a device while work is running: destroying a buffer or
- * device underneath a mapped result turns an ordinary caller mistake into a
- * backend-dependent GPU fault.
+ * One device shared by cached lexer contexts and frontend sessions.
+ * Finish pending work and dispose resident results before shutdown.
  */
 export class WebGpuRuntime {
+  /** Device shared by cached plans. */
   readonly device: GPUDevice;
+  /** Selected adapter and device limits. */
   readonly capabilities: WebGpuRuntimeCapabilities;
+  /** Concurrent lease limit. Defaults to one. */
   readonly maxInFlight: number;
+  /** Cached lexer limit. Defaults to eight. */
   readonly maxCompiledPlans: number;
 
   #deviceLostReason: string | null = null;
@@ -123,6 +138,7 @@ export class WebGpuRuntime {
     });
   }
 
+  /** Request a device and own it until disposal. */
   static async create(
     options: WebGpuRuntimeCreateOptions = {},
   ): Promise<WebGpuRuntime> {
@@ -314,6 +330,7 @@ export class WebGpuRuntime {
     this.#assertUsable();
   }
 
+  /** Evict a context during its disposal. */
   releaseContext(context: WebGpuLexerContext): void {
     const planKey = this.#contextKeys.get(context);
     this.#contexts.delete(context);
@@ -323,15 +340,18 @@ export class WebGpuRuntime {
     }
   }
 
+  /** Unregister a disposed frontend. */
   releaseFrontend(frontend: RuntimeFrontend): void {
     this.#frontends.delete(frontend);
   }
 
+  /** Include this session in runtime shutdown. */
   registerFrontend(frontend: RuntimeFrontend): void {
     this.#assertUsable();
     this.#frontends.add(frontend);
   }
 
+  /** Release idle sessions, contexts and the device. */
   dispose(): void {
     if (this.#disposed) {
       return;
@@ -435,19 +455,19 @@ export class WebGpuRuntime {
   }
 }
 
-/**
- * Cached immutable plan data plus a pool of independently-buffered lexer jobs.
- *
- * The context only returns owned records. A borrowed mapped range is tied to a
- * particular staging buffer, so accepting `borrowRecords` here would require a
- * caller-visible release protocol before that worker could be safely reused.
- */
+/** One compiled plan with a pool of workers and owned output records. */
 export class WebGpuLexerContext {
+  /** Owner of the shared device. */
   readonly runtime: WebGpuRuntime;
+  /** Snapshot of the input plan. Treat as immutable. */
   readonly planBytes: Uint8Array;
+  /** Decoded DFA. */
   readonly plan: LexerPlanTables;
+  /** Dense transitions by character class. */
   readonly alphabet: AlphabetTables;
+  /** Tables shared by GPU workers. */
   readonly packed: PackedTables;
+  /** UTF-16 units per chunk. */
   readonly chunkSize: number;
 
   #workers: WebGpuLexer[] = [];
@@ -472,6 +492,7 @@ export class WebGpuLexerContext {
     this.#idleWorkers.push(worker);
   }
 
+  /** Create an uncached context. Dispose it before the runtime. */
   static async create(
     runtime: WebGpuRuntime,
     planBytes: Uint8Array,
@@ -485,6 +506,7 @@ export class WebGpuLexerContext {
     return new WebGpuLexerContext(runtime, planBytes, worker);
   }
 
+  /** True after worker cleanup. */
   get isDisposed(): boolean {
     return this.#disposed;
   }
@@ -545,6 +567,7 @@ export class WebGpuLexerContext {
     }
   }
 
+  /** Reserve a worker until its lease is released. */
   async acquireIntegratedLexer(): Promise<WebGpuIntegratedLexerLease> {
     if (this.#disposed) {
       throw new Error("WebGpuLexerContext has been disposed.");
@@ -626,6 +649,7 @@ export class WebGpuLexerContext {
     return worker;
   }
 
+  /** Destroy idle workers and leave the runtime cache. */
   dispose(): void {
     if (this.#disposed) {
       return;

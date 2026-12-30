@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Check API documentation on all four entry points. Export the query, grammar
+  node, parser input and WebGPU types used in public signatures. The performance
+  guide now covers current workflows and keeps historical tables in the
+  checkout.
 - Resolve long Tree-sitter inline chains without recursive calls. Bound
   duplicated lexical and inline expressions and avoid duplicate captures when a
   literal has both inline and aliased uses.
@@ -592,7 +596,8 @@ needs updating.
 
 Metadata-v1 `parser.plan` files must be regenerated with Baba 5. The portable
 parser-plan version remains 1 and the Wasm ABI remains version 7. See
-[Migrating to Baba 5](docs/migrating-to-5.md) for required consumer changes.
+[Migrating to Baba 5](https://github.com/mewhhaha/baba/blob/0c890821e76f7f084dd38eae432bf4213a648068/docs/migrating-to-5.md)
+for required consumer changes.
 
 ## 4.0.0
 

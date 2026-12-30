@@ -1,6 +1,8 @@
-export const GPU_FRONTEND_FORMAT = "baba-gpu-frontend" as const;
-export const GPU_FRONTEND_PLAN_VERSION = 3 as const;
-export const GPU_FRONTEND_SEMANTICS = "baba-gpu-frontend-v3" as const;
+export const GPU_FRONTEND_FORMAT: GpuFrontendPlan["format"] =
+  "baba-gpu-frontend";
+export const GPU_FRONTEND_PLAN_VERSION: GpuFrontendPlan["version"] = 3;
+export const GPU_FRONTEND_SEMANTICS: GpuFrontendPlan["semantics"] =
+  "baba-gpu-frontend-v3";
 
 export const MAX_CONTRACTION_ROUNDS = 33;
 // Two 256-chunk summary tables, entry states, and scan storage fit the
@@ -37,163 +39,176 @@ export interface GpuFrontendDiagnosticRecord {
   readonly parameter1: number;
 }
 
+/** Decoded GPU frontend section of a parser plan. */
 export interface GpuFrontendPlan {
-  readonly format: typeof GPU_FRONTEND_FORMAT;
-  readonly version: typeof GPU_FRONTEND_PLAN_VERSION;
-  readonly semantics: typeof GPU_FRONTEND_SEMANTICS;
+  /** Section identifier. */
+  readonly format: "baba-gpu-frontend";
+  /** Wire format revision. */
+  readonly version: 3;
+  /** Execution contract. */
+  readonly semantics: "baba-gpu-frontend-v3";
+  /** Throughput profile selected at compile time. */
   readonly throughput: "general" | "strict";
+  /** Entry in the island array. */
   readonly rootIsland: number;
+  /** Terminal ID by lexer spec, or -1 for trivia. */
   readonly terminalClassification: readonly number[];
-  readonly boundaries: readonly GpuFrontendBoundaryPlan[];
-  readonly execution: GpuFrontendExecutionPlan;
-  readonly islands: readonly GpuIslandTransducerPlan[];
-  readonly semanticRecipes: readonly GpuSemanticRecipePlan[];
-  readonly primitives: readonly GpuSemanticMappingPlan[];
-  readonly operators: readonly GpuSemanticMappingPlan[];
-  readonly scopes: readonly number[];
-  readonly namespaces: readonly string[];
-  readonly binders: readonly number[];
-  readonly references: readonly number[];
-  readonly patterns: readonly number[];
-  readonly typeEntries: readonly number[];
-  readonly capacity: GpuFrontendCapacityPlan;
-  readonly statistics: GpuFrontendStatistics;
-}
-
-export type GpuFrontendBoundaryPlan =
-  | { readonly kind: "root" }
-  | {
-    readonly kind: "paired";
-    readonly openTerminal: number;
-    readonly closeTerminal: number;
-  }
-  | { readonly kind: "terminated"; readonly terminal: number }
-  | {
-    readonly kind: "separated";
-    readonly openTerminal: number;
-    readonly closeTerminal: number;
-    readonly separatorTerminal: number;
+  /** Region delimiters by island. */
+  readonly boundaries: readonly (
+    | { readonly kind: "root" }
+    | {
+      readonly kind: "paired";
+      readonly openTerminal: number;
+      readonly closeTerminal: number;
+    }
+    | { readonly kind: "terminated"; readonly terminal: number }
+    | {
+      readonly kind: "separated";
+      readonly openTerminal: number;
+      readonly closeTerminal: number;
+      readonly separatorTerminal: number;
+    }
+  )[];
+  /** Region discovery, state tables and scratch allocation factors. */
+  readonly execution: {
+    readonly locators: readonly {
+      readonly island: number;
+      readonly startTerminals: readonly number[];
+      readonly boundary: GpuFrontendPlan["boundaries"][number];
+    }[];
+    readonly rootAnchors: readonly {
+      readonly island: number;
+      readonly startTerminals: readonly number[];
+      readonly priority: number;
+    }[];
+    readonly rootLoop:
+      | { readonly island: number; readonly state: number }
+      | null;
+    readonly longRegions: readonly {
+      readonly island: number;
+      readonly stateCount: number;
+    }[];
+    /** Rows by island state, columns by terminal then island. */
+    readonly denseTransitions: {
+      readonly terminalSymbols: number;
+      readonly symbols: number;
+      readonly rows: number;
+      readonly targets: readonly number[];
+      readonly fields: readonly number[];
+      readonly kinds: readonly number[];
+    };
+    readonly contractions: readonly {
+      readonly island: number;
+      readonly placeholderPriority: readonly number[];
+    }[];
+    readonly bounds: {
+      readonly regionsPerToken: number;
+      readonly candidatesPerToken: number;
+      readonly summariesPerCandidate: number;
+      readonly nodesPerToken: number;
+      readonly edgesPerToken: number;
+      readonly diagnosticsPerToken: number;
+    };
   };
-
-export interface GpuIslandTransducerPlan {
-  readonly id: number;
-  readonly ruleId: number;
-  readonly ruleName: string;
-  readonly startState: number;
-  readonly states: readonly GpuIslandStatePlan[];
+  /** Transducers over terminals and contracted child islands. */
+  readonly islands: readonly {
+    readonly id: number;
+    readonly ruleId: number;
+    readonly ruleName: string;
+    readonly startState: number;
+    readonly states: readonly {
+      readonly id: number;
+      readonly accepting: boolean;
+      readonly transitions: readonly {
+        readonly inputKind: "terminal" | "island";
+        readonly input: number;
+        readonly target: number;
+        readonly emit: {
+          readonly kind: "token" | "placeholder";
+          readonly field: number;
+        };
+      }[];
+    }[];
+  }[];
+  /** Host operations with resolved rule and field IDs. */
+  readonly semanticRecipes: readonly {
+    readonly ruleId: number;
+    readonly opcode: string;
+    readonly fields: readonly (GpuFrontendPlan["primitives"][number] & {
+      readonly field: number;
+    })[];
+  }[];
+  /** Primitive name mappings. */
+  readonly primitives: readonly {
+    readonly source: string;
+    readonly target: string;
+  }[];
+  /** Operator name mappings. */
+  readonly operators: GpuFrontendPlan["primitives"];
+  /** Rules introducing scopes. */
+  readonly scopes: readonly number[];
+  /** Declared symbol namespaces. */
+  readonly namespaces: readonly string[];
+  /** Rules defining names. */
+  readonly binders: readonly number[];
+  /** Rules referring to names. */
+  readonly references: readonly number[];
+  /** Pattern rule IDs. */
+  readonly patterns: readonly number[];
+  /** Type entry rule IDs. */
+  readonly typeEntries: readonly number[];
+  /** Output allocation factors. */
+  readonly capacity: {
+    readonly nodesPerToken: number;
+    readonly edgesPerToken: number;
+    readonly constraintsPerNode: number;
+  };
+  /** Compiler totals and worst-case allocation bounds. */
+  readonly statistics: {
+    readonly lexerStates: number;
+    readonly islandStates: number;
+    readonly islandTransitions: number;
+    readonly semanticOpcodes: number;
+    readonly maxNodesPerToken: number;
+    readonly maxEdgesPerToken: number;
+    readonly maxConstraintsPerNode: number;
+    readonly locatorCount: number;
+    readonly denseTransitionBytes: number;
+    readonly maxCandidateMultiplicity: number;
+    readonly contractionRounds: number;
+    readonly regionScratchPerToken: number;
+    readonly candidateScratchPerToken: number;
+    readonly summaryScratchPerToken: number;
+    readonly nodeScratchPerToken: number;
+    readonly edgeScratchPerToken: number;
+    readonly diagnosticScratchPerToken: number;
+    readonly packedBytes: number;
+  };
 }
 
-export interface GpuIslandStatePlan {
-  readonly id: number;
-  readonly accepting: boolean;
-  readonly transitions: readonly GpuIslandTransitionPlan[];
-}
-
-export interface GpuIslandTransitionPlan {
-  readonly inputKind: "terminal" | "island";
-  readonly input: number;
-  readonly target: number;
-  readonly emit: GpuIslandEmitPlan;
-}
-
-export interface GpuIslandEmitPlan {
-  readonly kind: "token" | "placeholder";
-  readonly field: number;
-}
-
-export interface GpuFrontendExecutionPlan {
-  readonly locators: readonly GpuFrontendLocatorPlan[];
-  readonly rootAnchors: readonly GpuFrontendRootAnchorPlan[];
-  readonly rootLoop: GpuFrontendRootLoopPlan | null;
-  readonly longRegions: readonly GpuFrontendLongRegionPlan[];
-  readonly denseTransitions: GpuFrontendDenseTransitionPlan;
-  readonly contractions: readonly GpuFrontendContractionPlan[];
-  readonly bounds: GpuFrontendExecutionBoundsPlan;
-}
-
-export interface GpuFrontendRootLoopPlan {
-  readonly island: number;
-  readonly state: number;
-}
-
-export interface GpuFrontendLongRegionPlan {
-  readonly island: number;
-  readonly stateCount: number;
-}
-
-export interface GpuFrontendLocatorPlan {
-  readonly island: number;
-  readonly startTerminals: readonly number[];
-  readonly boundary: GpuFrontendBoundaryPlan;
-}
-
-export interface GpuFrontendRootAnchorPlan {
-  readonly island: number;
-  readonly startTerminals: readonly number[];
-  readonly priority: number;
-}
-
-export interface GpuFrontendDenseTransitionPlan {
-  readonly terminalSymbols: number;
-  readonly symbols: number;
-  readonly rows: number;
-  readonly targets: readonly number[];
-  readonly fields: readonly number[];
-  readonly kinds: readonly number[];
-}
-
-export interface GpuFrontendContractionPlan {
-  readonly island: number;
-  readonly placeholderPriority: readonly number[];
-}
-
-export interface GpuFrontendExecutionBoundsPlan {
-  readonly regionsPerToken: number;
-  readonly candidatesPerToken: number;
-  readonly summariesPerCandidate: number;
-  readonly nodesPerToken: number;
-  readonly edgesPerToken: number;
-  readonly diagnosticsPerToken: number;
-}
-
-export interface GpuSemanticRecipePlan {
-  readonly ruleId: number;
-  readonly opcode: string;
-  readonly fields: readonly GpuSemanticFieldPlan[];
-}
-
-export interface GpuSemanticFieldPlan extends GpuSemanticMappingPlan {
-  readonly field: number;
-}
-
-export interface GpuSemanticMappingPlan {
-  readonly source: string;
-  readonly target: string;
-}
-
-export interface GpuFrontendCapacityPlan {
-  readonly nodesPerToken: number;
-  readonly edgesPerToken: number;
-  readonly constraintsPerNode: number;
-}
-
-export interface GpuFrontendStatistics {
-  readonly lexerStates: number;
-  readonly islandStates: number;
-  readonly islandTransitions: number;
-  readonly semanticOpcodes: number;
-  readonly maxNodesPerToken: number;
-  readonly maxEdgesPerToken: number;
-  readonly maxConstraintsPerNode: number;
-  readonly locatorCount: number;
-  readonly denseTransitionBytes: number;
-  readonly maxCandidateMultiplicity: number;
-  readonly contractionRounds: number;
-  readonly regionScratchPerToken: number;
-  readonly candidateScratchPerToken: number;
-  readonly summaryScratchPerToken: number;
-  readonly nodeScratchPerToken: number;
-  readonly edgeScratchPerToken: number;
-  readonly diagnosticScratchPerToken: number;
-  readonly packedBytes: number;
-}
+// Internal compiler names for parts of the public schema.
+export type GpuFrontendBoundaryPlan = GpuFrontendPlan["boundaries"][number];
+export type GpuFrontendCapacityPlan = GpuFrontendPlan["capacity"];
+export type GpuFrontendExecutionPlan = GpuFrontendPlan["execution"];
+export type GpuFrontendContractionPlan =
+  GpuFrontendExecutionPlan["contractions"][number];
+export type GpuFrontendLocatorPlan =
+  GpuFrontendExecutionPlan["locators"][number];
+export type GpuFrontendLongRegionPlan =
+  GpuFrontendExecutionPlan["longRegions"][number];
+export type GpuFrontendRootLoopPlan = NonNullable<
+  GpuFrontendExecutionPlan["rootLoop"]
+>;
+export type GpuIslandTransducerPlan = GpuFrontendPlan["islands"][number];
+export type GpuIslandStatePlan = GpuIslandTransducerPlan["states"][number];
+export type GpuIslandTransitionPlan = GpuIslandStatePlan["transitions"][number];
+export type GpuIslandEmitPlan = GpuIslandTransitionPlan["emit"];
+export type GpuSemanticMappingPlan = GpuFrontendPlan["primitives"][number];
+export type GpuSemanticRecipePlan = GpuFrontendPlan["semanticRecipes"][number];
+export type GpuSemanticFieldPlan = GpuSemanticRecipePlan["fields"][number];
+export type GpuFrontendRootAnchorPlan =
+  GpuFrontendExecutionPlan["rootAnchors"][number];
+export type GpuFrontendDenseTransitionPlan =
+  GpuFrontendExecutionPlan["denseTransitions"];
+export type GpuFrontendExecutionBoundsPlan = GpuFrontendExecutionPlan["bounds"];
+export type GpuFrontendStatistics = GpuFrontendPlan["statistics"];

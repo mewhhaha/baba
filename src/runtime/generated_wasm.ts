@@ -34,7 +34,12 @@ import {
   PARSER_DIAGNOSTIC_DETAIL_PARSER_STATE
     as parserDiagnosticDetailKindParserState,
 } from "../targets/runtime/diagnostic_codes.ts";
-import { RUNTIME_IMPLEMENTATION_METADATA } from "../targets/runtime/implementation.ts";
+import {
+  runtimeImplementationFormat,
+  runtimeImplementationHash,
+  runtimeImplementationSemantics,
+  runtimeImplementationVersion,
+} from "../targets/runtime/implementation.ts";
 import {
   compileStrictIslandParserProgramFromFrontendPlan,
   type StrictIslandParserProgram,
@@ -76,7 +81,8 @@ import {
   WASM_UTF16_UNIT_BYTES,
 } from "../targets/runtime/wasm_abi.ts";
 
-type LocalWasmSource =
+/** Supply Wasm bytes or an already compiled module. */
+export type LocalWasmSource =
   | {
     readonly bytes: Uint8Array;
     readonly module?: never;
@@ -88,135 +94,208 @@ type LocalWasmSource =
     readonly url?: never;
   };
 
-type AsyncWasmSource =
-  | LocalWasmSource
-  | {
-    readonly bytes?: never;
-    readonly module?: never;
-    readonly url: URL;
-  };
-
-type LocalPlanSource = {
+/** Bytes of the matching `parser.plan` file. */
+export type LocalPlanSource = {
   readonly plan: Uint8Array;
   readonly planUrl?: never;
 };
 
-type AsyncPlanSource =
-  | LocalPlanSource
-  | {
-    readonly plan?: never;
-    readonly planUrl: URL;
-  };
-
+/** Local engine and plan for `createParser`. */
 export type ParserInstanceOptions = LocalWasmSource & LocalPlanSource;
-export type AsyncParserInstanceOptions = AsyncWasmSource & AsyncPlanSource;
 
+/** Choose one engine and one plan, each local or by URL. */
+export type AsyncParserInstanceOptions =
+  & (LocalWasmSource | {
+    readonly bytes?: never;
+    readonly module?: never;
+    readonly url: URL;
+  })
+  & (LocalPlanSource | { readonly plan?: never; readonly planUrl: URL });
+
+/**
+ * Reusable Wasm session. Only strict island plans support syntax checks and
+ * cursors. Use a separate instance for concurrent calls.
+ */
 export interface ParserInstance<Root extends RuleCursor = RuleCursor> {
+  /** Scan once and read tokens lazily. */
   lex(source: string, options?: LexOptions): LexTapeResult;
+  /** Return a lazy root cursor or parse diagnostics. */
   parse(source: string, options?: ParseOptions): CursorParseResult<Root>;
+  /**
+   * Parse raw `lex_all` records in groups of four i32s (spec, start, end,
+   * accepting state). Cover the full source including trivia and omit EOF.
+   */
   parseRecords(
     source: string,
     records: Int32Array,
     options?: ParseOptions,
   ): CursorParseResult<Root>;
+  /** Check syntax without building a cursor. */
   validate(source: string, options?: ParseOptions): ValidateParseResult;
+  /** Track tokens across edits. */
   createDocument(
     source: string,
     options: LexDocumentOptions,
   ): IncrementalLexDocument;
+  /** Maintain syntax diagnostics across edits. */
   createDocument(
     source: string,
     options: ValidateDocumentOptions,
   ): IncrementalValidateDocument;
+  /** Maintain a cursor across edits. */
   createDocument(
     source: string,
     options: ParseDocumentOptions,
   ): IncrementalParseDocument<Root>;
+  /** Clear lexer state and retain the plan. */
   reset(): void;
+  /** Close the session and its documents. Returned results stay usable. */
   dispose(): void;
 }
 
+/**
+ * One UTF-16 replacement in the pre-edit snapshot. Sort each batch by start.
+ * Edits cannot overlap or share an insertion point.
+ */
 export interface TextEdit {
+  /** First offset to replace. */
   readonly start: number;
+  /** Exclusive end. Set equal to `start` to insert. */
   readonly oldEnd: number;
+  /** Replacement text. Use `""` to delete. */
   readonly newText: string;
 }
 
+/** Immutable text retained across later edits. */
 export interface SourceSnapshot {
+  /** Document revision, starting at zero. */
   readonly version: number;
+  /** Number of UTF-16 code units. */
   readonly length: number;
+  /** Read `[start, end)`. Both offsets must be in bounds. */
   slice(start?: number, end?: number): string;
+  /** Materialize the full source. */
   text(): string;
 }
 
+/** Track lexical changes only. */
 export interface LexDocumentOptions {
+  /** Keep tokens and lexer diagnostics. */
   readonly goal: "lex";
+  /** Override the plan default for skipped tokens. */
   readonly trivia?: "preserve" | "discard";
 }
 
+/** Check syntax after each edit batch. */
 export interface ValidateDocumentOptions {
+  /** Track validity without cursors. */
   readonly goal: "validate";
+  /** Override the plan default for skipped tokens. */
   readonly trivia?: "preserve" | "discard";
+  /** Positive action budget, default 1,000,000. */
   readonly maxParserActions?: number;
 }
 
+/** Maintain syntax cursors across edits. */
 export interface ParseDocumentOptions {
+  /** Track syntax and cursor state. */
   readonly goal: "parse";
+  /** Override the plan default for skipped tokens. */
   readonly trivia?: "preserve" | "discard";
+  /** Positive action budget, default 1,000,000. */
   readonly maxParserActions?: number;
 }
 
+/** One edit in the old and new UTF-16 coordinates. */
 export interface SourceChange {
+  /** Replaced span before the batch. */
   readonly oldRange: Span;
+  /** Inserted span after the batch. */
   readonly newRange: Span;
 }
 
+/** Raw lexer work, including trivia. */
 export interface IncrementalLexWork {
+  /** Rescanned source including lookahead. */
   readonly relexedRange: Span;
+  /** Width of the rescanned range. */
   readonly scannedCodeUnits: number;
+  /** New raw token records. */
   readonly createdTokens: number;
+  /** Records kept from the prior revision. */
   readonly reusedTokens: number;
 }
 
+/** Parser work for one edit batch. */
 export interface IncrementalParserWork {
+  /** New source ranges analyzed, empty on reuse. */
   readonly reparsedRanges: readonly Span[];
-  /** Raw token records submitted to fresh analysis, excluding cursor rebuilding. */
+  /**
+   * Raw token records submitted to fresh analysis, excluding cursor
+   * rebuilding.
+   */
   readonly parserActions: number;
+  /** Structural reuse attempts. */
   readonly reuseChecks: number;
+  /** Always zero for strict islands. */
   readonly reusedCheckpoints: number;
+  /** Always zero for strict islands. */
   readonly createdCheckpoints: number;
 }
 
+/** Lexer work and ranges for one edit batch. */
 export interface IncrementalLexUpdate {
+  /** Tokens only. */
   readonly goal: "lex";
+  /** Revision after the batch. */
   readonly version: number;
+  /** One range pair per edit. */
   readonly changes: readonly SourceChange[];
+  /** Lexer work for this batch. */
   readonly lexer: IncrementalLexWork;
 }
 
+/** Validation work and ranges for one edit batch. */
 export interface IncrementalValidateUpdate {
+  /** Syntax checks only. */
   readonly goal: "validate";
+  /** Revision after the batch. */
   readonly version: number;
+  /** One range pair per edit. */
   readonly changes: readonly SourceChange[];
+  /** Lexer work for this batch. */
   readonly lexer: IncrementalLexWork;
+  /** Syntax analysis counters. */
   readonly parser: IncrementalParserWork;
 }
 
+/** Cursor analysis and ranges for one edit batch. */
 export interface IncrementalParseUpdate {
+  /** Syntax checks and cursors. */
   readonly goal: "parse";
+  /** Revision after the batch. */
   readonly version: number;
+  /** One range pair per edit. */
   readonly changes: readonly SourceChange[];
+  /** Lexer work for this batch. */
   readonly lexer: IncrementalLexWork;
+  /** Syntax analysis counters. */
   readonly parser: IncrementalParserWork;
 }
 
+/** Lexer output tied to a single revision. */
 export interface IncrementalLexResult {
+  /** Revision scanned. */
   readonly version: number;
+  /** Source for all reported spans. */
   readonly snapshot: SourceSnapshot;
+  /** Lazy tokens including EOF. */
   readonly tokenTape: TokenTape;
+  /** Lexer errors in source order. */
   readonly diagnostics: readonly LexDiagnostic[];
 }
 
+/** Snapshot and validation status for one revision. */
 export type IncrementalValidateResult =
   | {
     readonly ok: true;
@@ -231,6 +310,7 @@ export type IncrementalValidateResult =
     readonly diagnostics: readonly ParseDiagnostic[];
   };
 
+/** Snapshot and root cursor, or diagnostics if parsing failed. */
 export type IncrementalParseResult<Root extends RuleCursor = RuleCursor> =
   | {
     readonly ok: true;
@@ -247,89 +327,152 @@ export type IncrementalParseResult<Root extends RuleCursor = RuleCursor> =
     readonly diagnostics: readonly ParseDiagnostic[];
   };
 
+/** Editable token stream. */
 export interface IncrementalLexDocument {
+  /** Lexing only. */
   readonly goal: "lex";
+  /** Current revision, initially zero. */
   readonly version: number;
+  /** Current immutable source. */
   readonly snapshot: SourceSnapshot;
+  /** Read the current token tape. */
   lex(): IncrementalLexResult;
+  /** Apply sorted, disjoint edits to this revision. */
   applyEdits(edits: readonly TextEdit[]): IncrementalLexUpdate;
+  /** Close the document. Prior results remain usable. */
   dispose(): void;
 }
 
+/** Editable input with syntax checks. */
 export interface IncrementalValidateDocument {
+  /** Syntax validation. */
   readonly goal: "validate";
+  /** Current revision, initially zero. */
   readonly version: number;
+  /** Current immutable source. */
   readonly snapshot: SourceSnapshot;
+  /** Read the current token tape. */
   lex(): IncrementalLexResult;
+  /** Read the current syntax check. */
   validate(): IncrementalValidateResult;
+  /** Apply sorted, disjoint edits to this revision. */
   applyEdits(edits: readonly TextEdit[]): IncrementalValidateUpdate;
+  /** Close the document. Prior results remain usable. */
   dispose(): void;
 }
 
+/** Editable input with cursor access. */
 export interface IncrementalParseDocument<
   Root extends RuleCursor = RuleCursor,
 > {
+  /** Cursor parsing. */
   readonly goal: "parse";
+  /** Current revision, initially zero. */
   readonly version: number;
+  /** Current immutable source. */
   readonly snapshot: SourceSnapshot;
+  /** Read the current token tape. */
   lex(): IncrementalLexResult;
+  /** Read the current syntax check. */
   validate(): IncrementalValidateResult;
+  /** Read the current cursor result. */
   parse(): IncrementalParseResult<Root>;
+  /** Apply sorted, disjoint edits to this revision. */
   applyEdits(edits: readonly TextEdit[]): IncrementalParseUpdate;
+  /** Close the document. Prior results remain usable. */
   dispose(): void;
 }
 
+/** Token visibility controls. */
 export interface LexOptions {
+  /** Keep trivia. Defaults to the plan policy. */
   readonly preserveTrivia?: boolean;
 }
 
+/** Cursor and validation limits. */
 export interface ParseOptions extends LexOptions {
+  /**
+   * Positive integer action budget. Defaults to 1,000,000 and caps at
+   * 2,147,483,647.
+   */
   readonly maxParserActions?: number;
 }
 
+/** Half-open range in UTF-16 units or token indices. */
 export interface Span {
+  /** Inclusive start. */
   readonly start: number;
+  /** Exclusive end. */
   readonly end: number;
 }
 
+/** Named terminal used by the parser. */
 export interface MainNamedToken {
+  /** Use `kind` to identify the terminal. */
   readonly type: "named";
+  /** Grammar token name. */
   readonly kind: string;
+  /** Matched source text. */
   readonly text: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Visible to the parser. */
   readonly channel: "main";
 }
 
+/** Skipped text retained on request. */
 export interface TriviaToken {
+  /** Use `kind` to identify the skipped token. */
   readonly type: "named";
+  /** Grammar token name. */
   readonly kind: string;
+  /** Matched source text. */
   readonly text: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Ignored by the parser. */
   readonly channel: "trivia";
 }
 
+/** A fixed string from the grammar. */
 export interface LiteralToken {
+  /** A terminal identified by its text. */
   readonly type: "literal";
+  /** Literal value without grammar quotes. */
   readonly literal: string;
+  /** Matched source text. */
   readonly text: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Visible to the parser. */
   readonly channel: "main";
 }
 
+/** Source the lexer could not match. */
 export interface ErrorToken {
+  /** Failed match. */
   readonly type: "error";
+  /** Unmatched text. */
   readonly text: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Kept even when trivia is discarded. */
   readonly channel: "error";
 }
 
+/** Synthetic end marker. */
 export interface EofToken {
+  /** Marks the end of the token tape. */
   readonly type: "eof";
+  /** Always empty. */
   readonly text: "";
+  /** Zero-width range at source end. */
   readonly span: Span;
+  /** Always present on the main channel. */
   readonly channel: "main";
 }
 
+/** One token on the visible tape. */
 export type Token =
   | MainNamedToken
   | TriviaToken
@@ -337,13 +480,19 @@ export type Token =
   | ErrorToken
   | EofToken;
 
+/** Lexing or input capacity failure. */
 export interface LexDiagnostic {
+  /** Machine-readable failure kind. */
   readonly code: "LEX_UNEXPECTED_CHARACTER" | "PARSER_INPUT_TOO_LARGE";
+  /** Human-readable explanation. */
   readonly message: string;
+  /** Affected UTF-16 range. */
   readonly span: Span;
 }
 
+/** A failed parse or syntax check. */
 export interface ParseDiagnostic {
+  /** Machine-readable failure kind. */
   readonly code:
     | "PARSE_LEXICAL_ERROR"
     | "PARSE_UNEXPECTED_TOKEN"
@@ -352,49 +501,80 @@ export interface ParseDiagnostic {
     | "PARSER_AMBIGUOUS_PARSE"
     | "PARSER_INTERNAL_ERROR"
     | "PARSER_INPUT_TOO_LARGE";
+  /** Human-readable explanation. */
   readonly message: string;
+  /** Affected UTF-16 range. */
   readonly span: Span;
+  /** Numeric code in abi.json. */
   readonly runtimeCode: number;
+  /** Payload interpreted by runtimeDetailKind. */
   readonly runtimeDetail: number;
+  /** Payload interpretation. */
   readonly runtimeDetailKind: "none" | "parser-state";
+  /** ABI identifier for the payload kind. */
   readonly runtimeDetailKindId: number;
+  /** Acceptable terminals, when known. */
   readonly expected?: readonly string[];
+  /** Observed token or EOF, when known. */
   readonly found?: string;
 }
 
+/** A terminal in the syntax tree. */
 export interface TokenCursor {
+  /** Leaf cursor. */
   readonly type: "token";
+  /** Named token or fixed literal. */
   readonly tokenType: "named" | "literal";
+  /** Token name or literal spelling. */
   readonly kind: string;
+  /** Matched source text. */
   readonly text: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Index after applying the trivia policy. */
   readonly tokenIndex: number;
 }
 
+/** A field can contain cursors, repeated values or an absent item. */
 export type CursorFieldValue =
   | RuleCursor
   | TokenCursor
   | readonly CursorFieldValue[]
   | null;
 
+/** A lazy view of one grammar rule. */
 export interface RuleCursor {
+  /** Nonterminal cursor. */
   readonly type: "rule";
+  /** Grammar rule name. */
   readonly name: string;
+  /** UTF-16 source range. */
   readonly span: Span;
+  /** Half-open range of token indices. */
   readonly tokenRange: Span;
+  /** Number of direct children. */
   readonly childCount: number;
+  /** Read one child by zero-based index. */
   child(index: number): SyntaxCursor | undefined;
+  /** Read all direct children in source order. */
   children(): readonly SyntaxCursor[];
+  /** Read a binding. Unknown fields return `undefined`. */
   field(name: string): CursorFieldValue | undefined;
+  /** Wrap single values and return `[]` for absent fields. */
   fieldArray(name: string): readonly CursorFieldValue[];
 }
 
+/** One rule or token in a parsed tree. */
 export type SyntaxCursor = RuleCursor | TokenCursor;
 
-export type CursorParseResult<Root extends RuleCursor = RuleCursor> =
-  ExternalCursorParseResult<Root, string>;
-
-type ExternalCursorParseResult<Root extends RuleCursor, Source> =
+/**
+ * A root cursor on success or diagnostics on failure. Standalone parses retain
+ * the input string. The document parser uses snapshots.
+ */
+export type CursorParseResult<
+  Root extends RuleCursor = RuleCursor,
+  Source extends string | SourceSnapshot = string,
+> =
   | {
     readonly ok: true;
     readonly cursor: Root;
@@ -408,6 +588,7 @@ type ExternalCursorParseResult<Root extends RuleCursor, Source> =
     readonly diagnostics: readonly ParseDiagnostic[];
   };
 
+/** Syntax check with the original input. */
 export type ValidateParseResult =
   | {
     readonly ok: true;
@@ -420,14 +601,21 @@ export type ValidateParseResult =
     readonly diagnostics: readonly ParseDiagnostic[];
   };
 
+/** Indexed tokens materialized on demand. */
 export interface TokenTape {
+  /** Token count including EOF. */
   readonly length: number;
+  /** Read by zero-based index or get `undefined` outside the tape. */
   token(index: number): Token | undefined;
 }
 
+/** Lexer output over one input string. */
 export interface LexTapeResult {
+  /** Original input. */
   readonly source: string;
+  /** Tokens under the chosen trivia policy. */
   readonly tokenTape: TokenTape;
+  /** Lexical and capacity errors. */
   readonly diagnostics: readonly LexDiagnostic[];
 }
 
@@ -499,29 +687,10 @@ interface ExternalWasmSession {
   source: string | ExternalSourceSnapshot | undefined;
 }
 
-export const wasmTargetKind = WASM_TARGET_KIND;
-export const wasmAbiVersion = WASM_ABI_VERSION;
-export const wasmSemanticsVersion = RUNTIME_IMPLEMENTATION_METADATA.version;
-export const wasmMaxPages = WASM_MAX_PAGES;
-export const wasmSourceEncoding = WASM_SOURCE_ENCODING_UTF16;
-export const wasmSpanUnit = WASM_SPAN_UNIT_UTF16;
-export const wasmLexResultI32Count = WASM_LEX_RESULT_I32_COUNT;
-export const wasmTokenRecordI32Count = WASM_TOKEN_RECORD_I32_COUNT;
-export const wasmHostOwnershipModel = WASM_HOST_OWNERSHIP_CALLER_MANAGED;
-export const wasmResultLifetimeModel = WASM_RESULT_LIFETIME_CALLER_BUFFER;
-export const parserPlanFormat = PARSER_PLAN_FORMAT;
-export const parserPlanVersion = PARSER_PLAN_VERSION;
-export { parserPlanRuntimeMetadataVersion };
-export const parserPlanSemantics = PARSER_PLAN_SEMANTICS;
-export const runtimeImplementationFormat = RUNTIME_IMPLEMENTATION_METADATA
-  .format;
-export const runtimeImplementationVersion = RUNTIME_IMPLEMENTATION_METADATA
-  .version;
-export const runtimeImplementationSemantics = RUNTIME_IMPLEMENTATION_METADATA
-  .semantics;
-export const runtimeImplementationHash = RUNTIME_IMPLEMENTATION_METADATA.hash;
-
 export {
+  PARSER_PLAN_FORMAT as parserPlanFormat,
+  PARSER_PLAN_SEMANTICS as parserPlanSemantics,
+  PARSER_PLAN_VERSION as parserPlanVersion,
   parserDiagnosticCodeAmbiguousParse,
   parserDiagnosticCodeInternalError,
   parserDiagnosticCodeParseLexicalError,
@@ -530,8 +699,24 @@ export {
   parserDiagnosticCodeTraceLimit,
   parserDiagnosticDetailKindNone,
   parserDiagnosticDetailKindParserState,
+  parserPlanRuntimeMetadataVersion,
+  runtimeImplementationFormat,
+  runtimeImplementationHash,
+  runtimeImplementationSemantics,
+  runtimeImplementationVersion,
+  runtimeImplementationVersion as wasmSemanticsVersion,
+  WASM_ABI_VERSION as wasmAbiVersion,
+  WASM_HOST_OWNERSHIP_CALLER_MANAGED as wasmHostOwnershipModel,
+  WASM_LEX_RESULT_I32_COUNT as wasmLexResultI32Count,
+  WASM_MAX_PAGES as wasmMaxPages,
+  WASM_RESULT_LIFETIME_CALLER_BUFFER as wasmResultLifetimeModel,
+  WASM_SOURCE_ENCODING_UTF16 as wasmSourceEncoding,
+  WASM_SPAN_UNIT_UTF16 as wasmSpanUnit,
+  WASM_TARGET_KIND as wasmTargetKind,
+  WASM_TOKEN_RECORD_I32_COUNT as wasmTokenRecordI32Count,
 };
 
+/** Load a local engine and its matching `parser.plan`. */
 export function createParser<Root extends RuleCursor = RuleCursor>(
   options: ParserInstanceOptions,
 ): ParserInstance<Root> {
@@ -586,6 +771,7 @@ export function createParser<Root extends RuleCursor = RuleCursor>(
   );
 }
 
+/** Load a parser, fetching any URL assets in parallel. */
 export async function createParserAsync<Root extends RuleCursor = RuleCursor>(
   options: AsyncParserInstanceOptions,
 ): Promise<ParserInstance<Root>> {
@@ -1041,13 +1227,13 @@ function decodeExternalRuntimeMetadata(
   );
   const runtimeHash = expectString(identity[7], "runtime implementation hash");
   if (
-    runtimeFormat !== RUNTIME_IMPLEMENTATION_METADATA.format ||
-    runtimeVersion !== RUNTIME_IMPLEMENTATION_METADATA.version ||
-    runtimeSemantics !== RUNTIME_IMPLEMENTATION_METADATA.semantics ||
-    runtimeHash !== RUNTIME_IMPLEMENTATION_METADATA.hash
+    runtimeFormat !== runtimeImplementationFormat ||
+    runtimeVersion !== runtimeImplementationVersion ||
+    runtimeSemantics !== runtimeImplementationSemantics ||
+    runtimeHash !== runtimeImplementationHash
   ) {
     throw new Error(
-      `Wasm parser plan runtime identity ${runtimeFormat}/${runtimeVersion}/${runtimeSemantics}/${runtimeHash} does not match loader identity ${RUNTIME_IMPLEMENTATION_METADATA.format}/${RUNTIME_IMPLEMENTATION_METADATA.version}/${RUNTIME_IMPLEMENTATION_METADATA.semantics}/${RUNTIME_IMPLEMENTATION_METADATA.hash}.`,
+      `Wasm parser plan runtime identity ${runtimeFormat}/${runtimeVersion}/${runtimeSemantics}/${runtimeHash} does not match loader identity ${runtimeImplementationFormat}/${runtimeImplementationVersion}/${runtimeImplementationSemantics}/${runtimeImplementationHash}.`,
     );
   }
 
@@ -3195,7 +3381,7 @@ function parseExternalIslandAnalysis<
   preserveTrivia: boolean,
   analysis: ExternalRustIslandAnalysis,
   incremental?: ExternalIncrementalCursorTokens,
-): ExternalCursorParseResult<Root, Source> {
+): CursorParseResult<Root, Source> {
   if (!analysis.ok) {
     return {
       ok: false,
@@ -4317,7 +4503,7 @@ function validateStaticExternalWasmAbi(wasm: ExternalParserWasmExports): void {
       "Wasm ABI is missing the materialize_island_records export.",
     );
   }
-  if (wasm.semantics_version() !== RUNTIME_IMPLEMENTATION_METADATA.version) {
+  if (wasm.semantics_version() !== runtimeImplementationVersion) {
     throw new Error(
       "Wasm runtime semantics version does not match shared adapter.",
     );

@@ -1,10 +1,16 @@
+/** The input contains a lexer error. */
 export const PARSER_DIAGNOSTIC_CODE_PARSE_LEXICAL_ERROR = 1;
+/** No transition accepts this token. */
 export const PARSER_DIAGNOSTIC_CODE_PARSE_UNEXPECTED_TOKEN = 2;
+/** Input remains after the root. */
 export const PARSER_DIAGNOSTIC_CODE_PARSE_TRAILING_INPUT = 3;
 export const PARSER_DIAGNOSTIC_CODE_PARSE_INVALID_TOKEN_STREAM = 4;
+/** The parser violated an invariant. */
 export const PARSER_DIAGNOSTIC_CODE_INTERNAL_ERROR = 5;
 export const PARSER_DIAGNOSTIC_CODE_BRANCH_LIMIT = 6;
+/** Parser action budget exhausted. */
 export const PARSER_DIAGNOSTIC_CODE_TRACE_LIMIT = 7;
+/** Several parses remain possible. */
 export const PARSER_DIAGNOSTIC_CODE_AMBIGUOUS_PARSE = 8;
 export const PARSER_DIAGNOSTIC_CODE_INPUT_TOO_LARGE = 9;
 
@@ -20,7 +26,9 @@ export const PARSER_DIAGNOSTIC_CODES = {
   inputTooLarge: PARSER_DIAGNOSTIC_CODE_INPUT_TOO_LARGE,
 } as const;
 
+/** The diagnostic has no extra payload. */
 export const PARSER_DIAGNOSTIC_DETAIL_NONE = 0;
+/** The diagnostic identifies a parser state. */
 export const PARSER_DIAGNOSTIC_DETAIL_PARSER_STATE = 1;
 
 export const PARSER_DIAGNOSTIC_DETAIL_KINDS = {

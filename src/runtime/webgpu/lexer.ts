@@ -1,14 +1,3 @@
-/**
- * WebGPU execution backend for `lex_all`.
- *
- * Consumes an existing `parser.plan`. The GPU emits two u32 per token (end and
- * packed spec/accepting state), then the host expands those pairs into the
- * identical 4 x i32 token records in the identical order. One `queue.submit()`
- * and one `mapAsync()` per lex - Deno's WebGPU pays a fixed ~11 ms per
- * host<->device synchronization, so anything with a CPU in the loop is
- * pointless.
- */
-
 import { decodeLexerPlanTables, type LexerPlanTables } from "./plan_tables.ts";
 import { type AlphabetTables, buildAlphabetTables } from "./alphabet.ts";
 import {
@@ -29,7 +18,11 @@ import {
   SEG_SUMMARY_U32_PER_STATE,
   STORAGE_BINDING_COUNT,
 } from "./kernel_wgsl.ts";
-import type { WebGpuRuntime, WebGpuRuntimeLease } from "./context.ts";
+import type {
+  WebGpuRuntime,
+  WebGpuRuntimeLease,
+  WebGpuRuntimeLimits,
+} from "./context.ts";
 
 interface LexerWorkgroups {
   readonly passX: number;
@@ -48,14 +41,7 @@ interface KernelStage {
   readonly entryPoint: string;
 }
 
-/**
- * The dispatch order, one entry per `@compute` entry point.
- *
- * The entry point is written out rather than derived from the label by a regex.
- * A regex that fails to match returns the subject unchanged, so a renamed label
- * would silently ask the device for a pipeline named after the label and surface
- * as a pipeline-creation failure instead of a wrong-table error here.
- */
+// The order here determines both dispatch and timestamp order.
 const STAGES: readonly KernelStage[] = [
   { label: "pass_x_sweep", entryPoint: "pass_x", grid: "passX" },
   { label: "pass_y_segscan", entryPoint: "pass_y", grid: "single" },
@@ -79,6 +65,7 @@ const COMPACT_RECORD_BYTES = COMPACT_RECORD_U32_COUNT *
   Uint32Array.BYTES_PER_ELEMENT;
 const HOST_RECORD_I32_COUNT = 4;
 
+/** Wall and device times for one invocation, in milliseconds. */
 export interface GpuLexTimings {
   /** Wall time for uploading the UTF-16 source and the uniform params. */
   readonly uploadMs: number;
@@ -86,17 +73,13 @@ export interface GpuLexTimings {
   readonly encodeMs: number;
   /** Wall time from submit() to the mapAsync() promise resolving. */
   readonly submitAndSyncMs: number;
-  /**
-   * Wall time inside `getMappedRange` for the record region. In Deno this is a
-   * real memcpy out of write-combined host-visible memory into a JS
-   * ArrayBuffer, measured at ~1.4 GiB/s. It is an implementation cost of Deno's
-   * WebGPU, not of the algorithm.
-   */
+  /** Map the record region, including any host copy. */
   readonly mapRangeMs: number;
   /** Wall time for expanding compact GPU pairs into the public record layout. */
   readonly copyOutMs: number;
   /** mapRangeMs + copyOutMs + header decode. */
   readonly readbackMs: number;
+  /** End-to-end wall time. */
   readonly totalMs: number;
   /** Per-stage GPU time in ms from timestamp queries, or null when unavailable. */
   readonly stagesMs: Readonly<Record<string, number>> | null;
@@ -104,10 +87,15 @@ export interface GpuLexTimings {
   readonly gpuStagesTotalMs: number | null;
 }
 
+/** Owned records compatible with Wasm `lex_all`. */
 export interface GpuLexResult {
+  /** Spec, UTF-16 start, exclusive end and accepting state. */
   readonly records: Int32Array;
+  /** Total tokens, including overflow. */
   readonly tokenCount: number;
+  /** Retry with at least `tokenCount` slots if true. */
   readonly overflow: boolean;
+  /** Costs of this call. */
   readonly timings: GpuLexTimings;
 }
 
@@ -115,22 +103,33 @@ export interface GpuLexResult {
 export interface GpuCompactLexResult {
   /** Pairs of `{ end, packedSpecAndAcceptingState }`. */
   readonly records: Uint32Array;
+  /** Total tokens, including overflow. */
   readonly tokenCount: number;
+  /** True if only a prefix fit. */
   readonly overflow: boolean;
+  /** Costs of this call. */
   readonly timings: GpuLexTimings;
 }
 
+/** One submission using borrowed device buffers. */
 export interface GpuIntegratedLexEncoding {
+  /** Packed UTF-16 input. */
   readonly sourceBuffer: GPUBuffer;
+  /** Compact token pairs. */
   readonly recordsBuffer: GPUBuffer;
+  /** Token count and overflow flag. */
   readonly metadataBuffer: GPUBuffer;
+  /** Allocated token slots. */
   readonly capacityRecords: number;
+  /** Stages requiring two timestamps each when profiled. */
   readonly stageCount: number;
+  /** Append the lexer passes to this encoder. */
   encode(
     encoder: GPUCommandEncoder,
     querySet: GPUQuerySet | null,
     firstQuery: number,
   ): void;
+  /** Allow reuse of buffers after submission. */
   release(): void;
 }
 
@@ -141,57 +140,53 @@ interface GpuLexExecutionResult {
   readonly timings: GpuLexTimings;
 }
 
-/**
- * One-time cost of standing the backend up, in ms. Reported because it is real:
- * on the measured stack it is ~200 ms, dominated by `requestAdapter` /
- * `requestDevice`, against ~0.5 ms for the Wasm engine's equivalent. Any
- * cost/benefit claim has to amortize it.
- */
+/** One-time lexer setup in milliseconds. */
 export interface GpuSetupTimings {
+  /** Read DFA sections. */
   readonly decodePlanMs: number;
+  /** Expand dense transitions. */
   readonly buildAlphabetMs: number;
+  /** Pack device words. */
   readonly packTablesMs: number;
+  /** Request an adapter. */
   readonly requestAdapterMs: number;
+  /** Acquire the device. */
   readonly requestDeviceMs: number;
+  /** Generate WGSL. */
   readonly buildKernelSourceMs: number;
+  /** Create the WGSL module. */
   readonly createShaderModuleMs: number;
+  /** Compile compute stages. */
   readonly createPipelinesMs: number;
+  /** Allocate fixed buffers. */
   readonly createBuffersMs: number;
+  /** Total setup time. */
   readonly totalMs: number;
 }
 
 /** The device limits this backend actually depends on. */
-export interface GpuLexerLimits {
-  readonly maxStorageBufferBindingSize: number;
-  readonly maxBufferSize: number;
-  readonly maxComputeWorkgroupsPerDimension: number;
-  readonly maxComputeWorkgroupStorageSize: number;
-  readonly maxComputeInvocationsPerWorkgroup: number;
-  readonly maxStorageBuffersPerShaderStage: number;
-}
+export interface GpuLexerLimits extends WebGpuRuntimeLimits {}
 
+/** Device selection for a lexer. */
 export interface WebGpuLexerCreateOptions {
   /** Software fallback adapters are rejected unless explicitly enabled. */
   readonly allowFallbackAdapter?: boolean;
   /** Use a device owned by a shared WebGpuRuntime. */
   readonly runtime?: WebGpuRuntime;
-  /**
-   * Test hook: pretend `maxComputeWorkgroupStorageSize` is this small. The
-   * WebGPU-guaranteed floor is 16384 B, which is half of what a 4096-unit
-   * `pass_b` chunk needs, so `chooseChunkLog2` must fall back to a smaller
-   * chunk. wgpu does not validate workgroup storage at pipeline creation - it
-   * happily accepted a 256 KiB array on a 16 KiB device - so that fallback is
-   * unreachable on this stack without this hook, and would ship untested.
-   */
+  /** Test chunk fallback with a smaller workgroup limit in bytes. */
   readonly simulateWorkgroupStorageLimit?: number;
 }
 
 /** Thrown when an input, or the device, cannot support a correct single-submit lex. */
 export class GpuLexerCapacityError extends Error {
+  /** Exceeded device limit. */
   readonly limitName: string;
+  /** Minimum for this job. */
   readonly required: number;
+  /** Device maximum. */
   readonly available: number;
 
+  /** Describe a failed device budget check. */
   constructor(
     limitName: string,
     required: number,
@@ -208,26 +203,13 @@ export class GpuLexerCapacityError extends Error {
   }
 }
 
+/** Output and dispatch settings for one call. */
 export interface GpuLexerOptions {
-  /**
-   * Records the output buffer is sized for. The worst case is one token per
-   * UTF-16 code unit; anything smaller trades a guaranteed single pass for a
-   * smaller readback. Overflow is always detected and reported, never silent.
-   */
+  /** Record slots. One per UTF-16 unit guarantees a single pass. */
   readonly capacityRecords?: number;
-  /**
-   * Compact GPU records cannot expose the public four-word layout as a mapped
-   * view. Passing true is rejected. A future leased-result API can expose the
-   * compact representation without an implicit lifetime tied to the next call.
-   */
+  /** Only false is supported. Returned arrays are owned by the caller. */
   readonly borrowRecords?: boolean;
-  /**
-   * Test hook: pretend `maxComputeWorkgroupsPerDimension` is this small. Every
-   * pass is a grid-stride loop so that a real over-limit input can never produce
-   * an invalid dispatch, but on a device that reports 65535 no realistic input
-   * reaches that grid size, so the stride path would otherwise never execute.
-   * The parity gate uses this to run the whole corpus through it.
-   */
+  /** Lower the dispatch grid limit to test grid-stride loops. */
   readonly debugMaxWorkgroupsPerDimension?: number;
 }
 
@@ -364,17 +346,25 @@ function requirePositiveSafeInteger(value: number, optionName: string): number {
   return value;
 }
 
+/** Single-worker lexer. Await each call before the next. */
 export class WebGpuLexer {
+  /** Device executing this plan. */
   readonly device: GPUDevice;
+  /** Decoded DFA. */
   readonly plan: LexerPlanTables;
+  /** Dense transition tables. */
   readonly alphabet: AlphabetTables;
+  /** Shader input layout. */
   readonly packed: PackedTables;
+  /** Whether GPU timings are enabled. */
   readonly hasTimestamps: boolean;
+  /** Effective device limits. */
   readonly limits: GpuLexerLimits;
   /** Chunk size chosen for this device from its workgroup-storage limit. */
   readonly chunkSize: number;
   /** True when pass_x reads dense transitions from storage instead of workgroup memory. */
   readonly usesStorageTables: boolean;
+  /** One-time compilation costs. */
   readonly setupTimings: GpuSetupTimings;
 
   readonly #kernel: SharedLexerKernel;
@@ -430,6 +420,7 @@ export class WebGpuLexer {
     this.#runtime = runtime;
   }
 
+  /** Compile a guard-free parser plan for WebGPU. */
   static async create(
     planBytes: Uint8Array,
     options: WebGpuLexerCreateOptions = {},
@@ -1126,6 +1117,7 @@ export class WebGpuLexer {
     }
   }
 
+  /** Scan UTF-16 units into owned four-word records. */
   async lex(
     units: Uint16Array,
     options: GpuLexerOptions = {},
@@ -1799,6 +1791,7 @@ export class WebGpuLexer {
     };
   }
 
+  /** Free idle buffers and any device owned by this lexer. */
   destroy(): void {
     if (this.#destroyed) {
       return;

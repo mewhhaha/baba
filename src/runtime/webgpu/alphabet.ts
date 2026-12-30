@@ -1,43 +1,11 @@
-/**
- * Alphabet equivalence classes for the lexer DFA, plus a dense
- * (states x classes) transition table.
- *
- * The classes are no longer derived here. `computeDfaAlphabet` in
- * `src/compiler/regex/dfa.ts` computes them, core plan format version 7
- * persists them, and this module reads them back. What is still built at load
- * time is the dense `(states x classes)` table, which is deliberately not in
- * the plan: it is a pure function of the persisted classes and transition
- * sections and would duplicate those sections.
- *
- * ## Why this shape for the codepoint -> class lookup
- *
- * The GPU inner loop executes one classify + one table read per input codepoint,
- * so the classifier is the hottest code in the kernel. The layout chosen is:
- *
- *   1. a direct-mapped `i32[128]` table for U+0000..U+007F, and
- *   2. a sorted, gap-free `(start, end, class)` range list covering
- *      U+0080..U+10FFFF, searched with a branch-only binary search.
- *
- * Rationale:
- *
- *   - Real source is overwhelmingly ASCII, so the common path is a single
- *     indexed load out of workgroup shared memory with no branching and no
- *     divergence inside a subgroup. A pure range search would cost
- *     log2(rangeCount) dependent loads on *every* codepoint.
- *   - A fully direct-mapped table over the whole codepoint space would be 4 MiB
- *     and would not fit anywhere useful.
- *   - The range list must still be exact because above-ASCII and negated
- *     character classes can make the fallback class live rather than dead. So
- *     the fallback is a real search, not a constant.
- *   - The range list is gap-free by construction (it is emitted from the same
- *     segment partition), which removes the "not found" branch from the search.
- *
- * The dense table is `stateCount * classCount` i32, with -1 meaning "no
- * transition" (dead). It replaces plan transition lookup entirely in the
- * kernel; the persisted alphabet makes the result exact.
- */
-
-import type { LexerPlanTables, PlanClassRange } from "./plan_tables.ts";
+// Read ASCII classes directly and binary-search contiguous ranges for
+// all other code points. A complete Unicode lookup alone would cost 4 MiB.
+// Expand state transitions at load time to avoid storing the table twice.
+import type {
+  ClassRange,
+  LexerPlanTables,
+  PlanAlphabet,
+} from "./plan_tables.ts";
 import {
   ASCII_CLASS_LIMIT as ASCII_LIMIT,
   CODE_POINT_LIMIT,
@@ -46,15 +14,12 @@ import {
 
 export { ASCII_LIMIT, CODE_POINT_LIMIT };
 
-export type ClassRange = PlanClassRange;
+export type { ClassRange } from "./plan_tables.ts";
 
-export interface AlphabetTables {
-  readonly classCount: number;
+/** Dense transitions and reverse class lookup. */
+export interface AlphabetTables extends PlanAlphabet {
+  /** Rows in the state-major table. */
   readonly stateCount: number;
-  /** Length 128; class id for each ASCII codepoint. */
-  readonly asciiClass: Int32Array;
-  /** Sorted, gap-free ranges covering [128, 0x10FFFF]. */
-  readonly aboveAsciiRanges: readonly ClassRange[];
   /** Length stateCount * classCount; target state or -1. */
   readonly dense: Int32Array;
   /** Full class -> ranges map, for diagnostics only. */

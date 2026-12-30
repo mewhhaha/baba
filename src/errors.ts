@@ -2,15 +2,24 @@ import type { Diagnostic, SourceSpan } from "./ast.ts";
 
 /** Structured baba error used by the stable public API and CLI. */
 export class BabaError extends Error {
+  /** Stable diagnostic identifier. */
   readonly code: string;
+  /** Defaults to error when omitted. */
   readonly severity?: Diagnostic["severity"];
+  /** Target that reported the problem. */
   readonly backend?: Diagnostic["backend"];
+  /** Location in the grammar. */
   readonly span?: SourceSpan;
+  /** Location in metadata or output. */
   readonly path?: string;
+  /** Source text for the marked line. */
   readonly sourceLine?: string;
+  /** Other locations involved in the error. */
   readonly related?: Diagnostic["related"];
+  /** Underlying exception, if supplied. */
   override readonly cause?: unknown;
 
+  /** Preserve the diagnostic and optional cause when throwing. */
   constructor(diagnostic: Diagnostic, options: { cause?: unknown } = {}) {
     super(diagnostic.message);
     this.name = "BabaError";

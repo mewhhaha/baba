@@ -31,73 +31,111 @@ import {
   type GpuFrontendPlan,
 } from "./frontend_contract.ts";
 
+/** Owned host arrays with offsets in UTF-16 code units. */
 export interface CompactFrontendProgram {
+  /** Terminal, start, exclusive end and lexer spec. */
   readonly tokens: Int32Array;
+  /** Eight words per node, including rule, span and edge range. */
   readonly nodes: Int32Array;
+  /** Field, ordinal, target kind (token 0 or node 1) and target ID. */
   readonly edges: Int32Array;
+  /** Six words per definition. */
   readonly symbols: Int32Array;
+  /** Reserved type table. */
   readonly types: Int32Array;
 }
 
+/** Source or capacity diagnostic. */
 export interface FrontendDiagnostic {
+  /** Machine-readable identifier. */
   readonly code: string;
+  /** Human-readable explanation. */
   readonly message: string;
+  /** Inclusive UTF-16 offset. */
   readonly start: number;
+  /** Exclusive UTF-16 offset. */
   readonly end: number;
+  /** Affected index or count, depending on code. */
   readonly subjectId: number;
+  /** Eight words including numeric code, span and parameters. */
   readonly record: Int32Array;
 }
 
+/** Host and device timings in milliseconds. Phases may overlap. */
 export interface GpuFrontendTimings {
-  /** Host string-to-UTF-16 encoding before acquiring execution leases. */
+  /** Source encoding on GPU runs or table preparation on CPU runs. */
   readonly uploadMs: number;
-  /** Lease acquisition and the complete GPU round trip, including owned copies. */
+  /** GPU lease and complete round trip, or CPU lexing. */
   readonly lexMs: number;
-  /** Reserved; delimiter work is included in lexMs. */
+  /** CPU delimiter matching. GPU runs include it in lexMs. */
   readonly delimitersMs: number;
-  /** Submit/readback subset of lexMs; these fields are not additive. */
+  /** GPU submission and readback within lexMs, or CPU island execution. */
   readonly islandsMs: number;
+  /** Host semantic checks plus CPU record creation on CPU runs. */
   readonly semanticsMs: number;
-  /** Host diagnostic sorting and materialization after semantic recipes. */
+  /** Host diagnostic sorting and conversion. */
   readonly readbackMs: number;
+  /** End-to-end wall time. */
   readonly totalMs: number;
+  /** Device timestamps by stage when collected. */
   readonly stagesMs: Readonly<Record<string, number>> | null;
 }
 
+/** 32-bit word offsets and capacities in records. */
 export interface GpuResidentFrontendLayout {
+  /** Total buffer extent in bytes. */
   readonly byteLength: number;
+  /** Size of the status and counts header. */
   readonly headerWords: number;
+  /** Status index. Zero status means success. */
   readonly statusWord: 0;
+  /** Index of actual token count. */
   readonly tokenCountWord: 1;
+  /** Index of actual node count. */
   readonly nodeCountWord: 2;
+  /** Index of actual edge count. */
   readonly edgeCountWord: 3;
+  /** Allocated token slots. */
   readonly tokenCapacity: number;
+  /** Allocated node slots. */
   readonly nodeCapacity: number;
+  /** Allocated edge slots. */
   readonly edgeCapacity: number;
+  /** Start of four-word tokens. */
   readonly tokenOffsetWords: number;
+  /** Start of eight-word nodes. */
   readonly nodeOffsetWords: number;
+  /** Start of four-word edges. */
   readonly edgeOffsetWords: number;
 }
 
+/** Host costs through submission in milliseconds. */
 export interface GpuResidentFrontendTimings {
+  /** Prepare UTF-16 source units. */
   readonly uploadMs: number;
-  /** CPU time spent submitting; this does not wait for device completion. */
+  /** CPU time to submit commands before device completion. */
   readonly submitMs: number;
+  /** Wall time through submission. */
   readonly totalMs: number;
 }
 
 /**
  * Device-resident syntax IR. Counts and status remain in the buffer header.
- * Submit consumers to the same queue before disposal; queue ordering makes the
- * result visible without waiting for device completion on the host.
+ * Submit consumers on the same queue before disposal. Queue ordering
+ * makes the result visible without waiting on the host.
  */
 export interface GpuResidentFrontendResult {
+  /** Borrowed until disposal. */
   readonly buffer: GPUBuffer;
+  /** Header indices and record sections. */
   readonly layout: GpuResidentFrontendLayout;
+  /** Submission costs. */
   readonly timings: GpuResidentFrontendTimings;
+  /** Release the execution slot after queuing consumers. */
   dispose(): void;
 }
 
+/** Either a complete program or diagnostics for rejected input. */
 export type GpuFrontendResult =
   | {
     readonly ok: true;
@@ -112,18 +150,25 @@ export type GpuFrontendResult =
     readonly timings: GpuFrontendTimings;
   };
 
+/** Optional nonnegative record limits per input. */
 export interface FrontendAllocationLimits {
+  /** Node count ceiling. */
   readonly maxNodes?: number;
+  /** Edge count ceiling. */
   readonly maxEdges?: number;
 }
 
+/** Settings for ingestion with readback. */
 export interface WebGpuFrontendOptions extends FrontendAllocationLimits {
+  /** Positive token capacity including trivia. */
   readonly lexerCapacityRecords?: number;
   /** Collect per-dispatch GPU timestamps instead of batching dependent stages. */
   readonly stageTimings?: "collect";
 }
 
+/** Limits for a device-resident result. */
 export interface GpuResidentFrontendOptions extends FrontendAllocationLimits {
+  /** Positive token capacity including trivia. */
   readonly lexerCapacityRecords?: number;
 }
 
@@ -194,7 +239,9 @@ function encodeSourceIntoScratch(
  * Semantic recipes currently consume the read-back flat IR on the host.
  */
 export class WebGpuFrontend {
+  /** Decoded frontend section. */
   readonly plan: GpuFrontendPlan;
+  /** Owner of this session. */
   readonly runtime: WebGpuRuntime;
   readonly #lexer: WebGpuLexerContext;
   readonly #islands: GpuIslandExecutor;
@@ -215,6 +262,7 @@ export class WebGpuFrontend {
     this.#islands = islands;
   }
 
+  /** Compile the plan and register a session on the runtime. */
   static async create(
     runtime: WebGpuRuntime,
     planBytes: Uint8Array,
@@ -232,6 +280,7 @@ export class WebGpuFrontend {
     return frontend;
   }
 
+  /** Build owned syntax arrays and run host semantic checks. */
   async ingest(
     source: string,
     options: WebGpuFrontendOptions = {},
@@ -348,6 +397,7 @@ export class WebGpuFrontend {
     return { ok: true, program, diagnostics: [], timings };
   }
 
+  /** Submit syntax work. Dispose the result after queuing consumers. */
   async ingestResident(
     source: string | Uint16Array,
     options: GpuResidentFrontendOptions = {},
@@ -453,10 +503,12 @@ export class WebGpuFrontend {
     };
   }
 
+  /** True after session cleanup. */
   get isDisposed(): boolean {
     return this.#disposed;
   }
 
+  /** Free an idle session. Its cached lexer remains shared. */
   dispose(): void {
     if (this.#disposed) {
       return;
@@ -487,6 +539,7 @@ export class WebGpuFrontend {
     }
   }
 
+  /** Throw while jobs or resident results are live. */
   assertDisposable(): void {
     if (this.#activeJobs > 0 || this.#residentResults > 0) {
       throw new Error(

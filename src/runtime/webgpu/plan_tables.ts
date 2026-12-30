@@ -1,22 +1,5 @@
-/**
- * Decode the lexer DFA out of an already-generated `parser.plan`.
- *
- * This is deliberately a *reader*, not a new build target: the WebGPU lexer
- * consumes exactly the artifact the Wasm runtime consumes. Nothing has to be
- * regenerated.
- *
- * The header indexes and the sign-tagged compact-offset scheme are mirrored
- * from `src/runtime/wasm_plan.ts` and from the Rust reader
- * `src/targets/runtime/wasm_engine_rs/src/lib.rs`. Because the copy can rot,
- * `inspectCombinedWasmParserPlan` is called first: it validates the magic and
- * contract versions, and throws otherwise.
- *
- * The duplication is deliberate and must stay. `src/runtime/wasm_plan.ts` is one
- * of the files hashed into the runtime-implementation manifest. The decoder
- * stays independent, while the expected versions come from the shared current
- * contract below.
- */
-
+// Keep this independent of the manifest-hashed Wasm decoder. Validate
+// shared versions before reading the matching Rust core header offsets.
 import { inspectCombinedWasmParserPlan } from "../wasm_plan.ts";
 import {
   PARSER_PLAN_VERSION,
@@ -52,38 +35,45 @@ const COMPACT_U16_OFFSET_BASE = 0x4000_0000;
 export const ASCII_CLASS_LIMIT = 128;
 export const CODE_POINT_LIMIT = 0x110000;
 
+/** One compact core table. */
 export interface CompactSection {
+  /** Byte offset from the core plan start. */
   readonly offset: number;
+  /** Bytes per cell. */
   readonly cellBytes: 2 | 4;
 }
 
-export interface PlanClassRange {
+/** Inclusive Unicode interval with one shared DFA class. */
+export type ClassRange = {
+  /** First code point. */
   readonly start: number;
-  /** Inclusive. */
+  /** Last code point. */
   readonly end: number;
+  /** Index in the alphabet. */
   readonly classId: number;
-}
+};
 
-/**
- * The alphabet equivalence classes exactly as the compiler computed them, read
- * out of core plan format version 7. Nothing here is re-derived: two code points
- * share a class because the compiler said so, which is what makes a dense
- * `(states x classes)` table built from this agree with the transition
- * sections the Wasm engine walks.
- */
+export type PlanClassRange = ClassRange;
+
+/** Compiler-assigned classes used to expand exact DFA transitions. */
 export interface PlanAlphabet {
+  /** Distinct transition classes. */
   readonly classCount: number;
-  /** Length `ASCII_CLASS_LIMIT`; class id of each ASCII code point. */
+  /** Class ID for each of the 128 ASCII code points. */
   readonly asciiClass: Int32Array;
-  /** Sorted, gap-free ranges covering `[ASCII_CLASS_LIMIT, 0x10FFFF]`. */
-  readonly aboveAsciiRanges: readonly PlanClassRange[];
+  /** Sorted, gap-free ranges covering `[128, 0x10FFFF]`. */
+  readonly aboveAsciiRanges: readonly ClassRange[];
 }
 
+/** Compiler tables decoded without acquiring a device. */
 export interface LexerPlanTables {
+  /** Number of DFA states. */
   readonly stateCount: number;
+  /** Number of lexer specifications. */
   readonly specCount: number;
   /** Explicit DFA start state from the plan header, never assumed to be 0. */
   readonly startState: number;
+  /** Persisted code point classes. */
   readonly alphabet: PlanAlphabet;
   /**
    * Complete `(state x ASCII code point)` transitions when the plan carries
@@ -100,7 +90,9 @@ export interface LexerPlanTables {
    * See `guardFree` — this collapse is only valid when it holds.
    */
   readonly acceptSpecByState: Int32Array;
+  /** Whether the GPU can select tokens without lookahead guards. */
   readonly guardFree: boolean;
+  /** Reasons this plan needs guard handling. */
   readonly guardDiagnostics: readonly string[];
 }
 
@@ -225,6 +217,7 @@ function readAsciiTransitions(
   return transitions;
 }
 
+/** Read a parser plan and inspect guard requirements before GPU setup. */
 export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
   // Validates magic + versions and throws on mismatch. This is the guard that
   // keeps the duplicated header constants below honest.
@@ -431,7 +424,7 @@ export function decodeLexerPlanTables(planBytes: Uint8Array): LexerPlanTables {
     rangeCount * 3,
     "alphabet ranges",
   );
-  const aboveAsciiRanges: PlanClassRange[] = [];
+  const aboveAsciiRanges: ClassRange[] = [];
   for (let index = 0; index < rangeCount; index += 1) {
     aboveAsciiRanges.push({
       start: rangeWords[index * 3],

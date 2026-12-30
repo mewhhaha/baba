@@ -1,4 +1,4 @@
-/** A source location range with zero-based offsets and one-based line/column. */
+/** A half-open range in UTF-16 code units with one-based lines and columns. */
 export interface SourceSpan {
   /** Zero-based inclusive source offset. */
   start: number;
@@ -12,7 +12,7 @@ export interface SourceSpan {
 
 /** Optional metadata for generation and query emission. */
 export interface BabaMetadata {
-  /** Metadata schema version. Omit to use the current schema; when present, must be 2. */
+  /** Metadata schema version. Defaults to 2. */
   version?: 2;
   /** Extra tokens or rules accepted between Tree-sitter tokens. */
   extras?: TreeSitterExtra[];
@@ -48,11 +48,15 @@ export interface GpuFrontendMetadata {
   limits?: GpuFrontendLimitMetadata;
 }
 
+/** An independently parsed region of the input. */
 export interface GpuFrontendIslandMetadata {
+  /** Name of the rule that parses this region. */
   rule: string;
+  /** How to locate the region in the token stream. */
   boundary: GpuFrontendBoundaryMetadata;
 }
 
+/** Delimiter names or literals identifying an island in the token stream. */
 export type GpuFrontendBoundaryMetadata =
   | { kind: "root" }
   | { kind: "paired"; open: string; close: string }
@@ -64,35 +68,57 @@ export type GpuFrontendBoundaryMetadata =
     separator: string;
   };
 
+/** Semantic roles recorded in the frontend plan. */
 export interface GpuFrontendSemanticMetadata {
+  /** Recipes by grammar rule name. */
   rules: Record<string, GpuFrontendRuleSemanticMetadata>;
+  /** Primitive names mapped to operations. */
   primitives?: Record<string, string>;
+  /** Operator spellings mapped to operations. */
   operators?: Record<string, string>;
+  /** Rules that introduce scopes. */
   scopes?: string[];
+  /** Names of distinct binding namespaces. */
   namespaces?: string[];
+  /** Rules that introduce names. */
   binders?: string[];
+  /** Rules that reference names. */
   references?: string[];
+  /** Rules that match patterns. */
   patterns?: string[];
+  /** Rules that introduce type information. */
   typeEntries?: string[];
 }
 
+/** How to interpret one matched rule. */
 export interface GpuFrontendRuleSemanticMetadata {
+  /** Operation to emit for the rule. */
   opcode: string;
+  /** Semantic roles keyed by grammar field name. */
   fields?: Record<string, string>;
 }
 
+/** Optional bounds for frontend compilation. Use positive safe integers. */
 export interface GpuFrontendLimitMetadata {
+  /** Lexer DFA states. */
   maxLexerStates?: number;
   /** Maximum expression visits per island, including each inlined helper. */
   maxIslandExpressions?: number;
+  /** Total states across all islands. */
   maxIslandStates?: number;
+  /** Total transitions across all islands. */
   maxIslandTransitions?: number;
+  /** Number of rule recipes. */
   maxSemanticOpcodes?: number;
+  /** UTF-8 bytes in the serialized frontend plan. */
   maxPlanBytes?: number;
   /** Maximum device contraction passes available to nested island chains. */
   maxContractionRounds?: number;
+  /** Output nodes per input token. */
   maxNodesPerToken?: number;
+  /** Output edges per input token. */
   maxEdgesPerToken?: number;
+  /** Semantic constraints per output node. */
   maxConstraintsPerNode?: number;
 }
 
@@ -148,16 +174,29 @@ export type GrammarDeclaration =
   | GrammarExtensionDeclaration
   | GrammarRule;
 
-/** Token, skip, or contextual keyword declaration. */
-export interface GrammarTokenDeclaration {
-  kind: "token" | "skip" | "contextual";
-  name: string;
-  pattern: GrammarTerminalPattern;
-  priority?: number;
-  channel?: string;
-  mode?: string;
-  transition?: GrammarModeTransition;
+/** Common source location and discriminant for grammar syntax nodes. */
+export interface GrammarNode<Kind extends string = string> {
+  /** Tag used to narrow a syntax union. */
+  kind: Kind;
+  /** Range in the original grammar source. */
   span: SourceSpan;
+}
+
+/** Token, skip, or contextual keyword declaration. */
+export interface GrammarTokenDeclaration
+  extends GrammarNode<"token" | "skip" | "contextual"> {
+  /** Terminal name used in rules. */
+  name: string;
+  /** Literal or regular expression to match. */
+  pattern: GrammarTerminalPattern;
+  /** Higher values win ties at the same match length. */
+  priority?: number;
+  /** Declared output channel. */
+  channel?: string;
+  /** Lexer mode in which the token is active. */
+  mode?: string;
+  /** Mode change after a match. */
+  transition?: GrammarModeTransition;
 }
 
 /** Lexer-mode transition attached to a terminal declaration. */
@@ -167,19 +206,19 @@ export type GrammarModeTransition =
   | { kind: "pop"; span: SourceSpan };
 
 /** Lexer mode declaration. */
-export interface GrammarModeDeclaration {
-  kind: "mode";
+export interface GrammarModeDeclaration extends GrammarNode<"mode"> {
+  /** Mode name used by transitions. */
   name: string;
+  /** Tokens in this mode, in source order. */
   declarations: GrammarTokenDeclaration[];
-  span: SourceSpan;
 }
 
 /** Optional layout rule declaration. */
-export interface GrammarLayoutDeclaration {
-  kind: "layout";
+export interface GrammarLayoutDeclaration extends GrammarNode<"layout"> {
+  /** Layout name. */
   name: string;
+  /** Pattern defining the layout. */
   expression: GrammarExpression;
-  span: SourceSpan;
 }
 
 /** A literal or regex terminal pattern. */
@@ -188,48 +227,45 @@ export type GrammarTerminalPattern =
   | { kind: "literal"; value: string; span: SourceSpan };
 
 /** Exported grammar symbol declaration. */
-export interface GrammarExportDeclaration {
-  kind: "export";
+export interface GrammarExportDeclaration extends GrammarNode<"export"> {
+  /** Symbol to export. */
   name: string;
-  span: SourceSpan;
 }
 
 /** Imported grammar module declaration. */
-export interface GrammarImportDeclaration {
-  kind: "import";
+export interface GrammarImportDeclaration extends GrammarNode<"import"> {
+  /** Imported module specifier. */
   source: string;
-  span: SourceSpan;
 }
 
 /** Named grammar module declaration. */
-export interface GrammarModuleDeclaration {
-  kind: "module";
+export interface GrammarModuleDeclaration extends GrammarNode<"module"> {
+  /** Declared module name. */
   name: string;
-  span: SourceSpan;
 }
 
 /** Extension declaration for grammar extension points. */
-export interface GrammarExtensionDeclaration {
-  kind: "extend";
+export interface GrammarExtensionDeclaration extends GrammarNode<"extend"> {
+  /** Name of the extension point. */
   target: string;
+  /** Expression supplied by the extension. */
   expression: GrammarExpression;
-  span: SourceSpan;
 }
 
 /** Parser rule declaration. */
-export interface GrammarRule {
-  kind: "rule";
+export interface GrammarRule extends GrammarNode<"rule"> {
+  /** Rule name used by references. */
   name: string;
+  /** Annotations in source order. */
   annotations: GrammarRuleAnnotation[];
+  /** Rule body. */
   expression: GrammarExpression;
-  span: SourceSpan;
 }
 
 /** Rule-level syntax annotation. */
-export interface GrammarRuleAnnotation {
-  kind: "sync";
+export interface GrammarRuleAnnotation extends GrammarNode<"sync"> {
+  /** Synchronization pattern. */
   expression: GrammarExpression;
-  span: SourceSpan;
 }
 
 /** Grammar expression node. */
@@ -268,12 +304,14 @@ export type GrammarExpression =
   };
 
 /** Expression-island operator declaration. */
-export interface GrammarExpressionOperator {
-  kind: "infix" | "prefix" | "postfix";
+export interface GrammarExpressionOperator
+  extends GrammarNode<"infix" | "prefix" | "postfix"> {
+  /** Grouping for operators of equal precedence. */
   associativity?: "left" | "right" | "none";
+  /** Binding strength. */
   precedence: number;
+  /** Operator spelling or pattern. */
   token: GrammarTerminalPattern;
-  span: SourceSpan;
 }
 
 /** Output target selected for a generation run. */
@@ -354,20 +392,13 @@ export interface ValidateOptions {
   wasm?: WasmTargetOptions;
 }
 
-export type TextGeneratedFileKind =
-  | "source"
-  | "query"
-  | "config"
-  | "test"
-  | "docs";
-
 /** One generated file. */
 export type GeneratedFile =
   | {
     /** POSIX-style relative output path. */
     readonly path: string;
     /** File category. */
-    readonly kind: TextGeneratedFileKind;
+    readonly kind: "source" | "query" | "config" | "test" | "docs";
     /** Text encoding. */
     readonly encoding: "utf-8";
     /** File contents. */
@@ -399,44 +430,48 @@ export interface TreeSitterQueriesMetadata {
   /** Highlight capture query entries. */
   highlights?: TreeSitterCaptureQueryMetadata;
   /** Locals capture query entries. */
-  locals?: TreeSitterCaptureQueryEntries;
+  locals?: TreeSitterCaptureQueryEntry[];
   /** Fold capture query entries. */
-  folds?: TreeSitterCaptureQueryEntries;
+  folds?: TreeSitterCaptureQueryEntry[];
   /** Indentation capture query entries. */
-  indents?: TreeSitterCaptureQueryEntries;
+  indents?: TreeSitterCaptureQueryEntry[];
   /** Tag capture query entries. */
-  tags?: TreeSitterCaptureQueryEntries;
+  tags?: TreeSitterCaptureQueryEntry[];
   /** Textobject capture query entries. */
-  textobjects?: TreeSitterCaptureQueryEntries;
+  textobjects?: TreeSitterCaptureQueryEntry[];
   /** Rainbow bracket query settings. */
   rainbows?: TreeSitterRainbowsMetadata;
   /** Injection query settings. */
   injections?: TreeSitterInjectionQueryEntry[];
 }
 
-export type TreeSitterCaptureQueryEntries = TreeSitterCaptureQueryEntry[];
-
+/** One named capture or a complete query pattern. */
 export type TreeSitterCaptureQueryEntry =
   | TreeSitterCaptureMetadata
   | TreeSitterRawQueryMetadata;
 
+/** Highlight captures and automatic inference settings. */
 export interface TreeSitterCaptureQueryMetadata {
+  /** Explicit entries in emission order. */
   entries: TreeSitterCaptureQueryEntry[];
-  defaults?: TreeSitterHighlightDefaultsMetadata;
+  /** Control which highlights Baba infers. */
+  defaults?: {
+    /** Use rich inference by default. */
+    mode?: "rich" | "minimal";
+    /** Skip matching inferred captures. */
+    suppress?: TreeSitterCaptureSelectorMetadata[];
+    /** Mark gaps in highlight coverage as intentional. */
+    ignore?: (TreeSitterCaptureSelectorMetadata & { parent: string })[];
+  };
 }
 
-export interface TreeSitterHighlightDefaultsMetadata {
-  /** Default highlight inference mode. Defaults to rich. */
-  mode?: "rich" | "minimal";
-  suppress?: TreeSitterCaptureSelectorMetadata[];
-  ignore?: TreeSitterHighlightCoverageIgnoreMetadata[];
-}
-
+/** A complete Tree-sitter query. */
 export interface TreeSitterRawQueryMetadata {
-  /** Raw tree-sitter query pattern emitted verbatim. */
+  /** Pattern emitted verbatim. */
   pattern: string;
 }
 
+/** Match a node or a literal, optionally within a parent. */
 export interface TreeSitterCaptureSelectorMetadata {
   /** Parent syntax node that must contain the selected child. */
   parent?: string;
@@ -448,19 +483,9 @@ export interface TreeSitterCaptureSelectorMetadata {
   literal?: string;
 }
 
-export interface TreeSitterHighlightCoverageIgnoreMetadata
-  extends TreeSitterCaptureSelectorMetadata {
-  /** Parent syntax node where the uncovered suppressed node is intentional. */
-  parent: string;
-}
-
 /** A metadata-driven tree-sitter query capture. */
 export interface TreeSitterCaptureMetadata
   extends TreeSitterCaptureSelectorMetadata {
-  /** Node name to capture. Mutually exclusive with `literal`. */
-  node?: string;
-  /** Literal terminal to capture. Mutually exclusive with `node`. */
-  literal?: string;
   /** Capture name without the leading `@`. */
   capture: string;
 }
@@ -475,6 +500,7 @@ export interface TreeSitterRainbowsMetadata {
   patterns?: string[];
 }
 
+/** A language injection or a complete query pattern. */
 export type TreeSitterInjectionQueryEntry =
   | TreeSitterInjectionMetadata
   | TreeSitterRawQueryMetadata;

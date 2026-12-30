@@ -7,23 +7,41 @@ import {
   MAX_CONTRACTION_ROUNDS,
 } from "./frontend_contract.ts";
 
+/** Execution and memory bounds decoded without a GPU. */
 export interface GpuFrontendPlanInspection {
-  readonly version: typeof GPU_FRONTEND_PLAN_VERSION;
+  /** Frontend section version. */
+  readonly version: GpuFrontendPlan["version"];
+  /** Selected throughput profile. */
   readonly throughput: "general" | "strict";
+  /** Repeated root child island, if any. */
   readonly rootLoopIsland: number | null;
+  /** Islands eligible for parallel chunk scans. */
   readonly parallelLongRegionIslands: number;
+  /** Lexer DFA states. */
   readonly lexerStates: number;
+  /** Island transducers. */
   readonly islandCount: number;
+  /** Total island states. */
   readonly islandStates: number;
+  /** Explicit island transitions. */
   readonly islandTransitions: number;
+  /** Semantic operations. */
   readonly semanticOpcodes: number;
+  /** Node bound per token. */
   readonly maxNodesPerToken: number;
+  /** Edge bound per token. */
   readonly maxEdgesPerToken: number;
+  /** Constraint bound per node. */
   readonly maxConstraintsPerNode: number;
+  /** Boundary locators. */
   readonly locatorCount: number;
+  /** Uncompressed bytes in the three dense tables. */
   readonly denseTransitionBytes: number;
+  /** Candidate slots per token. */
   readonly maxCandidateMultiplicity: number;
+  /** Maximum nested contraction passes. */
   readonly contractionRounds: number;
+  /** Scratch allocation multipliers from the plan. */
   readonly scratchExpansionFactors: {
     readonly regions: number;
     readonly candidates: number;
@@ -32,9 +50,11 @@ export interface GpuFrontendPlanInspection {
     readonly edges: number;
     readonly diagnostics: number;
   };
+  /** Frontend JSON byte budget consumed. */
   readonly packedBytes: number;
 }
 
+/** Decode a required GPU frontend section or throw. */
 export function decodeGpuFrontendPlan(planBytes: Uint8Array): GpuFrontendPlan {
   const decoded = decodeCombinedWasmParserPlan(planBytes).compactRuntimePlan;
   return decodeGpuFrontendPlanMetadata(decoded);
@@ -213,6 +233,7 @@ export function decodeGpuFrontendPlanMetadata(
   return plan as unknown as GpuFrontendPlan;
 }
 
+/** Inspect a parser plan. Returns null when the section is absent. */
 export function inspectGpuFrontendPlan(
   planBytes: Uint8Array,
 ): GpuFrontendPlanInspection | null {

@@ -261,27 +261,33 @@ export const AUX_TOTAL_COUNT = 0;
 export const AUX_OVERFLOW = 1;
 export const AUX_HEADER_U32 = 4;
 
+/** Lexer storage layout with offsets in 32-bit words. */
 export interface PackedTables {
   /** i32 words uploaded as the `tables` storage buffer. */
   readonly words: Int32Array;
+  /** Start of ASCII classes. */
   readonly asciiOffset: number;
+  /** Start of accepting specs. */
   readonly acceptOffset: number;
-  /**
-   * Offset of the dense transition table, stored TRANSPOSED as `[class][state]`.
-   * `pass_x` runs one thread per state and reads `dense[cls * stateCount + q]`,
-   * so consecutive threads must read consecutive words; a `[state][class]`
-   * layout would make every one of those reads a 32-way LDS bank conflict.
-   */
+  /** Start of class-major rows, so adjacent threads read adjacent states. */
   readonly denseOffset: number;
+  /** Transitions packed into one word. */
   readonly densePacking: 2 | 4;
+  /** Words per class row. */
   readonly denseRowWords: number;
+  /** Total dense table words. */
   readonly denseWords: number;
+  /** Start of non-ASCII range triples. */
   readonly rangesOffset: number;
+  /** Count of range triples. */
   readonly rangeCount: number;
+  /** DFA states per row. */
   readonly stateCount: number;
   /** DFA start state, read from the plan header rather than assumed to be 0. */
   readonly startState: number;
+  /** Rows in the dense table. */
   readonly classCount: number;
+  /** Shared bytes needed for fast table access. */
   readonly workgroupTableBytes: number;
 }
 

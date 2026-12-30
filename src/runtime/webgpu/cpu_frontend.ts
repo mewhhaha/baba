@@ -30,7 +30,9 @@ import {
   planTransition,
 } from "./plan_tables.ts";
 
+/** Bounds for one synchronous CPU pass. */
 export interface CpuFrontendOptions extends FrontendAllocationLimits {
+  /** Nonnegative token limit including trivia. */
   readonly maxTokens?: number;
 }
 
@@ -620,7 +622,9 @@ export function ingestCpuFrontend(
  * Explicit CPU backend for parity-checking the GPU island frontend.
  */
 export class CpuFrontend {
+  /** Decoded frontend section. */
   readonly plan: GpuFrontendPlan;
+  /** DFA used by the CPU lexer. */
   readonly lexer: LexerPlanTables;
   readonly #scratch: CpuFrontendScratch;
 
@@ -630,6 +634,7 @@ export class CpuFrontend {
     this.#scratch = createCpuFrontendScratch();
   }
 
+  /** Decode a parser plan without a WebGPU device. */
   static create(planBytes: Uint8Array): CpuFrontend {
     const plan = decodeGpuFrontendPlan(planBytes);
     const lexer = decodeLexerPlanTables(planBytes);
@@ -639,6 +644,7 @@ export class CpuFrontend {
     return new CpuFrontend(plan, lexer);
   }
 
+  /** Build the same owned records and diagnostics synchronously. */
   ingest(source: string, options: CpuFrontendOptions = {}): GpuFrontendResult {
     return ingestCpuFrontend(
       this.plan,

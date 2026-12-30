@@ -107,7 +107,7 @@
     "test:fast": "deno test --allow-read --allow-write --allow-run tests/wasm_test.ts tests/wasm_frontend_scaffold_test.ts",
     "test:wasm-scaffold": "deno test --allow-read --allow-write --allow-run tests/wasm_frontend_scaffold_test.ts",
     "test:fuzz": "deno run --allow-read --allow-write scripts/fuzz.ts",
-    "check": "deno check src scripts tests",
+    "check": "deno check src scripts tests && deno doc --lint src/mod.ts src/cli.ts src/runtime/generated_wasm.ts src/runtime/webgpu/mod.ts",
     "bench:compiler": "deno run --allow-read --allow-write scripts/compiler_bench.ts",
     "bench:runtime": "deno run --allow-read --allow-write scripts/runtime_bench.ts --budget size-budgets.json",
     "bench:document": "deno run --allow-read scripts/document_bench.ts",
