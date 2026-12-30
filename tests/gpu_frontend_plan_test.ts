@@ -249,7 +249,7 @@ function recursiveGroupPlan() {
   const grammar = `
     skip WS = " " ;
     module = (group | "s")+ ;
-    group = "(" (group | "x" | value | "a" "a" | "b" | choice "!") ")" ;
+    group = "(" (group | "x" | value | "a" "a" | "b" | choice "!" | "!" choice) ")" ;
     value = "y"+ | "w" ;
     choice = "a" "a" | "b" | "w" "w" ;
   `;
@@ -831,10 +831,13 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         ["(b!)", false],
         ["(aa)", false],
         ["(aa!)", true],
+        // A shared start or a second predecessor must keep both locators.
+        ["(!b)(! w w)(w)", true],
         // At the last round, only the direct alternatives are available.
         ["((aa))((b))(aa!)", true],
         // A parallel leaf costs one round, even when it fills several chunks.
-        [`(${longValue})`, true],
+        [`(  ${longValue})`, true],
+        [`(y)( ${longValue})(y)`, true],
         ["((y))", false],
         [`((${longValue}))`, false],
         [`(x)(x)((${longValue}))`, false],

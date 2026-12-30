@@ -1464,23 +1464,52 @@ function executionLayout(
   };
 }
 
+// Keep a terminal + 1 only when every path agrees. An unset slot has no
+// incoming edges yet. Zero permanently rules out a predecessor requirement.
+function mergePredecessor(
+  table: number[],
+  index: number,
+  terminal: number | undefined,
+) {
+  const previous = table[index];
+  if (
+    terminal === undefined || (previous !== undefined && previous !== terminal)
+  ) {
+    terminal = 0;
+  }
+  table[index] = terminal;
+}
+
 function packPlan(plan: GpuFrontendPlan) {
-  const headerWords = 20;
+  const headerWords = 21;
   const islandWords = 8;
   const stateWords = 3;
   // Only island transitions are read from the per-state list; terminal
   // transitions always use the dense transition table.
   const transitionWords = 3;
   const nestedIslands = new Set<number>();
+  const islandPredecessors: number[] = [];
   let islandOnlyTransitionCount = 0;
   for (const island of plan.islands) {
+    const incoming: number[] = [];
+    incoming[island.startState] = 0;
     for (const state of island.states) {
       for (const transition of state.transitions) {
         if (transition.inputKind === "island") {
+          incoming[transition.target] = 0;
           islandOnlyTransitionCount += 1;
           if (island.id !== plan.rootIsland) {
             nestedIslands.add(transition.input);
           }
+        } else {
+          mergePredecessor(incoming, transition.target, transition.input + 1);
+        }
+      }
+    }
+    for (const state of island.states) {
+      for (const edge of state.transitions) {
+        if (edge.inputKind === "island") {
+          mergePredecessor(islandPredecessors, edge.input, incoming[state.id]);
         }
       }
     }
@@ -1503,6 +1532,7 @@ function packPlan(plan: GpuFrontendPlan) {
   // The root has a dedicated candidate. Only non-root locators need a
   // per-token slot. Keep one lane for the root initializer in root-only plans.
   const locatorCounts = new Uint32Array(terminalSymbols);
+  const predecessors: number[] = [];
   for (const locator of plan.execution.locators) {
     for (const terminal of locator.startTerminals) {
       if (
@@ -1511,6 +1541,13 @@ function packPlan(plan: GpuFrontendPlan) {
       ) {
         throw new Error(
           `Invalid GPU frontend start terminal ${terminal}.`,
+        );
+      }
+      if (locator.island !== plan.rootIsland) {
+        mergePredecessor(
+          predecessors,
+          terminal,
+          islandPredecessors[locator.island],
         );
       }
       const count = ++locatorCounts[terminal];
@@ -1534,9 +1571,15 @@ function packPlan(plan: GpuFrontendPlan) {
   const locatorCountOffset = locatorOffset + locatorWords;
   const delimiterExpectedCloseOffset = locatorCountOffset + terminalSymbols;
   const delimiterIsCloseOffset = delimiterExpectedCloseOffset + terminalSymbols;
+  const predecessorOffset = delimiterIsCloseOffset + terminalSymbols;
+  const hasPredecessors = predecessors.some(Boolean);
   const words = new Uint32Array(
-    delimiterIsCloseOffset + terminalSymbols,
+    predecessorOffset + Number(hasPredecessors) * terminalSymbols,
   );
+  if (hasPredecessors) {
+    words[20] = predecessorOffset;
+    words.set(predecessors, predecessorOffset);
+  }
   words[0] = plan.terminalClassification.length;
   words[1] = plan.islands.length;
   words[2] = classificationOffset;
@@ -2542,8 +2585,12 @@ fn is_parallel_long_candidate(candidate: u32) -> bool {
     u32(terminal(start)) != island_word(island, 4u);
 }
 
-fn starts_region(index: u32) -> bool {
-  if (plan[13u] == 0u) {
+fn starts_region(index: u32, term: u32) -> bool {
+  var required = plan[13u];
+  if (plan[20u] != 0u) {
+    required = plan[plan[20u] + term];
+  }
+  if (required == 0u) {
     return true;
   }
   var previous = index;
@@ -2551,15 +2598,16 @@ fn starts_region(index: u32) -> bool {
     previous -= 1u;
     let symbol = terminal(previous);
     if (symbol >= 0i) {
-      return u32(symbol) + 1u == plan[13u];
+      return u32(symbol) + 1u == required;
     }
   }
-  return true;
+  // Only the strict repeated region can also start at the beginning.
+  return plan[13u] != 0u;
 }
 
 fn locator_count(index: u32) -> u32 {
   let symbol = u32(terminal(index));
-  if (symbol >= plan[11u] || !starts_region(index)) {
+  if (symbol >= plan[11u] || !starts_region(index, symbol)) {
     return 0u;
   }
   return plan[plan[16u] + symbol];
@@ -2633,7 +2681,7 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     return;
   }
   let lookup_cell = arena[26u] + candidate_slot;
-  if (!starts_region(token_index)) {
+  if (!starts_region(token_index, term_u)) {
     arena[lookup_cell] = 0xffffffffu;
     return;
   }

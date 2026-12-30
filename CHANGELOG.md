@@ -13,7 +13,8 @@
 - Reserve a GPU node for the root and preserve nested results with even
   contraction limits. Flat grammars run one contraction pass and skip
   reachability. Reuse the Wasm boundary proof to skip overlapping scans in
-  repeated terminated regions.
+  repeated terminated regions. Skip impossible island starts when every path
+  requires the same preceding syntax token.
 - Batch Wasm lexer scans when edits shift token boundaries. Skip untouched gaps
   between distant edits and reuse parser work across length changes. Compact
   adjacent token chunks in one pass per group.

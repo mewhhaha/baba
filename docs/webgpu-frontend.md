@@ -272,9 +272,14 @@ wrap at 65,535 workgroups per row.
 
 If the Wasm shape check proves the entire root is a sequence of one terminated
 region, only the first syntax token and tokens after a terminator can start a
-region. A long region then scans at most to the start of the next one. Other
-grammars keep all possible starts. Inputs with at most 256 token slots skip both
-long-region dispatches.
+region. A long region then scans at most to the start of the next one.
+
+For other grammars the runtime checks the incoming transitions of each state. If
+every call to an island must follow the same terminal, only tokens after that
+terminal can start the island. With `group = "(" value ")" ; value = "y"+ ;`,
+only the first `y` after `(` needs a candidate. The check ignores trivia and
+requires all locators for the same token to agree. Inputs with at most 256 token
+slots skip both long-region dispatches.
 
 First-level candidate and allocation scans skip inactive capacity padding after
 clearing its block sums, so upper scan levels remain correct when grow-only
