@@ -842,6 +842,17 @@ async function fetchParserAsset(
   return new Uint8Array(await response.arrayBuffer());
 }
 
+function assertExternalSource(
+  source: unknown,
+  owner = "Wasm parser",
+): asserts source is string {
+  if (typeof source !== "string") {
+    throw new TypeError(
+      `${owner} source must be a string, got '${typeof source}'.`,
+    );
+  }
+}
+
 class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
   implements ParserInstance<Root> {
   #metadata: ExternalRuntimeMetadata | undefined;
@@ -861,6 +872,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     this.#session = { wasm, source: undefined };
     this.parse = ((source: string, options?: ParseOptions) => {
       const wasm = this.#requireWasm();
+      assertExternalSource(source);
       const { metadata, islandProgram } = this.#loadMetadataAndIsland();
       return parseExternalIsland<Root>(
         metadata,
@@ -876,6 +888,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
 
   lex(source: string, options?: LexOptions): LexTapeResult {
     const wasm = this.#requireWasm();
+    assertExternalSource(source);
     return lexExternalWasmTape(
       this.#loadMetadata(),
       wasm,
@@ -888,6 +901,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
 
   validate(source: string, options?: ParseOptions): ValidateParseResult {
     const wasm = this.#requireWasm();
+    assertExternalSource(source);
     const { metadata, islandProgram } = this.#loadMetadataAndIsland();
     return validateExternalIsland(
       metadata,
@@ -947,6 +961,7 @@ class ExternalWasmParserInstance<Root extends RuleCursor = RuleCursor>
     options?: ParseOptions,
   ): CursorParseResult<Root> {
     const wasm = this.#requireWasm();
+    assertExternalSource(source);
     const metadata = this.#loadMetadata();
     if (!(records instanceof Int32Array)) {
       throw new TypeError(
@@ -2685,11 +2700,7 @@ class ExternalIncrementalDocument<Root extends RuleCursor> {
       | ValidateDocumentOptions
       | ParseDocumentOptions,
   ) {
-    if (typeof source !== "string") {
-      throw new TypeError(
-        `Incremental document source must be a string, got '${typeof source}'.`,
-      );
-    }
+    assertExternalSource(source, "Incremental document");
     if (options === undefined || options === null) {
       throw new Error(
         "Incremental document creation requires an options object.",
@@ -3336,6 +3347,7 @@ function validateExternalIsland(
   source: string,
   options: ParseOptions | undefined,
 ): ValidateParseResult {
+  externalPreserveTrivia(metadata, options);
   const maxParserActions = externalMaxParserActions(options?.maxParserActions);
   const analysis = analyzeExternalIslandInRust(
     metadata,

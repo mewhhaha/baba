@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject non-string source values before invoking Wasm. Validate the trivia
+  option consistently across lexing, parsing and validation.
 - Share compact contextual guard tables between Wasm and Tree-sitter. Ignore
   epsilon-only states after following their successors, so equivalent paths
   share a DFA state during construction.

@@ -33,6 +33,39 @@ const options = wasmAssets(generate(
 ));
 const statement = "let value = other;";
 
+Deno.test("Wasm operations reject non-string sources and invalid trivia policies", () => {
+  const parser = createParser(options);
+  try {
+    for (const value of [undefined, null, 1, {}, new Uint8Array()]) {
+      const source = value as unknown as string;
+      const message = "source must be a string";
+      assertThrowsIncludes(() => parser.lex(source), message);
+      assertThrowsIncludes(() => parser.parse(source), message);
+      assertThrowsIncludes(() => parser.validate(source), message);
+      assertThrowsIncludes(
+        () => parser.parseRecords(source, new Int32Array()),
+        message,
+      );
+      assertThrowsIncludes(
+        () => parser.createDocument(source, { goal: "parse" }),
+        message,
+      );
+    }
+    const invalid = { preserveTrivia: "no" as unknown as boolean };
+    const message = "preserveTrivia must be a boolean";
+    assertThrowsIncludes(() => parser.lex(statement, invalid), message);
+    assertThrowsIncludes(() => parser.parse(statement, invalid), message);
+    assertThrowsIncludes(() => parser.validate(statement, invalid), message);
+    assertThrowsIncludes(
+      () => parser.parseRecords("", new Int32Array(), invalid),
+      message,
+    );
+    assert(parser.validate(statement, { preserveTrivia: false }).ok);
+  } finally {
+    parser.dispose();
+  }
+});
+
 Deno.test("Wasm action limits retain positive safe integer semantics across the i32 boundary", () => {
   const parser = createParser(options);
   try {
