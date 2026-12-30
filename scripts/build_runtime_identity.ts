@@ -12,6 +12,7 @@ export const RUNTIME_SOURCES = {
   "src/runtime/webgpu/frontend_contract.ts": "island-frontend-shared-contract",
   "src/targets/runtime/diagnostic_codes.ts": "parser-diagnostic-codes",
   "src/targets/runtime/wasm_abi.ts": "wasm-abi-constants",
+  "src/targets/runtime/lexer_plan.ts": "lexer-plan-and-guard-tables",
   "src/targets/runtime/wasm_core_runtime.ts": "wasm-core-runtime",
   "scripts/build_wasm_engine.ts": "wasm-core-runtime-build-script",
   "src/targets/runtime/wasm_engine_rs/Cargo.toml":

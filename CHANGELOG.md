@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Share compact contextual guard tables between Wasm and Tree-sitter. Ignore
+  epsilon-only states after following their successors, so equivalent paths
+  share a DFA state during construction.
 - Check API documentation on all four entry points. Export the query, grammar
   node, parser input and WebGPU types used in public signatures. The performance
   guide now covers current workflows and keeps historical tables in the

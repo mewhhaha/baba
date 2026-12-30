@@ -220,7 +220,7 @@ Deno.test("DFA construction preserves sparse overlapping ranges and candidate se
     JSON.stringify([
       {
         id: 0,
-        nfaStates: [0, 1, 2],
+        nfaStates: [1, 2],
         accepts: [],
         selectedAccept: null,
         transitions: overlappingTransitions,

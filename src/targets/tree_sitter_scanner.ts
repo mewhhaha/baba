@@ -1,6 +1,10 @@
 import type { GeneratedFile } from "../ast.ts";
 import type { RegexAst } from "../compiler/regex/ast.ts";
-import { buildDfa, type Dfa } from "../compiler/regex/dfa.ts";
+import {
+  buildDfa,
+  type Dfa,
+  type DfaTransition,
+} from "../compiler/regex/dfa.ts";
 import { buildLexerDfa } from "../compiler/regex/lexer.ts";
 import {
   enforceRegexAstNodeLimit,
@@ -9,6 +13,11 @@ import {
 } from "../compiler/regex/limits.ts";
 import { buildRegexNfa } from "../compiler/regex/nfa.ts";
 import type { AnalyzedGrammar, AnalyzedToken } from "../compiler/ir.ts";
+import {
+  type ContextualTrailingContextPlan,
+  encodeLexerGuards,
+  LexerDfaTables,
+} from "./runtime/lexer_plan.ts";
 import { BabaError } from "../errors.ts";
 
 export interface TreeSitterExternalScanner {
@@ -16,32 +25,9 @@ export interface TreeSitterExternalScanner {
   readonly file: GeneratedFile;
 }
 
-interface ScannerTokenPlan {
+interface ScannerTokenPlan extends ContextualTrailingContextPlan {
   readonly token: AnalyzedToken;
   readonly consumed: Dfa;
-  readonly followedBy: Dfa | undefined;
-  readonly followedByEof: boolean;
-  readonly notFollowedBy: Dfa | undefined;
-  readonly excludedWords: readonly string[];
-}
-
-interface EncodedDfas {
-  readonly starts: readonly number[];
-  readonly accepts: readonly number[];
-  readonly transitionRows: readonly number[];
-  readonly transitions: readonly EncodedTransition[];
-}
-
-interface EncodedTransition {
-  readonly start: number;
-  readonly end: number;
-  readonly target: number;
-}
-
-interface EncodedWords {
-  readonly tokenRows: readonly number[];
-  readonly wordRows: readonly number[];
-  readonly codePoints: readonly number[];
 }
 
 export function emitTreeSitterExternalScanner(
@@ -156,13 +142,13 @@ function assertScannerCanPreserveGuards(
         "a positive lookahead is required before negative guards can be lowered safely",
       );
     }
-    if (
-      scannerToken.followedBy !== undefined &&
-      dfaStateAccepts(
-        scannerToken.followedBy,
-        scannerToken.followedBy.start,
-      )
-    ) {
+    const guard = scannerToken.followedBy;
+    if (guard === undefined) continue;
+    const start = guard.states[guard.start];
+    if (start === undefined) {
+      throw new Error(`Regex DFA state ${guard.start} is missing.`);
+    }
+    if (start.selectedAccept !== null) {
       throwUnsupportedGuard(
         scannerToken.token,
         "nullable positive lookahead cannot preserve longest-match fallback",
@@ -183,9 +169,10 @@ function assertScannerCanPreserveGuards(
   for (const state of combined.states) {
     for (const tokenIndex of state.accepts) {
       const scannerToken = scannerTokens[tokenIndex];
-      if (scannerToken === undefined || scannerToken.followedBy === undefined) {
-        continue;
+      if (scannerToken === undefined) {
+        throw new Error(`Tree-sitter scanner token ${tokenIndex} is missing.`);
       }
+      if (scannerToken.followedBy === undefined) continue;
       const followedByStart = scannerToken.followedBy.states[
         scannerToken.followedBy.start
       ];
@@ -207,8 +194,8 @@ function assertScannerCanPreserveGuards(
 }
 
 function transitionsOverlap(
-  left: readonly EncodedTransition[],
-  right: readonly EncodedTransition[],
+  left: readonly DfaTransition[],
+  right: readonly DfaTransition[],
 ): boolean {
   // DFA rows are ordered and disjoint. Only advance a range after the
   // other row has passed its inclusive end.
@@ -233,34 +220,21 @@ function throwUnsupportedGuard(token: AnalyzedToken, reason: string): never {
   });
 }
 
-function dfaStateAccepts(dfa: Dfa, state: number): boolean {
-  const candidate = dfa.states[state];
-  if (candidate === undefined) {
-    throw new Error(`Regex DFA state ${state} is missing.`);
-  }
-  return candidate.selectedAccept !== null;
-}
-
 function renderScanner(
   grammarName: string,
   scannerTokens: readonly ScannerTokenPlan[],
 ): string {
-  const consumed = encodeDfas(
-    scannerTokens.map((scannerToken) => scannerToken.consumed),
-  );
-  const guardDfas: Dfa[] = [];
-  const positiveStarts: number[] = [];
-  const negativeStarts: number[] = [];
-  for (const scannerToken of scannerTokens) {
-    positiveStarts.push(appendDfa(guardDfas, scannerToken.followedBy));
-    negativeStarts.push(appendDfa(guardDfas, scannerToken.notFollowedBy));
-  }
-  const guards = encodeDfas(guardDfas);
-  const words = encodeWords(scannerTokens);
-  let wordStorageCount = words.wordRows.length - 1;
-  if (wordStorageCount === 0) {
-    wordStorageCount = 1;
-  }
+  const consumed = new LexerDfaTables();
+  const starts = scannerTokens.map(({ consumed: dfa }) => consumed.append(dfa));
+  const {
+    tables: guards,
+    positiveStarts,
+    negativeStarts,
+    tokenRows,
+    wordRows,
+    codePoints,
+  } = encodeLexerGuards(scannerTokens);
+  const wordStorageCount = Math.max(1, wordRows.length - 1);
   const precedence = scannerTokens
     .map((_scannerToken, index) => index)
     .sort((left, right) =>
@@ -279,7 +253,7 @@ function renderScanner(
     "",
     `#define BABA_TOKEN_COUNT ${scannerTokens.length}`,
     `#define BABA_GUARD_STATE_COUNT ${guards.accepts.length}`,
-    `#define BABA_WORD_COUNT ${words.wordRows.length - 1}`,
+    `#define BABA_WORD_COUNT ${wordRows.length - 1}`,
     `#define BABA_WORD_STORAGE_COUNT ${wordStorageCount}`,
     "",
     "enum TokenType {",
@@ -301,25 +275,19 @@ function renderScanner(
     "  BABA_GUARD_FAILS,",
     "};",
     "",
-    "struct BabaTransition {",
-    "  int32_t start;",
-    "  int32_t end;",
-    "  int32_t target;",
-    "};",
-    "",
-    renderIntegerArray("BABA_TOKEN_STARTS", consumed.starts),
+    renderIntegerArray("BABA_TOKEN_STARTS", starts),
     renderIntegerArray("BABA_TOKEN_ACCEPTS", consumed.accepts),
     renderIntegerArray(
       "BABA_TOKEN_TRANSITION_ROWS",
       consumed.transitionRows,
     ),
-    renderTransitionArray("BABA_TOKEN_TRANSITIONS", consumed.transitions),
+    renderIntegerArray("BABA_TOKEN_TRANSITIONS", consumed.transitions),
     renderIntegerArray("BABA_GUARD_ACCEPTS", guards.accepts),
     renderIntegerArray(
       "BABA_GUARD_TRANSITION_ROWS",
       guards.transitionRows,
     ),
-    renderTransitionArray("BABA_GUARD_TRANSITIONS", guards.transitions),
+    renderIntegerArray("BABA_GUARD_TRANSITIONS", guards.transitions),
     renderIntegerArray("BABA_POSITIVE_STARTS", positiveStarts),
     renderIntegerArray(
       "BABA_POSITIVE_EOF",
@@ -331,26 +299,14 @@ function renderScanner(
       }),
     ),
     renderIntegerArray("BABA_NEGATIVE_STARTS", negativeStarts),
-    renderIntegerArray("BABA_TOKEN_WORD_ROWS", words.tokenRows),
-    renderIntegerArray("BABA_WORD_ROWS", words.wordRows),
-    renderIntegerArray("BABA_WORD_CODE_POINTS", words.codePoints),
+    renderIntegerArray("BABA_TOKEN_WORD_ROWS", tokenRows),
+    renderIntegerArray("BABA_WORD_ROWS", wordRows),
+    renderIntegerArray("BABA_WORD_CODE_POINTS", codePoints),
     renderIntegerArray("BABA_TOKEN_PRECEDENCE", precedence),
     "",
     ...renderScannerFunctions(grammarName),
   );
   return `${lines.join("\n")}\n`;
-}
-
-function appendDfa(dfas: Dfa[], dfa: Dfa | undefined): number {
-  if (dfa === undefined) {
-    return -1;
-  }
-  let stateBase = 0;
-  for (const existing of dfas) {
-    stateBase += existing.states.length;
-  }
-  dfas.push(dfa);
-  return stateBase + dfa.start;
 }
 
 function compareScannerTokens(
@@ -369,61 +325,6 @@ function compareScannerTokens(
   return left.token.declarationOrder - right.token.declarationOrder;
 }
 
-function encodeDfas(dfas: readonly Dfa[]): EncodedDfas {
-  const starts: number[] = [];
-  const accepts: number[] = [];
-  const transitionRows: number[] = [];
-  const transitions: EncodedTransition[] = [];
-  let stateBase = 0;
-  for (const dfa of dfas) {
-    starts.push(stateBase + dfa.start);
-    for (const state of dfa.states) {
-      if (state.selectedAccept === null) {
-        accepts.push(0);
-      } else {
-        accepts.push(1);
-      }
-      transitionRows.push(transitions.length);
-      for (const transition of state.transitions) {
-        transitions.push({
-          start: transition.start,
-          end: transition.end,
-          target: stateBase + transition.target,
-        });
-      }
-    }
-    stateBase += dfa.states.length;
-  }
-  transitionRows.push(transitions.length);
-  return { starts, accepts, transitionRows, transitions };
-}
-
-function encodeWords(
-  scannerTokens: readonly ScannerTokenPlan[],
-): EncodedWords {
-  const tokenRows: number[] = [];
-  const wordRows: number[] = [];
-  const codePoints: number[] = [];
-  for (const scannerToken of scannerTokens) {
-    tokenRows.push(wordRows.length);
-    for (const word of scannerToken.excludedWords) {
-      wordRows.push(codePoints.length);
-      for (const character of word) {
-        const codePoint = character.codePointAt(0);
-        if (codePoint === undefined) {
-          throw new Error(
-            `Excluded word ${JSON.stringify(word)} contains no code point.`,
-          );
-        }
-        codePoints.push(codePoint);
-      }
-    }
-  }
-  tokenRows.push(wordRows.length);
-  wordRows.push(codePoints.length);
-  return { tokenRows, wordRows, codePoints };
-}
-
 function renderIntegerArray(
   name: string,
   values: readonly number[],
@@ -435,27 +336,12 @@ function renderIntegerArray(
   return `static const int32_t ${name}[] = { ${rendered.join(", ")} };`;
 }
 
-function renderTransitionArray(
-  name: string,
-  transitions: readonly EncodedTransition[],
-): string {
-  if (transitions.length === 0) {
-    return `static const struct BabaTransition ${name}[] = { { 0, 0, -1 } };`;
-  }
-  const rows = transitions.map((transition) =>
-    `{ ${transition.start}, ${transition.end}, ${transition.target} }`
-  );
-  return `static const struct BabaTransition ${name}[] = { ${
-    rows.join(", ")
-  } };`;
-}
-
 function renderScannerFunctions(grammarName: string): string[] {
   const prefix = `tree_sitter_${grammarName}_external_scanner`;
   return [
     "static int32_t baba_transition(",
     "  const int32_t *rows,",
-    "  const struct BabaTransition *transitions,",
+    "  const int32_t *transitions,",
     "  int32_t state,",
     "  int32_t code_point",
     ") {",
@@ -463,16 +349,16 @@ function renderScannerFunctions(grammarName: string): string[] {
     "  int32_t high = rows[state + 1];",
     "  while (low < high) {",
     "    int32_t middle = low + (high - low) / 2;",
-    "    const struct BabaTransition *transition = &transitions[middle];",
-    "    if (code_point < transition->start) {",
+    "    const int32_t *range = transitions + 3 * middle;",
+    "    if (code_point < range[0]) {",
     "      high = middle;",
     "      continue;",
     "    }",
-    "    if (code_point > transition->end) {",
+    "    if (code_point > range[1]) {",
     "      low = middle + 1;",
     "      continue;",
     "    }",
-    "    return transition->target;",
+    "    return range[2];",
     "  }",
     "  return -1;",
     "}",

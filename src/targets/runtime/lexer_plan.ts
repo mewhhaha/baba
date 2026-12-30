@@ -1,5 +1,5 @@
 import type { AnalyzedGrammar } from "../../compiler/ir.ts";
-import type { Dfa } from "../../compiler/regex/dfa.ts";
+import { type Dfa, minimizeDfa } from "../../compiler/regex/dfa.ts";
 import type { RuntimeTerminals } from "../../compiler/runtime_plan/terminals.ts";
 
 const RUNTIME_UNICODE_SEMANTICS = "unicode-code-point-v1";
@@ -133,5 +133,63 @@ export function createRuntimeLexerPlan(
       accepts,
       selectedAccept,
     })),
+  };
+}
+
+// Both generated scanners use ordered triples (start, end, target). Each
+// automaton keeps a separate start so alternatives can be active together.
+export class LexerDfaTables {
+  readonly accepts: number[] = [];
+  readonly transitionRows: number[] = [0];
+  readonly transitions: number[] = [];
+
+  append(source: Dfa | undefined): number {
+    if (source === undefined) return -1;
+    const dfa = minimizeDfa(source);
+    const base = this.accepts.length;
+    for (const state of dfa.states) {
+      this.accepts.push(Number(state.selectedAccept !== null));
+      for (const { start, end, target } of state.transitions) {
+        this.transitions.push(start, end, base + target);
+      }
+      this.transitionRows.push(this.transitions.length / 3);
+    }
+    return base + dfa.start;
+  }
+}
+
+export function encodeLexerGuards(
+  specs: readonly ContextualTrailingContextPlan[],
+) {
+  const tables = new LexerDfaTables();
+  const positiveStarts: number[] = [];
+  const negativeStarts: number[] = [];
+  const tokenRows: number[] = [0];
+  const wordRows: number[] = [0];
+  const codePoints: number[] = [];
+  for (const spec of specs) {
+    positiveStarts.push(tables.append(spec.followedBy));
+    negativeStarts.push(tables.append(spec.notFollowedBy));
+    for (const word of spec.excludedWords) {
+      for (const character of word) {
+        const codePoint = character.codePointAt(0);
+        if (codePoint === undefined) {
+          throw new Error(
+            `Missing code point in excluded word ${JSON.stringify(word)}.`,
+          );
+        }
+        codePoints.push(codePoint);
+      }
+      wordRows.push(codePoints.length);
+    }
+    tokenRows.push(wordRows.length - 1);
+  }
+  return {
+    tables,
+    positiveStarts,
+    negativeStarts,
+    tokenRows,
+    wordRows,
+    codePoints,
   };
 }

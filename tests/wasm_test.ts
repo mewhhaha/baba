@@ -585,6 +585,7 @@ Deno.test("runtime manifest contains only active Wasm sources", async () => {
       "island-frontend-shared-contract",
       "parser-diagnostic-codes",
       "wasm-abi-constants",
+      "lexer-plan-and-guard-tables",
       "wasm-core-runtime",
       "wasm-core-runtime-build-script",
       "wasm-core-runtime-rust-manifest",

@@ -54,6 +54,22 @@ Deno.test("overlapping ranges sharing a cyclic closure intern one target", () =>
   );
 });
 
+Deno.test("epsilon-only paths share the same DFA state before the budget check", () => {
+  const nfa = buildRegexNfa(parsePortableRegex("(a*|b*)*c"), 7);
+  const dfa = buildDfa(nfa, undefined, { dfaStateLimit: 2 });
+  assertEquals(dfa.states.length, 2);
+  assertEquals(dfa.states[0].selectedAccept, null);
+  assertEquals(
+    JSON.stringify(dfa.states[0].transitions),
+    JSON.stringify([
+      { start: 97, end: 98, target: 0 },
+      { start: 99, end: 99, target: 1 },
+    ]),
+  );
+  assertEquals(dfa.states[1].accepts.join(","), "7");
+  assertEquals(dfa.states[1].transitions.length, 0);
+});
+
 Deno.test("refinement merges equivalent loops and distinguishes long suffixes", () => {
   const ast = parsePortableRegex("(ax{512}y*|bx{512}y*|cx{512}z*)");
   const original = buildDfa(buildRegexNfa(ast));

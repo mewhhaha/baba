@@ -9,6 +9,10 @@ import {
   WASM_CORE_PLAN_FORMAT_VERSION,
   WASM_CORE_PLAN_MAGIC,
 } from "./parser_plan_contract.ts";
+import {
+  type ContextualTrailingContextPlan,
+  encodeLexerGuards,
+} from "./lexer_plan.ts";
 import { wasmCoreRuntimeBytes } from "./wasm_core_runtime_bytes.ts";
 
 export interface WasmModuleImage {
@@ -38,12 +42,9 @@ export interface WasmCoreIslandPlan {
   readonly transitionFields: Int32Array;
 }
 
-export interface WasmCoreLexerSpecMetadata {
+export interface WasmCoreLexerSpecMetadata
+  extends ContextualTrailingContextPlan {
   readonly contextual: boolean;
-  readonly followedBy: Dfa | undefined;
-  readonly followedByEof: boolean;
-  readonly notFollowedBy: Dfa | undefined;
-  readonly excludedWords: readonly string[];
 }
 
 const PLAN_HEADER_I32_COUNT = 36;
@@ -129,36 +130,6 @@ function buildCorePlan(
   transitionRows.push(transitions.length / 3);
   acceptCandidateRows.push(acceptCandidates.length);
   const specFlags: number[] = [];
-  const specFollowStarts: number[] = [];
-  const specNotFollowStarts: number[] = [];
-  const guardAccepts: number[] = [];
-  const guardTransitionRows: number[] = [];
-  const guardTransitions: number[] = [];
-  const appendGuardDfa = (guard: Dfa | undefined): number => {
-    if (guard === undefined) {
-      return -1;
-    }
-    const stateBase = guardAccepts.length;
-    for (const state of guard.states) {
-      let accepts = 1;
-      if (state.selectedAccept === null) {
-        accepts = 0;
-      }
-      guardAccepts.push(accepts);
-      guardTransitionRows.push(guardTransitions.length / 3);
-      for (const transition of state.transitions) {
-        guardTransitions.push(
-          transition.start,
-          transition.end,
-          stateBase + transition.target,
-        );
-      }
-    }
-    return stateBase + guard.start;
-  };
-  const specWordRows: number[] = [];
-  const wordRows: number[] = [];
-  const wordCodePoints: number[] = [];
   for (
     let specIndex = 0;
     specIndex < metadata.specs.length;
@@ -179,25 +150,8 @@ function buildCorePlan(
       flags |= 4;
     }
     specFlags.push(flags);
-    specFollowStarts.push(appendGuardDfa(spec.followedBy));
-    specNotFollowStarts.push(appendGuardDfa(spec.notFollowedBy));
-    specWordRows.push(wordRows.length);
-    for (const word of spec.excludedWords) {
-      wordRows.push(wordCodePoints.length);
-      for (const character of word) {
-        const codePoint = character.codePointAt(0);
-        if (codePoint === undefined) {
-          throw new Error(
-            `Missing code point in excluded word ${JSON.stringify(word)}.`,
-          );
-        }
-        wordCodePoints.push(codePoint);
-      }
-    }
   }
-  guardTransitionRows.push(guardTransitions.length / 3);
-  specWordRows.push(wordRows.length);
-  wordRows.push(wordCodePoints.length);
+  const guards = encodeLexerGuards(metadata.specs);
 
   const alphabet = dfa.alphabet;
   if (alphabet.asciiClasses.length !== ASCII_CLASS_LIMIT) {
@@ -261,15 +215,15 @@ function buildCorePlan(
     0,
     0,
     reserve(specFlags),
-    reserve(specFollowStarts),
-    reserve(specNotFollowStarts),
-    guardAccepts.length,
-    reserve(guardAccepts),
-    reserve(guardTransitionRows),
-    reserve(guardTransitions),
-    reserve(specWordRows),
-    reserve(wordRows),
-    reserve(wordCodePoints),
+    reserve(guards.positiveStarts),
+    reserve(guards.negativeStarts),
+    guards.tables.accepts.length,
+    reserve(guards.tables.accepts),
+    reserve(guards.tables.transitionRows),
+    reserve(guards.tables.transitions),
+    reserve(guards.tokenRows),
+    reserve(guards.wordRows),
+    reserve(guards.codePoints),
     dfa.start,
     alphabet.classCount,
     reserve(alphabet.asciiClasses),

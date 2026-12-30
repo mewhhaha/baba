@@ -9,6 +9,7 @@ export interface DfaTransition extends CharRange {
 
 export interface DfaState {
   id: number;
+  /** Consuming or accepting members of the epsilon closure. */
   nfaStates: readonly number[];
   accepts: readonly number[];
   selectedAccept: number | null;
@@ -88,24 +89,31 @@ export function buildDfa(
       stamp = 0;
     }
     stamp++;
-    let count = 0;
+    let end = 0;
     for (const root of roots) {
       seen[root] = stamp;
-      queue[count++] = root;
+      queue[end++] = root;
     }
     let hash = 0;
-    for (let i = 0; i < count; i++) {
+    let count = 0;
+    for (let i = 0; i < end; i++) {
       const id = queue[i];
       const state = nfa.states[id];
       if (!state) throw new Error(`NFA state ${id} does not exist.`);
-      const h = Math.imul(id + 1, 0x9e3779b1);
-      hash = (hash + (h ^ (h >>> 16))) | 0;
       for (const target of state.epsilon) {
         if (seen[target] !== stamp) {
           seen[target] = stamp;
-          queue[count++] = target;
+          queue[end++] = target;
         }
       }
+      // Epsilon-only states have already contributed every successor. Only
+      // accepting or consuming states can affect the next step.
+      if (state.transitions.length === 0 && state.accepts.length === 0) {
+        continue;
+      }
+      queue[count++] = id;
+      const h = Math.imul(id + 1, 0x9e3779b1);
+      hash = (hash + (h ^ (h >>> 16))) | 0;
     }
 
     const head = heads.get(hash);

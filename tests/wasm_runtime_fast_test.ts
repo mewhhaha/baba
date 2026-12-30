@@ -23,6 +23,42 @@ Deno.test("Wasm plan strings preserve a leading U+FEFF in literal tokens", () =>
   }
 });
 
+Deno.test("Wasm and Tree-sitter compact contextual guards without mixing their start states", () => {
+  const ids = Array.from({ length: 100 }, (_, i) => `id${i}x`).join("|");
+  const bundle = generate(
+    String.raw`
+    contextual TAG = /@(?=(${ids}))(?!(id2|id3)x)/ ;
+    contextual GAP = /!(?=[a-z])(?!(if|in)\b)/ ;
+    contextual END = /;(?=$)/ ;
+    token WORD = /[a-z0-9]+/ ;
+    module = TAG WORD GAP WORD END ;
+  `,
+    { name: "guards", targets: ["wasm", "tree-sitter"] },
+  );
+  const plan = bundle.files.find((file) => file.path === "wasm/parser.plan");
+  const scanner = bundle.files.find((file) => file.path === "src/scanner.c");
+  assert(plan?.encoding === "binary" && scanner?.encoding === "utf-8");
+  // The unminimized guard has over 100 distinct prefix states. Both targets
+  // store the same 13 states after merging equivalent continuations.
+  const data = new DataView(plan.content.buffer, plan.content.byteOffset);
+  assertEquals(data.getInt32(24 * 4, true), 13);
+  assert(scanner.content.includes("#define BABA_GUARD_STATE_COUNT 13\n"));
+  const parser = parserFor(bundle);
+  try {
+    const valid = parser.lex("@id99x!inside;");
+    assertEquals(valid.diagnostics.length, 0);
+    const tag = valid.tokenTape.token(0);
+    assert(tag?.type === "named");
+    assertEquals(tag.kind, "TAG");
+    assertEquals(tag.text, "@");
+    assertEquals(tag.span.end, 1);
+    assertEquals(parser.lex("@id2x!if;").diagnostics.length, 2);
+    assertEquals(parser.lex("@id100x!in;a").diagnostics.length, 3);
+  } finally {
+    parser.dispose();
+  }
+});
+
 Deno.test("equal-width Wasm edits retain changed lookahead dependencies", () => {
   const parser = parserFor(generate(`
     contextual MARK = /@(?=a*b)/;
