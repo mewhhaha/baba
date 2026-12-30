@@ -190,9 +190,11 @@ Generation accepts a profile only when it can prove:
 10. Dense transition rows, semantic recipes, contraction descriptors, output
     bounds, and the packed plan remain within configured limits.
 
-These are compile-time requirements. The runtime does not guess boundaries,
-apply longest-match rules among candidate island types, or silently fall back to
-a scalar parser.
+These are compile-time requirements. The CPU and GPU frontends compare nested
+matches by the number of syntax tokens consumed. A longer match wins. A tie for
+the current best match rejects that path, including a one-token child competing
+with a direct token. Skipped trivia does not break ties. GPU ingestion never
+falls back to a scalar parser.
 
 The metadata shape and exact rejection behavior are documented under
 [GPU Frontend Profile](metadata.md#gpu-frontend-profile). GPU Duck and Funcfuck
@@ -209,11 +211,19 @@ The runtime detects flat grammars whose non-root islands contain no child
 islands. These need one contraction pass and no reachability pass. Plan
 inspection still reports the configured limit.
 
-For nested grammars, each round of `limits.maxContractionRounds` schedules one
-contraction and one reachability dispatch. Lowering the default of 33 excludes
-inputs with deeper island chains. Test the deepest supported input when choosing
-this limit. GPU Duck uses the full budget for its mutually recursive expression,
-type and pattern islands.
+For nested grammars, a bound of N in `limits.maxContractionRounds` schedules N
+contraction passes and N − 1 reachability passes. The root runs last and selects
+its immediate children. A long leaf costs one round, just like a short leaf.
+Test the deepest supported input before lowering the default of 33.
+
+A nested alternative can become available after an earlier match succeeded. The
+GPU saves superseded spans and edge counts in the output workspace until it has
+selected the tree at the requested depth. If that space fills, `ingest()`
+retries once with the measured requirement. The worker reuses the larger buffer.
+`ingestResident()` keeps all results on the device. Status 13 reports the
+required and available record counts in header words 7 and 8. Pass
+`historyCapacityRecords` to reserve at least that many 16-byte records for a
+resident submission. This leaves the output offsets and readback size unchanged.
 
 ## Grammar Shape for Throughput
 
@@ -231,9 +241,10 @@ shapes with:
 Avoid using the GPU frontend for a single small file, heavy overlap between
 island FIRST sets, or grammars that need contextual token identity. A large
 terminal-only island can use chunk composition when its transducer has at most
-seven states. Islands with more states or nested placeholders retain the serial
-per-region path, so broad independent nesting still exposes more work than a
-skewed chain.
+seven states. Forward-only transitions bound the number of tokens below the
+chunk threshold, so the executor skips these pipelines for such islands. Islands
+with more states or nested placeholders retain the serial per-region path. Broad
+independent nesting exposes more work than a skewed chain.
 
 `inspectGpuFrontendPlan()` exposes the values that matter before acquiring a
 device:
@@ -241,7 +252,8 @@ device:
 - `lexerStates`: a direct multiplier in the current parallel DFA summary pass;
 - `throughput`: the selected profile, `general` or `strict`;
 - `rootLoopIsland`: the repeated island ID or `null`, in either profile;
-- `parallelLongRegionIslands`: islands eligible for bounded chunk composition;
+- `parallelLongRegionIslands`: candidates for bounded chunk composition before
+  the forward-only check;
 - `maxCandidateMultiplicity`: the compiler's upper bound on island candidates
   per token, including the root locator;
 - `denseTransitionBytes`: immutable device table size;

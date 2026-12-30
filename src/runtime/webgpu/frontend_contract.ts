@@ -29,6 +29,7 @@ export const GPU_FRONTEND_DIAGNOSTIC_REFERENCE_CYCLE = 9;
 export const GPU_FRONTEND_DIAGNOSTIC_INTEGER_BOUNDS = 10;
 export const GPU_FRONTEND_DIAGNOSTIC_REPEAT_LIMIT = 11;
 export const GPU_FRONTEND_DIAGNOSTIC_DEPTH_CAPACITY = 12;
+export const GPU_FRONTEND_DIAGNOSTIC_HISTORY_CAPACITY = 13;
 
 export interface GpuFrontendDiagnosticRecord {
   readonly code: number;

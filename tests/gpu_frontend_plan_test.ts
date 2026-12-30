@@ -245,7 +245,13 @@ Deno.test("GPU frontend v3 is persisted and interpreted by the CPU oracle", () =
 });
 
 function recursiveGroupPlan() {
-  const grammar = 'module = group+ ; group = "(" (group | "x") ")" ;';
+  const grammar = `
+    skip WS = " " ;
+    module = (group | "s")+ ;
+    group = "(" (group | "x" | value | "a" "a" | "b" | choice "!") ")" ;
+    value = "y"+ | "w" ;
+    choice = "a" "a" | "b" | "w" "w" ;
+  `;
   const metadata = parseMetadata(JSON.stringify({
     gpuFrontend: {
       version: 3,
@@ -253,6 +259,8 @@ function recursiveGroupPlan() {
       islands: [
         { rule: "module", boundary: { kind: "root" } },
         { rule: "group", boundary: { kind: "paired", open: "(", close: ")" } },
+        { rule: "value", boundary: { kind: "root" } },
+        { rule: "choice", boundary: { kind: "root" } },
       ],
       limits: { maxContractionRounds: 2 },
       semantics: { rules: {} },
@@ -482,6 +490,13 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
           () => frontend.ingestResident(residentUnits, { maxEdges: -1 }),
           "maxEdges must be a non-negative safe integer",
         ],
+        [
+          () =>
+            frontend.ingestResident(residentUnits, {
+              historyCapacityRecords: -1,
+            }),
+          "historyCapacityRecords must be a non-negative safe integer",
+        ],
       ] as const
     ) {
       let message = "";
@@ -492,7 +507,9 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
       }
       assert(message.includes(expectedMessage), message);
     }
-    const resident = await frontend.ingestResident(residentUnits);
+    const resident = await frontend.ingestResident(residentUnits, {
+      historyCapacityRecords: 256,
+    });
     let residentReuseMessage = "";
     try {
       await frontend.ingest(source);
@@ -732,8 +749,42 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
     const groups = recursiveGroupPlan().plan.content;
     const cpuGroups = CpuFrontend.create(groups);
     const gpuGroups = await runtime.compileFrontend(groups);
-    for (const sample of ["(x)", "(x)((x))", "(x)".repeat(300), "(((x)))"]) {
+    // With no output space the saved match needs a retry. The public error
+    // must still describe the requested node limit.
+    const empty = { maxNodes: 0, maxEdges: 0 };
+    const limited = await gpuGroups.ingest("((aa))", empty);
+    assert(!limited.ok);
+    assertEquals(limited.diagnostics[0].code, "GPU_FRONTEND_NODE_CAPACITY");
+    assertEquals(
+      limited.diagnostics[0].record.join(","),
+      cpuGroups.ingest("((aa))", empty).diagnostics[0].record.join(","),
+    );
+    const longValue = "y".repeat(300);
+    for (
+      const [sample, accepted] of [
+        ["(x)", true],
+        ["(x)((x))", true],
+        ["(x)".repeat(300), true],
+        ["(x)(x)s(x)(x)(x)", true],
+        ["(((x)))", false],
+        // A longer match wins. Equal one-token choices reject the path.
+        ["(w)", true],
+        ["(w w!)", true],
+        ["(b)", false],
+        ["(b!)", false],
+        ["(aa)", false],
+        ["(aa!)", true],
+        // At the last round, only the direct alternatives are available.
+        ["((aa))((b))(aa!)", true],
+        // A parallel leaf costs one round, even when it fills several chunks.
+        [`(${longValue})`, true],
+        ["((y))", false],
+        [`((${longValue}))`, false],
+        [`(x)(x)((${longValue}))`, false],
+      ] as const
+    ) {
       const expected = cpuGroups.ingest(sample);
+      assertEquals(expected.ok, accepted);
       const actual = await gpuGroups.ingest(sample);
       assertEquals(actual.ok, expected.ok);
       if (expected.ok && actual.ok) {
@@ -850,6 +901,9 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
     const funcfuckPlan = await examplePlan("funcfuck");
     const cpuFuncfuckFrontend = CpuFrontend.create(funcfuckPlan);
     const gpuFuncfuckFrontend = await runtime.compileFrontend(funcfuckPlan);
+    const longReference = (depth: number) =>
+      `def a = inc; def b = ${"(".repeat(depth)}a${")".repeat(depth)}; ` +
+      "emit [1] => a;".repeat(32);
     for (
       const source of [
         await Deno.readTextFile(
@@ -872,6 +926,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         ),
         `emit [1] => ${"(".repeat(16)}id${")".repeat(16)};`,
         `def a = ${"(".repeat(32)}inc${")".repeat(32)};`,
+        longReference(31),
       ]
     ) {
       const cpuFuncfuck = cpuFuncfuckFrontend.ingest(source);
@@ -905,6 +960,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         "emit [1 => id;",
         "emit 1] => id;",
         `def a = ${"(".repeat(33)}inc${")".repeat(33)};`,
+        longReference(32),
       ]
     ) {
       const cpuFailure = cpuFuncfuckFrontend.ingest(malformed);

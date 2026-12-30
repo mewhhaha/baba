@@ -15,6 +15,7 @@ import {
   GPU_FRONTEND_DIAGNOSTIC_DEPTH_CAPACITY as DIAGNOSTIC_DEPTH_CAPACITY,
   GPU_FRONTEND_DIAGNOSTIC_DUPLICATE_BINDING as DIAGNOSTIC_DUPLICATE_BINDING,
   GPU_FRONTEND_DIAGNOSTIC_EDGE_CAPACITY as DIAGNOSTIC_EDGE_CAPACITY,
+  GPU_FRONTEND_DIAGNOSTIC_HISTORY_CAPACITY as DIAGNOSTIC_HISTORY_CAPACITY,
   GPU_FRONTEND_DIAGNOSTIC_INTEGER_BOUNDS as DIAGNOSTIC_INTEGER_BOUNDS,
   GPU_FRONTEND_DIAGNOSTIC_LEXICAL as DIAGNOSTIC_LEXICAL,
   GPU_FRONTEND_DIAGNOSTIC_NODE_CAPACITY as DIAGNOSTIC_NODE_CAPACITY,
@@ -168,6 +169,8 @@ export interface WebGpuFrontendOptions extends FrontendAllocationLimits {
 
 /** Limits for a device-resident result. */
 export interface GpuResidentFrontendOptions extends FrontendAllocationLimits {
+  /** Minimum scratch records for earlier nested matches. Status 13 reports the required count. */
+  readonly historyCapacityRecords?: number;
   /** Positive token capacity including trivia. */
   readonly lexerCapacityRecords?: number;
 }
@@ -425,6 +428,15 @@ export class WebGpuFrontend {
         `lexerCapacityRecords must be a positive safe integer; received ${options.lexerCapacityRecords}.`,
       );
     }
+    if (
+      options.historyCapacityRecords !== undefined &&
+      (!Number.isSafeInteger(options.historyCapacityRecords) ||
+        options.historyCapacityRecords < 0)
+    ) {
+      throw new TypeError(
+        "historyCapacityRecords must be a non-negative safe integer.",
+      );
+    }
     assertFrontendAllocationLimits(options);
     const started = performance.now();
     let scratch: SourceUnitsScratch | null = null;
@@ -455,6 +467,7 @@ export class WebGpuFrontend {
           options.lexerCapacityRecords,
           options.maxNodes,
           options.maxEdges,
+          options.historyCapacityRecords,
         );
       } catch (error) {
         runtimeLease.release();
@@ -589,6 +602,7 @@ function executionStatusDiagnostic(status: number): number {
     status === DIAGNOSTIC_TOKEN_CAPACITY ||
     status === DIAGNOSTIC_NODE_CAPACITY ||
     status === DIAGNOSTIC_EDGE_CAPACITY ||
+    status === DIAGNOSTIC_HISTORY_CAPACITY ||
     status === DIAGNOSTIC_DEPTH_CAPACITY
   ) {
     return status;
@@ -654,6 +668,17 @@ export function materializeDiagnostic(
         record,
       };
     }
+  }
+  if (raw.code === DIAGNOSTIC_HISTORY_CAPACITY) {
+    return {
+      code: "GPU_FRONTEND_HISTORY_CAPACITY",
+      message:
+        `GPU frontend needs ${raw.parameter0} earlier island matches, exceeding the available space (${raw.parameter1}).`,
+      start: raw.start,
+      end: raw.end,
+      subjectId: raw.subjectId,
+      record,
+    };
   }
   if (raw.code === DIAGNOSTIC_DEPTH_CAPACITY) {
     return {
