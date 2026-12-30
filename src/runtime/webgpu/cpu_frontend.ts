@@ -9,9 +9,7 @@ import {
 } from "./frontend.ts";
 import { decodeGpuFrontendPlan } from "./frontend_plan.ts";
 import {
-  GPU_FRONTEND_DIAGNOSTIC_DELIMITER as DIAGNOSTIC_DELIMITER,
   GPU_FRONTEND_DIAGNOSTIC_EDGE_CAPACITY as DIAGNOSTIC_EDGE_CAPACITY,
-  GPU_FRONTEND_DIAGNOSTIC_LEXICAL as DIAGNOSTIC_LEXICAL,
   GPU_FRONTEND_DIAGNOSTIC_NODE_CAPACITY as DIAGNOSTIC_NODE_CAPACITY,
   GPU_FRONTEND_DIAGNOSTIC_SYNTAX as DIAGNOSTIC_SYNTAX,
   GPU_FRONTEND_DIAGNOSTIC_TOKEN_CAPACITY as DIAGNOSTIC_TOKEN_CAPACITY,
@@ -22,6 +20,7 @@ import {
   type GpuFrontendDiagnosticRecord as RawDiagnostic,
   type GpuFrontendPlan,
   MAX_CONTRACTION_ROUNDS,
+  tokenDiagnostics,
 } from "./frontend_contract.ts";
 import {
   ASCII_CLASS_LIMIT,
@@ -45,10 +44,9 @@ const NODE_ARENA_WORDS = 6;
 const EDGE_ARENA_WORDS = 4;
 
 const EMPTY_I32 = new Int32Array(0);
-const CPU_TEXT_ENCODER = new TextEncoder();
 
 interface CpuFrontendScratch {
-  u8: Uint8Array;
+  tokenRecords: Int32Array;
   outputIndex: Int32Array;
   terminal: Int32Array;
   delimiterClose: Int32Array;
@@ -63,7 +61,7 @@ interface CpuFrontendScratch {
 
 function createCpuFrontendScratch(): CpuFrontendScratch {
   return {
-    u8: new Uint8Array(0),
+    tokenRecords: EMPTY_I32,
     outputIndex: EMPTY_I32,
     terminal: EMPTY_I32,
     delimiterClose: EMPTY_I32,
@@ -106,6 +104,7 @@ interface PreparedCpuPlan {
 }
 
 interface LexedTokens {
+  malformed: boolean;
   readonly records: Int32Array;
   readonly tokenCount: number;
   readonly syntaxCount: number;
@@ -141,44 +140,26 @@ interface IslandExecutionContext {
 }
 
 const PREPARED_CPU_PLANS = new WeakMap<GpuFrontendPlan, PreparedCpuPlan>();
-const LEXER_ASCII_TABLES = new WeakMap<LexerPlanTables, Int32Array>();
-const LEXER_ASCII_U8_TABLES = new WeakMap<LexerPlanTables, Uint8Array | null>();
+type AsciiTable = Uint8Array | Int32Array;
+const LEXER_ASCII_TABLES = new WeakMap<LexerPlanTables, AsciiTable>();
 
-function getPreparedAsciiTransitionsU8(
-  lexer: LexerPlanTables,
-  asciiTransitions: Int32Array,
-): Uint8Array | null {
-  const cached = LEXER_ASCII_U8_TABLES.get(lexer);
-  if (cached !== undefined) {
-    return cached;
-  }
-  if (lexer.stateCount > 255) {
-    LEXER_ASCII_U8_TABLES.set(lexer, null);
-    return null;
-  }
-  const length = lexer.stateCount * ASCII_CLASS_LIMIT;
-  const table = new Uint8Array(length);
-  for (let index = 0; index < length; index += 1) {
-    const target = asciiTransitions[index];
-    if (target < 0) {
-      table[index] = 255;
-    } else {
-      table[index] = target;
-    }
-  }
-  LEXER_ASCII_U8_TABLES.set(lexer, table);
-  return table;
-}
-
-function getPreparedAsciiTransitions(lexer: LexerPlanTables): Int32Array {
-  if (lexer.asciiTransitions !== null) {
-    return lexer.asciiTransitions;
-  }
+function getPreparedAsciiTransitions(lexer: LexerPlanTables): AsciiTable {
   const cached = LEXER_ASCII_TABLES.get(lexer);
   if (cached !== undefined) {
     return cached;
   }
-  const table = new Int32Array(lexer.stateCount * ASCII_CLASS_LIMIT);
+  let table: AsciiTable;
+  if (lexer.stateCount <= 255) {
+    table = new Uint8Array(lexer.stateCount * ASCII_CLASS_LIMIT);
+  } else {
+    if (lexer.asciiTransitions) return lexer.asciiTransitions;
+    table = new Int32Array(lexer.stateCount * ASCII_CLASS_LIMIT);
+  }
+  LEXER_ASCII_TABLES.set(lexer, table);
+  if (lexer.asciiTransitions) {
+    table.set(lexer.asciiTransitions);
+    return table;
+  }
   table.fill(-1);
   for (let state = 0; state < lexer.stateCount; state += 1) {
     const rowBase = state * ASCII_CLASS_LIMIT;
@@ -200,7 +181,6 @@ function getPreparedAsciiTransitions(lexer: LexerPlanTables): Int32Array {
       }
     }
   }
-  LEXER_ASCII_TABLES.set(lexer, table);
   return table;
 }
 
@@ -426,10 +406,6 @@ export function ingestCpuFrontend(
   const started = performance.now();
   const prepared = getPreparedCpuPlan(plan);
   const asciiTransitions = getPreparedAsciiTransitions(lexer);
-  const asciiTransitionsU8 = getPreparedAsciiTransitionsU8(
-    lexer,
-    asciiTransitions,
-  );
   let scratch = providedScratch;
   if (scratch === undefined) {
     scratch = createCpuFrontendScratch();
@@ -440,19 +416,19 @@ export function ingestCpuFrontend(
     source,
     lexer,
     asciiTransitions,
-    asciiTransitionsU8,
     prepared.terminalClassification,
     rawDiagnostics,
     options.maxTokens,
     scratch,
   );
   const afterLex = performance.now();
-  const syntax = extractSyntaxAndMatchDelimiters(
-    lexed,
-    prepared,
-    rawDiagnostics,
-    scratch,
-  );
+  const syntax = extractSyntaxAndMatchDelimiters(lexed, prepared, scratch);
+  if (lexed.malformed) {
+    rawDiagnostics.push(...tokenDiagnostics(
+      lexed.records.subarray(0, lexed.tokenCount * TOKEN_WORDS),
+      source,
+    ));
+  }
   const afterDelimiters = performance.now();
   let exec: IslandExecutionContext | undefined;
   let rootSlot = -1;
@@ -543,8 +519,7 @@ export class CpuFrontend {
     const plan = decodeGpuFrontendPlan(planBytes);
     const lexer = decodeLexerPlanTables(planBytes);
     getPreparedCpuPlan(plan);
-    const ascii = getPreparedAsciiTransitions(lexer);
-    getPreparedAsciiTransitionsU8(lexer, ascii);
+    getPreparedAsciiTransitions(lexer);
     return new CpuFrontend(plan, lexer);
   }
 
@@ -563,8 +538,7 @@ export class CpuFrontend {
 function lex(
   source: string,
   lexer: LexerPlanTables,
-  asciiTransitions: Int32Array,
-  asciiTransitionsU8: Uint8Array | null,
+  asciiTransitions: AsciiTable,
   terminalClassification: Int32Array,
   diagnostics: RawDiagnostic[],
   maxTokens: number | undefined,
@@ -572,187 +546,109 @@ function lex(
 ): LexedTokens {
   const sourceLength = source.length;
   const startState = lexer.startState;
+  let dead = -1;
+  if (asciiTransitions instanceof Uint8Array) dead = 255;
   const acceptSpecByState = lexer.acceptSpecByState;
   const classLength = terminalClassification.length;
 
-  let capacity = (sourceLength >>> 1) + 16;
-  if (capacity < 16) {
-    capacity = 16;
-  }
-  let records = new Int32Array(capacity * TOKEN_WORDS);
+  let invalid = 0;
+  let records = scratch.tokenRecords;
+  let capacity = records.length / TOKEN_WORDS;
   let tokenCount = 0;
   let syntaxCount = 0;
   let position = 0;
-
-  let asciiFast = false;
-  let bytes: Uint8Array | null = null;
-  if (asciiTransitionsU8 !== null && sourceLength > 0) {
-    if (scratch.u8.length < sourceLength) {
-      scratch.u8 = new Uint8Array(sourceLength);
-    }
-    const encoded = CPU_TEXT_ENCODER.encodeInto(
-      source,
-      scratch.u8.subarray(0, sourceLength),
-    );
-    if (encoded.read === sourceLength && encoded.written === sourceLength) {
-      asciiFast = true;
-      bytes = scratch.u8;
-    }
-  }
-
-  if (asciiFast && asciiTransitionsU8 !== null && bytes !== null) {
-    while (position < sourceLength) {
-      let state = startState;
-      let cursor = position;
-      let acceptedEnd = -1;
-      let acceptedSpec = -1;
-      while (cursor < sourceLength) {
-        const target = asciiTransitionsU8[(state << 7) + bytes[cursor]];
-        if (target === 255) {
-          break;
-        }
-        cursor += 1;
-        state = target;
-        const spec = acceptSpecByState[state];
-        if (spec >= 0) {
-          acceptedEnd = cursor;
-          acceptedSpec = spec;
-        }
+  let wasted = 0;
+  let visited: Uint32Array[] | undefined;
+  while (position < sourceLength) {
+    let state = startState;
+    let cursor = position;
+    let acceptedEnd = position;
+    let acceptedSpec = -1;
+    while (cursor < sourceLength) {
+      const first = source.charCodeAt(cursor);
+      let target: number;
+      let width = 1;
+      if (first < ASCII_CLASS_LIMIT) {
+        target = asciiTransitions[(state << 7) + first];
+        if (target === dead) break;
+      } else {
+        const cp = source.codePointAt(cursor)!;
+        target = planTransition(lexer, state, cp);
+        if (target < 0) break;
+        if (cp > 0xffff) width = 2;
       }
-      if (acceptedEnd < 0) {
-        diagnostics.push({
-          code: DIAGNOSTIC_LEXICAL,
-          start: position,
-          end: position + 1,
-          subjectId: position,
-          parameter0: bytes[position],
-          parameter1: 0,
-        });
-        position += 1;
-        continue;
+      cursor += width;
+      state = target;
+      const spec = acceptSpecByState[state];
+      if (spec >= 0) {
+        acceptedEnd = cursor;
+        acceptedSpec = spec;
+      } else if (visited) {
+        // A later token can revisit a state only past the previous token's
+        // end. If this suffix accepted anything, that token would be longer.
+        let bits = visited[state];
+        if (!bits) {
+          bits = new Uint32Array(Math.ceil(sourceLength / 32));
+          visited[state] = bits;
+        }
+        const word = (cursor - 1) >>> 5;
+        const bit = 1 << ((cursor - 1) & 31);
+        if ((bits[word] & bit) !== 0) break;
+        bits[word] |= bit;
       }
-      if (acceptedSpec < 0 || acceptedSpec >= classLength) {
+    }
+    if (cursor > acceptedEnd && !visited) {
+      wasted += cursor - acceptedEnd;
+      if (wasted > sourceLength) visited = [];
+    }
+
+    let terminal = -2;
+    if (acceptedSpec < 0) {
+      acceptedEnd++;
+      if (source.codePointAt(position)! > 0xffff) acceptedEnd++;
+      invalid++;
+    } else {
+      if (acceptedSpec >= classLength) {
         throw new Error(
           `GPU frontend terminal classification has no lexer spec ${acceptedSpec}.`,
         );
       }
-      const terminal = terminalClassification[acceptedSpec];
-      if (tokenCount === capacity) {
-        capacity *= 2;
-        const grown = new Int32Array(capacity * TOKEN_WORDS);
-        grown.set(records);
-        records = grown;
-      }
-      const base = tokenCount * TOKEN_WORDS;
-      records[base] = terminal;
-      records[base + 1] = position;
-      records[base + 2] = acceptedEnd;
-      records[base + 3] = acceptedSpec;
-      tokenCount += 1;
-      if (terminal >= 0) {
-        syntaxCount += 1;
-      }
-      position = acceptedEnd;
+      terminal = terminalClassification[acceptedSpec];
     }
-  } else {
-    while (position < sourceLength) {
-      let state = startState;
-      let cursor = position;
-      let acceptedEnd = -1;
-      let acceptedSpec = -1;
-      while (cursor < sourceLength) {
-        const first = source.charCodeAt(cursor);
-        let target: number;
-        let width = 1;
-        if (first < ASCII_CLASS_LIMIT) {
-          target = asciiTransitions[(state << 7) + first];
-        } else {
-          let codePoint = first;
-          if (
-            first >= 0xd800 && first <= 0xdbff && cursor + 1 < sourceLength
-          ) {
-            const second = source.charCodeAt(cursor + 1);
-            if (second >= 0xdc00 && second <= 0xdfff) {
-              codePoint = 0x10000 + ((first - 0xd800) << 10) + second - 0xdc00;
-              width = 2;
-            }
-          }
-          target = planTransition(lexer, state, codePoint);
-        }
-        if (target < 0) {
-          break;
-        }
-        cursor += width;
-        state = target;
-        const spec = acceptSpecByState[state];
-        if (spec >= 0) {
-          acceptedEnd = cursor;
-          acceptedSpec = spec;
-        }
-      }
-      if (acceptedEnd < 0) {
-        const first = source.charCodeAt(position);
-        let width = 1;
-        if (
-          first >= 0xd800 && first <= 0xdbff && position + 1 < sourceLength
-        ) {
-          const second = source.charCodeAt(position + 1);
-          if (second >= 0xdc00 && second <= 0xdfff) {
-            width = 2;
-          }
-        }
-        diagnostics.push({
-          code: DIAGNOSTIC_LEXICAL,
-          start: position,
-          end: position + width,
-          subjectId: position,
-          parameter0: first,
-          parameter1: 0,
-        });
-        position += width;
-        continue;
-      }
-      if (acceptedSpec < 0 || acceptedSpec >= classLength) {
-        throw new Error(
-          `GPU frontend terminal classification has no lexer spec ${acceptedSpec}.`,
-        );
-      }
-      const terminal = terminalClassification[acceptedSpec];
-      if (tokenCount === capacity) {
-        capacity *= 2;
-        const grown = new Int32Array(capacity * TOKEN_WORDS);
-        grown.set(records);
-        records = grown;
-      }
-      const base = tokenCount * TOKEN_WORDS;
-      records[base] = terminal;
-      records[base + 1] = position;
-      records[base + 2] = acceptedEnd;
-      records[base + 3] = acceptedSpec;
-      tokenCount += 1;
-      if (terminal >= 0) {
-        syntaxCount += 1;
-      }
-      position = acceptedEnd;
+
+    if (tokenCount === capacity) {
+      capacity = Math.min(sourceLength, Math.max(256, capacity * 2));
+      const grown = new Int32Array(capacity * TOKEN_WORDS);
+      grown.set(records);
+      scratch.tokenRecords = grown;
+      records = grown;
     }
+    const base = tokenCount * TOKEN_WORDS;
+    records[base] = terminal;
+    records[base + 1] = position;
+    records[base + 2] = acceptedEnd;
+    records[base + 3] = acceptedSpec;
+    if (terminal >= 0) syntaxCount++;
+    tokenCount++;
+    position = acceptedEnd;
   }
-  if (maxTokens !== undefined && tokenCount > maxTokens) {
+  const validCount = tokenCount - invalid;
+  if (maxTokens !== undefined && validCount > maxTokens) {
     diagnostics.push({
       code: DIAGNOSTIC_TOKEN_CAPACITY,
       start: 0,
       end: sourceLength,
-      subjectId: tokenCount,
-      parameter0: tokenCount,
+      subjectId: validCount,
+      parameter0: validCount,
       parameter1: maxTokens,
     });
   }
-  return { records, tokenCount, syntaxCount };
+  return { records, tokenCount, syntaxCount, malformed: invalid > 0 };
 }
 
 function extractSyntaxAndMatchDelimiters(
   lexed: LexedTokens,
   prepared: PreparedCpuPlan,
-  diagnostics: RawDiagnostic[],
   scratch: CpuFrontendScratch,
 ): SyntaxView {
   const records = lexed.records;
@@ -828,47 +724,24 @@ function extractSyntaxAndMatchDelimiters(
     if (openByClose[term] < 0) {
       continue;
     }
-    if (stackTop === 0) {
-      diagnostics.push({
-        code: DIAGNOSTIC_DELIMITER,
-        start: records[base + 1],
-        end: records[base + 2],
-        subjectId: index,
-        parameter0: -1,
-        parameter1: term,
-      });
-      continue;
+    let openExpected = -1;
+    if (stackTop > 0) {
+      stackTop--;
+      openExpected = stackExpectedClose[stackTop];
     }
-    stackTop -= 1;
-    const openExpected = stackExpectedClose[stackTop];
-    const openSyntaxIdx = stackSyntaxIndex[stackTop];
-    if (openExpected !== term) {
-      diagnostics.push({
-        code: DIAGNOSTIC_DELIMITER,
-        start: records[base + 1],
-        end: records[base + 2],
-        subjectId: index,
-        parameter0: openExpected,
-        parameter1: term,
-      });
-      continue;
+    if (openExpected === term) {
+      delimiterClose[stackSyntaxIndex[stackTop]] = syntaxIdx;
+    } else {
+      lexed.malformed = true;
+      records[base + 3] = -2 * (openExpected + 2);
     }
-    delimiterClose[openSyntaxIdx] = syntaxIdx;
   }
 
-  for (let slot = 0; slot < stackTop; slot += 1) {
-    const openOutputIdx = outputIndex[stackSyntaxIndex[slot]];
-    const openBase = openOutputIdx * TOKEN_WORDS;
-    diagnostics.push({
-      code: DIAGNOSTIC_DELIMITER,
-      start: records[openBase + 1],
-      end: records[openBase + 2],
-      subjectId: openOutputIdx,
-      parameter0: stackExpectedClose[slot],
-      parameter1: -1,
-    });
+  for (let slot = 0; slot < stackTop; slot++) {
+    const index = outputIndex[stackSyntaxIndex[slot]];
+    lexed.malformed = true;
+    records[index * TOKEN_WORDS + 3] = -2 * (stackExpectedClose[slot] + 2) - 1;
   }
-
   return { outputIndex, terminal, delimiterClose, count: syntaxCount };
 }
 
@@ -1249,11 +1122,7 @@ function materializeProgram(
     });
   }
 
-  const requiredTokenWords = lexed.tokenCount * TOKEN_WORDS;
-  let tokenRecords = lexed.records;
-  if (tokenRecords.length !== requiredTokenWords) {
-    tokenRecords = tokenRecords.slice(0, requiredTokenWords);
-  }
+  const tokenRecords = lexed.records.slice(0, lexed.tokenCount * TOKEN_WORDS);
 
   const nodeRecords = new Int32Array(nodeCount * NODE_WORDS);
   const edgeRecords = new Int32Array(edgeCount * EDGE_WORDS);

@@ -15,6 +15,14 @@ parallel work. It accepts nested islands beyond the terminal-only strict subset
 supported by the current Wasm cursor parser. `CpuFrontend` supplies the CPU
 implementation of this broader flat-IR surface.
 
+When tokenization or delimiter matching fails, `ingest()` reports up to 1,024
+lexical and delimiter diagnostics in source order. The CPU and GPU use the same
+record layout. Offsets count UTF-16 units. Delimiter token indexes include
+trivia and exclude unmatched code points. On the GPU these records come from the
+original readback. The resident header still describes the first failure. A raw
+GPU lexer capacity limits all output records, including errors. The CPU
+`maxTokens` option counts recognized tokens, including trivia.
+
 ## Using It
 
 The Linux examples select Vulkan with `DENO_WEBGPU_BACKEND=vulkan`. Omit this

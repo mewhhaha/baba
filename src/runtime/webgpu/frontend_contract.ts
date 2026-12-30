@@ -40,6 +40,50 @@ export interface GpuFrontendDiagnosticRecord {
   readonly parameter1: number;
 }
 
+// The device and CPU mark rejected tokens in their unused spec word.
+// Preserve the public token index, which excludes unmatched code points.
+export function tokenDiagnostics(
+  tokens: Int32Array,
+  source: string | Uint16Array,
+): GpuFrontendDiagnosticRecord[] {
+  const diagnostics: GpuFrontendDiagnosticRecord[] = [];
+  let skipped = 0;
+  for (let i = 0; i < tokens.length; i += GPU_FRONTEND_TOKEN_WORDS) {
+    const spec = tokens[i + 3];
+    if (spec >= 0) continue;
+    const start = tokens[i + 1];
+    const end = tokens[i + 2];
+    if (spec === -1) {
+      let unit: number;
+      if (typeof source === "string") unit = source.charCodeAt(start);
+      else unit = source[start];
+      diagnostics.push({
+        code: GPU_FRONTEND_DIAGNOSTIC_LEXICAL,
+        start,
+        end,
+        subjectId: start,
+        parameter0: unit,
+        parameter1: 0,
+      });
+      skipped++;
+    } else {
+      // Even magnitudes denote a closer. Odd ones denote a missing closer.
+      let actual = tokens[i];
+      if ((spec & 1) !== 0) actual = -1;
+      diagnostics.push({
+        code: GPU_FRONTEND_DIAGNOSTIC_DELIMITER,
+        start,
+        end,
+        subjectId: i / GPU_FRONTEND_TOKEN_WORDS - skipped,
+        parameter0: (-spec >>> 1) - 2,
+        parameter1: actual,
+      });
+    }
+    if (diagnostics.length === 1024) break;
+  }
+  return diagnostics;
+}
+
 /** Decoded GPU frontend section of a parser plan. */
 export interface GpuFrontendPlan {
   /** Section identifier. */

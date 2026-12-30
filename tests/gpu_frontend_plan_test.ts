@@ -398,6 +398,47 @@ function recursiveGroupPlan() {
   return { grammar, metadata, plan };
 }
 
+Deno.test("the frontend reports mixed token failures in source order", () => {
+  const cpu = CpuFrontend.create(recursiveGroupPlan().plan.content);
+  const result = cpu.ingest("😀(x) )(");
+  assert(!result.ok);
+  assertEquals(
+    result.diagnostics.map((d) => d.record.join()).join("|"),
+    "1,0,2,0,55357,0,0,0|2,6,7,4,-1,7,0,0|2,7,8,5,7,-1,0,0",
+  );
+  assertEquals(cpu.ingest(")".repeat(4096)).diagnostics.length, 1024);
+  assert(cpu.ingest("(x)").ok);
+});
+
+Deno.test("CPU frontend reuses failed lexer suffixes without losing later matches", () => {
+  for (const unit of ["a", "😁"]) {
+    const source =
+      `token LONG = /${unit}+b/ ; module = (LONG | "${unit}" | "c")* ;`;
+    const file = compile(source, { metadata: rootIslandMetadata() }).bundle
+      ?.files.find((f) => f.path === "wasm/parser.plan");
+    assert(file?.encoding === "binary");
+    const cpu = CpuFrontend.create(file.content);
+    const prefix = unit.repeat(16_384);
+    const result = cpu.ingest(prefix + "c" + prefix + "b");
+    assert(result.ok);
+    const tokens = result.program.tokens;
+    assertEquals(tokens.length, (16_384 + 2) * 4);
+    assertEquals(tokens[2], unit.length);
+    assertEquals(tokens.at(-3), prefix.length + 1);
+    assertEquals(tokens.at(-2), 2 * prefix.length + 2);
+    const original = tokens.slice();
+    const capped = cpu.ingest(prefix, { maxTokens: 7 });
+    assert(!capped.ok);
+    assertEquals(capped.diagnostics[0].record[4], 16_384);
+    assert(cpu.ingest("c").ok);
+    assert(tokens.every((word, i) => word === original[i]));
+    tokens.fill(-1);
+    const again = cpu.ingest(prefix + "c" + prefix + "b");
+    assert(again.ok);
+    assert(again.program.tokens.every((word, i) => word === original[i]));
+  }
+});
+
 Deno.test("island pipelines share compilation per device and retry a failed stage", async () => {
   const plan = decodeGpuFrontendPlan(recursiveGroupPlan().plan.content);
   const stages = new Set<string>();
@@ -648,8 +689,8 @@ async function compareIslandCases(
       }
     } else {
       assertEquals(
-        actual.diagnostics[0].record.join(","),
-        expected.diagnostics[0].record.join(","),
+        actual.diagnostics.map((d) => d.record.join()).join("|"),
+        expected.diagnostics.map((d) => d.record.join()).join("|"),
       );
     }
   }
@@ -1011,6 +1052,9 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
     const longValue = "y".repeat(300);
     const incomplete = `x(${"v".repeat(300)}) z`;
     await compareIslandCases(cpuGroups, gpuGroups, [
+      ["?(x) ?) (", false],
+      ["😀(x) )(", false],
+      [")".repeat(4096), false],
       ["(x)", true],
       ["(x)((x))", true],
       ["(x)".repeat(300), true],

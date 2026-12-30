@@ -352,18 +352,11 @@ export class WebGpuFrontend {
     } finally {
       this.#releaseSourceScratch(scratch);
     }
-    const rawDiagnostics: RawDiagnostic[] = [];
-    let gpuProgram: CompactFrontendProgram | null = null;
+    const rawDiagnostics = execution.diagnostics;
+    const gpuProgram = execution.program;
     const islandExecutionMs = execution.submitAndReadbackMs;
     const stagesMs = execution.stagesMs;
-    if (execution.diagnostic !== null) {
-      rawDiagnostics.push({
-        code: executionStatusDiagnostic(execution.status),
-        ...execution.diagnostic,
-      });
-    } else {
-      gpuProgram = execution.program;
-    }
+    if (rawDiagnostics.length > 0) assertExecutionStatus(execution.status);
     const afterLex = performance.now();
     const afterIslands = performance.now();
     let program: CompactFrontendProgram | null = null;
@@ -594,7 +587,7 @@ export function assertFrontendAllocationLimits(
   }
 }
 
-function executionStatusDiagnostic(status: number): number {
+function assertExecutionStatus(status: number): void {
   if (
     status === DIAGNOSTIC_LEXICAL ||
     status === DIAGNOSTIC_DELIMITER ||
@@ -605,7 +598,7 @@ function executionStatusDiagnostic(status: number): number {
     status === DIAGNOSTIC_HISTORY_CAPACITY ||
     status === DIAGNOSTIC_DEPTH_CAPACITY
   ) {
-    return status;
+    return;
   }
   throw new Error(`GPU island executor returned unknown status ${status}.`);
 }

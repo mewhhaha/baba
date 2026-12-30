@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Bound repeated CPU frontend lexer scans on long failed matches. Report the
+  first 1,024 lexical and delimiter errors in source order on both host
+  frontends. Fix GPU delimiter matching after an unmatched closer.
 - Run six WebGPU lexer dispatches. Share work across DFA transitions with the
   same destination and compute token counts alongside chunk exits. Per-stage
   timings now include counting in `pass_b_double` and `pass_c_entries`. The

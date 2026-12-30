@@ -15,8 +15,10 @@ import {
   GPU_FRONTEND_NODE_WORDS as NODE_WORDS,
   GPU_FRONTEND_STATUS_SUCCESS as STATUS_SUCCESS,
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
+  type GpuFrontendDiagnosticRecord,
   type GpuFrontendPlan,
   MAX_PARALLEL_CHUNK_STATES,
+  tokenDiagnostics,
 } from "./frontend_contract.ts";
 import { GPU_LEX_STAGE_LABELS, type WebGpuLexer } from "./lexer.ts";
 
@@ -68,13 +70,7 @@ const ERROR_SENTINEL = new Uint32Array([0xffffffff]);
 export interface GpuIslandExecution {
   readonly status: number;
   readonly program: CompactFrontendProgram | null;
-  readonly diagnostic: {
-    readonly start: number;
-    readonly end: number;
-    readonly subjectId: number;
-    readonly parameter0: number;
-    readonly parameter1: number;
-  } | null;
+  readonly diagnostics: GpuFrontendDiagnosticRecord[];
   readonly submitAndReadbackMs: number;
   readonly stagesMs: Readonly<Record<string, number>> | null;
 }
@@ -723,10 +719,12 @@ export class GpuIslandExecutor {
       if (execution.status !== STATUS_HISTORY_CAPACITY) return execution;
       // The first pass counted every superseded match even after the output
       // workspace filled. A single retry can reserve exactly that many records.
-      if (!execution.diagnostic || execution.diagnostic.parameter0 <= 0) {
+      if (
+        !execution.diagnostics[0] || execution.diagnostics[0].parameter0 <= 0
+      ) {
         throw new Error("Missing GPU frontend match history size.");
       }
-      historyCapacity = execution.diagnostic.parameter0;
+      historyCapacity = execution.diagnostics[0].parameter0;
       retryMs = execution.submitAndReadbackMs;
     }
   }
@@ -1263,6 +1261,7 @@ export class GpuIslandExecutor {
           );
         }
         return decodeExecution(
+          sourceUnits,
           stagingBuffer,
           timestampBytes,
           layout,
@@ -1774,6 +1773,7 @@ function packPlan(plan: GpuFrontendPlan) {
 }
 
 function decodeExecution(
+  sourceUnits: Uint16Array,
   stagingBuffer: GPUBuffer,
   timestampBytes: number,
   layout: ExecutionLayout,
@@ -1789,16 +1789,36 @@ function decodeExecution(
   const nodeCount = header[2];
   const edgeCount = header[3];
   if (status !== STATUS_SUCCESS) {
-    return {
-      status,
-      program: null,
-      diagnostic: {
+    let diagnostics: GpuFrontendDiagnosticRecord[];
+    if (status === STATUS_LEXICAL || status === STATUS_DELIMITER) {
+      if (tokenCount === 0 || tokenCount > layout.tokenCapacity) {
+        throw new Error("Invalid GPU token count for structural diagnostics.");
+      }
+      // Inspect the existing mapped range before unmap. No second submission.
+      const tokens = new Int32Array(stagingBuffer.getMappedRange(
+        timestampBytes + layout.tokenOffset * 4,
+        tokenCount * TOKEN_WORDS * 4,
+      ));
+      diagnostics = tokenDiagnostics(tokens, sourceUnits);
+      if (diagnostics[0]?.code !== status) {
+        throw new Error(
+          "GPU token diagnostics disagree with the result header.",
+        );
+      }
+    } else {
+      diagnostics = [{
+        code: status,
         start: header[4],
         end: header[5],
         subjectId: header[6],
         parameter0: header[7] | 0,
         parameter1: header[8] | 0,
-      },
+      }];
+    }
+    return {
+      status,
+      program: null,
+      diagnostics,
       submitAndReadbackMs,
       stagesMs,
     };
@@ -1844,7 +1864,7 @@ function decodeExecution(
       symbols: new Int32Array(0),
       types: new Int32Array([0]),
     },
-    diagnostic: null,
+    diagnostics: [],
     submitAndReadbackMs,
     stagesMs,
   };
@@ -2085,7 +2105,9 @@ fn structure_tree_leaves(
   }
   var depth_after = 0xffffffffu;
   if (index < arena[1u]) {
-    depth_after = scan_scratch[dispatch_params.input_offset + index];
+    // Excess closers make the prefix depth negative. Bias both sides of
+    // the range minimum so -1 sorts below zero and never equals the sentinel.
+    depth_after = scan_scratch[dispatch_params.input_offset + index] ^ 0x80000000u;
     if (arena[arena[18u] + index] != 0xffffffffu) {
       depth_after += 1u;
     } else if (arena[arena[19u] + index] == 1u) {
@@ -2161,6 +2183,14 @@ fn structure_range_min(begin: u32, end: u32) -> u32 {
   return result;
 }
 
+// A failed token's spec is no longer needed. Keep the expected terminal
+// and the missing-closer bit for host diagnostics, plus the first failure
+// in the resident header. Each delimiter has exactly one reporting lane.
+fn delimiter_error(index: u32, expected: u32, unclosed: u32) {
+  arena[arena[13u] + index * TOKEN_WORDS + 3u] = 0u - ((expected + 2u) * 2u + unclosed);
+  atomicMin(&candidates[0u], index * 4u + 3u);
+}
+
 @compute @workgroup_size(256)
 fn match_delimiters(@builtin(global_invocation_id) invocation: vec3<u32>) {
   let open_index = linear_invocation_index(invocation);
@@ -2171,9 +2201,9 @@ fn match_delimiters(@builtin(global_invocation_id) invocation: vec3<u32>) {
   if (expected_close == 0xffffffffu) {
     return;
   }
-  let depth = scan_scratch[dispatch_params.input_offset + open_index];
+  let depth = scan_scratch[dispatch_params.input_offset + open_index] ^ 0x80000000u;
   if (structure_range_min(open_index + 1u, arena[1u]) > depth) {
-    atomicMin(&candidates[0u], open_index * 4u + 3u);
+    delimiter_error(open_index, expected_close, 1u);
     return;
   }
   var low = open_index + 1u;
@@ -2194,7 +2224,7 @@ fn match_delimiters(@builtin(global_invocation_id) invocation: vec3<u32>) {
   arena[arena[17u] + close_index] = open_index;
   let actual_close = terminal(close_index);
   if (actual_close < 0i || u32(actual_close) != expected_close) {
-    atomicMin(&candidates[0u], close_index * 4u + 3u);
+    delimiter_error(close_index, expected_close, 0u);
   }
 }
 
@@ -2210,7 +2240,7 @@ fn validate_delimiters(
     arena[arena[19u] + token_index] == 1u &&
     arena[arena[17u] + token_index] == 0xffffffffu
   ) {
-    atomicMin(&candidates[0u], token_index * 4u + 3u);
+    delimiter_error(token_index, 0xffffffffu, 0u);
   }
 }
 
