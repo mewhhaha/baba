@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Resume interrupted upgrades when a tracked output already has the requested
+  contents. Continue to protect untracked files and other local changes.
 - Resolve long Pratt atom chains and nested Tree-sitter query entries without
   exhausting the host stack. Reject highlight ignore selectors that specify both
   a node and a literal.

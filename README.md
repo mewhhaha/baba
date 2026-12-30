@@ -222,11 +222,12 @@ Generated `mod.ts` exports:
 Each `createParser()` call owns its own `WebAssembly.Instance`, memory, parser
 state, source buffers, and disposal lifecycle.
 
-`createParser()` does not load defaults: both the plan and exactly one Wasm
-module source are required. Parser plans use runtime metadata version 6;
-regenerate plans produced by earlier Baba versions. Baba emits and accepts only
-the current parser-plan contract; it does not migrate older plans. Breaking
-changes for each release are listed in [CHANGELOG.md](CHANGELOG.md).
+`createParser()` requires the plan and exactly one Wasm module source. Parser
+plans use runtime metadata version 6 in compact container version 2. When
+upgrading Baba, regenerate with the project’s updated CLI and deploy the
+complete output with the matching loader. See
+[recovery after an interrupted build](docs/diagnostics.md#recovering-an-interrupted-build)
+and [breaking changes](CHANGELOG.md).
 
 Parser instances expose a Wasm-first runtime surface:
 

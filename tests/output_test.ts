@@ -59,6 +59,47 @@ Deno.test("applyBundle preserves unchanged files and only cleans absent paths", 
   }
 });
 
+Deno.test("applyBundle resumes only exact replacements of owned files", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const plan = Uint8Array.of(0, 255);
+    const next = testBundle([["plan", plan], ["mod.ts", "new"]]);
+    await applyBundle(
+      testBundle([
+        ["plan", Uint8Array.of(1)],
+        ["mod.ts", "old"],
+        ["stale", "old"],
+      ]),
+      { root },
+    );
+    await Deno.writeTextFile(`${root}/user`, "mine");
+    await assertRejected(root, testBundle([["user", "mine"]]));
+
+    // The binary was installed before the manifest could be replaced.
+    await Deno.writeFile(`${root}/plan`, plan);
+    await Deno.remove(`${root}/mod.ts`);
+    await assertRejected(root, testBundle([]));
+    await assertRejected(root, testBundle([["plan", Uint8Array.of(2)]]));
+    const stamp = new Date("2000-01-01T00:00:00Z");
+    await Deno.utime(`${root}/plan`, stamp, stamp);
+    await applyBundle(next, { root });
+    await applyBundle(next, { root });
+    assertEquals(
+      (await Deno.stat(`${root}/plan`)).mtime?.getTime(),
+      stamp.getTime(),
+    );
+    assertEquals(await Deno.readTextFile(`${root}/mod.ts`), "new");
+    assertEquals(await Deno.readTextFile(`${root}/user`), "mine");
+    const names = () =>
+      Array.from(Deno.readDirSync(root), (e) => e.name).sort().join();
+    assertEquals(names(), ".baba-manifest.json,mod.ts,plan,user");
+    await applyBundle(testBundle([]), { root });
+    assertEquals(names(), ".baba-manifest.json,user");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("applyBundle checks all ownership before changing any output", async () => {
   const root = await Deno.makeTempDir();
   try {

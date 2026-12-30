@@ -29,11 +29,18 @@ identifier for `--name`. `TREE_SITTER_RESERVED_SYMBOL` reports a declaration
 that would overwrite the generated `source_file` root. An alias using the
 reserved name produces `METADATA_ALIAS_CONFLICT`.
 
-Each output directory has a single ownership manifest. On `OUTPUT_BUSY`, wait
-for the other generator to finish and retry. If an interrupted run left an empty
-`.baba-lock` directory, remove it only after confirming that no writer is
-active. On `OUTPUT_REFUSED`, inspect the file for local edits and move any work
-you want to keep outside the output directory before regenerating.
+### Recovering an interrupted build
+
+Baba replaces files individually and updates `.baba-manifest.json` last. Deploy
+only after generation succeeds. On `OUTPUT_BUSY`, wait for the other writer to
+finish. If an interrupted run left an empty `.baba-lock` directory, remove it
+only after confirming that no writer is active. Inspect any leftover
+`.baba-*.tmp` files separately.
+
+Retry with the same Baba version and inputs. A tracked file can match the last
+manifest or the exact bytes being generated. Removal still requires the recorded
+hash. Files absent from the manifest stay protected, even if identical. On
+`OUTPUT_REFUSED`, preserve local edits and regenerate into an empty directory.
 
 ## Runtime Diagnostics
 

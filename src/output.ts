@@ -47,11 +47,11 @@ export async function applyBundle(
 
   for (const file of files) {
     removals.delete(file.path);
-    const current = await ownedHash(file.path, "overwrite");
     let bytes: Uint8Array<ArrayBuffer>;
     if (file.encoding === "binary") bytes = new Uint8Array(file.content);
     else bytes = encoder.encode(file.content);
     const hash = await hashBytes(bytes);
+    const current = await ownedHash(file.path, "overwrite", hash);
     next.files[file.path] = {
       hash,
       ownership: "generated",
@@ -127,6 +127,7 @@ export async function applyBundle(
   async function ownedHash(
     path: string,
     action: "overwrite" | "remove",
+    replacement?: string,
   ): Promise<string | undefined> {
     let dir = root;
     try {
@@ -139,11 +140,15 @@ export async function applyBundle(
       const file = `${root}/${path}`;
       const entry = previous.files[path];
       if (
-        !(await Deno.lstat(file)).isFile ||
-        entry?.ownership !== "generated" ||
-        entry.hash !== await hashBytes(await Deno.readFile(file))
-      ) refuse(action, path);
-      return entry.hash;
+        !(await Deno.lstat(file)).isFile || entry?.ownership !== "generated"
+      ) {
+        refuse(action, path);
+      }
+      // An interrupted commit may have installed these exact bytes before
+      // replacing the manifest. Cleanup still requires the recorded hash.
+      const hash = await hashBytes(await Deno.readFile(file));
+      if (hash !== entry.hash && hash !== replacement) refuse(action, path);
+      return hash;
     } catch (error) {
       if (error instanceof Deno.errors.NotFound) return;
       throw error;
