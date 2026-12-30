@@ -184,8 +184,16 @@ root-level `hidden_path` emits that rule through Tree-sitter's `inline` list.
 
 Grammar `skip` declarations are emitted as Tree-sitter extras automatically. The
 root-level `extras` array adds regex or rule extras beyond those declarations.
-`word`, `supertypes`, `conflicts`, `inline`, and `rules` are validated against
-the analyzed grammar before `grammar.js` is emitted.
+Tree-sitter includes the `word` token, named extras and their dependencies even
+when the grammar root never refers to them. For example, declare
+`token comment = /#[^\n]*/ ;` and set
+`"extras": [{"kind": "rule", "name": "comment"}]` to allow line comments. These
+settings leave the Wasm lexer unchanged. A named extra must be able to consume
+input and cannot be the grammar root.
+
+`supertypes`, `conflicts`, `inline` and `rules` must name parser rules reachable
+from the grammar root or a named extra. An unused declaration produces
+`METADATA_UNREACHABLE_RULE` with the path of the setting.
 
 Generated highlights follow aliases and inline rules to the nodes visible in the
 parse tree. A literal selector on a rule renamed at multiple use sites matches

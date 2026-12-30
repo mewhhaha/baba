@@ -1,3 +1,4 @@
+import type { BabaMetadata } from "../src/mod.ts";
 import {
   assert,
   assertEquals,
@@ -232,4 +233,99 @@ Deno.test("Tree-sitter contextual guards check interleaved ranges and inclusive 
     overlap.diagnostics[0].code,
     "TREE_SITTER_UNSUPPORTED_CONTEXTUAL_GUARD",
   );
+});
+
+Deno.test("Tree-sitter includes metadata-only word, extras and their dependencies", () => {
+  const source = String.raw`
+    skip gap = /[ ]+/ ;
+    token identifier = /[a-z]+/ ;
+    token doc_comment = /#[^\n]*/ ;
+    token BODY = /[^*]+/ ;
+    contextual annotation = /![a-z]+(?=;)/ ;
+    module = "let" ";" "end" ;
+    block_comment = "/*" empty body "*/" ;
+    body = BODY ;
+    empty = "" ;
+  `;
+  const metadata: BabaMetadata = {
+    word: "identifier",
+    extras: ["doc_comment", "block_comment", "annotation", "gap"].map(
+      (name) => ({ kind: "rule", name }),
+    ),
+  };
+  const result = compile(source, {
+    targets: ["wasm", "tree-sitter"],
+    metadata,
+  });
+  assert(result.bundle, JSON.stringify(result.diagnostics));
+  const files = new Map(
+    result.bundle.files.map((file) => [file.path, file.content]),
+  );
+  const grammar = files.get("grammar.js");
+  const highlights = files.get("queries/generated-highlights.scm");
+  assert(typeof grammar === "string" && typeof highlights === "string");
+  assertIncludes(grammar, "gap: $ => /[ ]+/");
+  assertIncludes(grammar, "identifier: $ => token(/[a-z]+/)");
+  assertIncludes(grammar, String.raw`doc_comment: $ => token(/#[^\n]*/)`);
+  assertIncludes(grammar, 'block_comment: $ => seq("/*", $.body, "*/")');
+  assertIncludes(grammar, "body: $ => $.BODY");
+  assertIncludes(grammar, "BODY: $ => token(/[^*]+/)");
+  assertIncludes(highlights, "(block_comment) @comment");
+  assertIncludes(highlights, "(doc_comment) @comment");
+  assert(files.has("src/scanner.c"));
+  for (const targets of [["wasm"], ["tree-sitter"]] as const) {
+    const single = compile(source, { metadata, targets });
+    const query = single.bundle?.files.find((file) =>
+      file.path === "queries/generated-highlights.scm"
+    );
+    assertEquals(query?.content, highlights);
+  }
+  const wasm = compile(source).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(wasm);
+  assertEquals(
+    JSON.stringify(files.get(wasm.path)),
+    JSON.stringify(wasm.content),
+  );
+});
+
+Deno.test("Tree-sitter diagnoses invalid metadata-only references at their paths", () => {
+  const source = 'module = "x" ; empty = "" ; cycle = cycle ; spare = "s" ;';
+  const targets = ["tree-sitter"] as const;
+  const [word] = validateGrammar(source, {
+    targets,
+    metadata: { word: "missing" },
+  });
+  assertEquals(word.code, "METADATA_UNKNOWN_REFERENCE");
+  assertEquals(word.path, "metadata.word");
+  for (
+    const [metadata, path] of [
+      [{ supertypes: ["spare"] }, "metadata.supertypes[0]"],
+      [{ inline: ["spare"] }, "metadata.inline[0]"],
+      [{ conflicts: [["module", "spare"]] }, "metadata.conflicts[0][1]"],
+      [{ rules: { spare: {} } }, "metadata.rules.spare"],
+    ] satisfies [BabaMetadata, string][]
+  ) {
+    const [diagnostic] = validateGrammar(source, { targets, metadata });
+    assertEquals(diagnostic.code, "METADATA_UNREACHABLE_RULE");
+    assertEquals(diagnostic.path, path);
+  }
+  for (
+    const [name, code] of [
+      ["missing", "METADATA_UNKNOWN_REFERENCE"],
+      ["module", "METADATA_INVALID_EXTRA"],
+      ["empty", "METADATA_INVALID_EXTRA"],
+      ["cycle", "NONPRODUCTIVE_RULE"],
+    ]
+  ) {
+    const [diagnostic] = validateGrammar(source, {
+      targets,
+      metadata: {
+        extras: [{ kind: "regex", value: " +" }, { kind: "rule", name }],
+      },
+    });
+    assertEquals(diagnostic.code, code);
+    assertEquals(diagnostic.path, "metadata.extras[1].name");
+  }
 });

@@ -24,6 +24,7 @@ export function analyzeRuntimeRules(
   const emptyOnlyRules = new Set<RuleId>();
   const facts = {
     nullableRules,
+    productiveRules,
     emptyOnlyRules,
     productiveIterations,
     nullableIterations,
@@ -35,10 +36,8 @@ export function analyzeRuntimeRules(
     canExpressionDeriveNonempty,
   );
   for (const rule of rules) {
-    if (!reachableRules.has(rule.id)) {
-      continue;
-    }
     if (!productiveRules.has(rule.id)) {
+      if (!reachableRules.has(rule.id)) continue;
       let code = "NONPRODUCTIVE_RULE";
       let message = `Rule '${rule.name}' cannot derive any sentence.`;
       if (rule.id === rootRule) {
@@ -55,6 +54,7 @@ export function analyzeRuntimeRules(
     }
     if (!nonemptyRules.has(rule.id)) {
       emptyOnlyRules.add(rule.id);
+      if (!reachableRules.has(rule.id)) continue;
       let message = `Rule '${rule.name}' can only derive empty text.`;
       if (rule.id === rootRule) {
         message = `Root rule '${rule.name}' can only derive empty text.`;
@@ -67,12 +67,11 @@ export function analyzeRuntimeRules(
       });
     }
   }
-  diagnostics.push(
-    ...collectNullableRecursiveCycleDiagnostics(
-      rules,
-      reachableRules,
-      nullableRules,
-    ),
+  collectNullableRecursiveCycleDiagnostics(
+    rules,
+    reachableRules,
+    nullableRules,
+    diagnostics,
   );
   return facts;
 }
@@ -222,9 +221,9 @@ function collectNullableRecursiveCycleDiagnostics(
   rules: readonly AnalyzedRule[],
   reachableRules: ReadonlySet<RuleId>,
   nullableRules: ReadonlySet<RuleId>,
-): readonly Diagnostic[] {
-  if (nullableRules.size === 0) return [];
-  const diagnostics: Diagnostic[] = [];
+  diagnostics: Diagnostic[],
+): void {
+  if (nullableRules.size === 0) return;
   for (
     const component of ruleComponents(rules, reachableRules, nullableRules)
   ) {
@@ -244,7 +243,6 @@ function collectNullableRecursiveCycleDiagnostics(
       })),
     });
   }
-  return diagnostics;
 }
 
 /**

@@ -19,7 +19,10 @@ import {
   type RuntimeLexerCache,
   runtimeRegexLimits,
 } from "./targets/runtime/plan.ts";
-import { emitTreeSitterTarget } from "./targets/tree_sitter_grammar.ts";
+import {
+  emitTreeSitterTarget,
+  resolveTreeSitterEntries,
+} from "./targets/tree_sitter_grammar.ts";
 import { emitTreeSitterQueryFiles } from "./targets/tree_sitter_queries.ts";
 
 export { applyBundle } from "./output.ts";
@@ -190,14 +193,21 @@ function planTargets(
         files.push(...emitWasmTarget(plan));
       }
     }
-    if (targets.includes("tree-sitter")) {
+    let editor = analyzed;
+    const tree = targets.includes("tree-sitter");
+    if (
+      tree || metadata.word !== undefined ||
+      metadata.extras?.some((extra) => extra.kind === "rule")
+    ) {
       errorCode = "TREE_SITTER_TARGET_ERROR";
-      files.push(...emitTreeSitterTarget(analyzed, metadata, limits));
+      const entries = resolveTreeSitterEntries(analyzed, metadata);
+      editor = entries.analyzed;
+      if (tree) files.push(...emitTreeSitterTarget(entries, metadata, limits));
     }
     // Only a custom Wasm directory can intersect the fixed target paths.
     if (!emit && wasm.directory === undefined) return;
     errorCode = "GENERATION_ERROR";
-    files.push(...emitTreeSitterQueryFiles(analyzed, metadata));
+    files.push(...emitTreeSitterQueryFiles(editor, metadata));
     if (wasm.directory !== undefined) {
       diagnostics.push(...collectBundlePathDiagnostics(files));
     }

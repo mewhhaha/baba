@@ -13,9 +13,13 @@ import type {
   AnalyzedRule,
   AnalyzedToken,
   RuleId,
+  TokenId,
 } from "../compiler/ir.ts";
 import type { RegexCompilerLimits } from "../compiler/regex/limits.ts";
-import { isExpressionNullable } from "../compiler/analyzed_grammar.ts";
+import {
+  isExpressionNullable,
+  visitAnalyzedExpression,
+} from "../compiler/analyzed_grammar.ts";
 import { BabaError } from "../errors.ts";
 import { emitTreeSitterExternalScanner } from "./tree_sitter_scanner.ts";
 
@@ -37,11 +41,30 @@ interface RenderContext {
   readonly rendered: Map<string, string>;
 }
 
+export function resolveTreeSitterEntries(
+  source: AnalyzedGrammar,
+  metadata: BabaMetadata,
+) {
+  const parserRules = new Map<string, AnalyzedRule>();
+  for (const rule of source.rules) parserRules.set(rule.name, rule);
+  const tokenRules = new Map<string, AnalyzedToken>();
+  for (const token of source.tokens) tokenRules.set(token.name, token);
+  const analyzed = treeSitterReachability(
+    source,
+    metadata,
+    parserRules,
+    tokenRules,
+  );
+  return { analyzed, parserRules, tokenRules };
+}
+
 export function emitTreeSitterTarget(
-  analyzed: AnalyzedGrammar,
+  entries: ReturnType<typeof resolveTreeSitterEntries>,
   metadata: BabaMetadata,
   regexLimits: RegexCompilerLimits,
 ): GeneratedFile[] {
+  const { analyzed } = entries;
+  const context = validateTreeSitterMetadata(entries, metadata);
   const externalScanner = emitTreeSitterExternalScanner(
     analyzed,
     regexLimits,
@@ -51,6 +74,7 @@ export function emitTreeSitterTarget(
     content: renderTreeSitterGrammar(
       analyzed,
       metadata,
+      context,
       new Set(externalScanner?.tokenNames),
     ),
     kind: "source",
@@ -65,6 +89,7 @@ export function emitTreeSitterTarget(
 function renderTreeSitterGrammar(
   analyzed: AnalyzedGrammar,
   metadata: BabaMetadata,
+  context: RenderContext,
   externalTokenNames: ReadonlySet<string>,
 ): string {
   const rootRule = analyzed.rules[analyzed.rootRule];
@@ -95,7 +120,6 @@ function renderTreeSitterGrammar(
     }
   }
 
-  const context = validateTreeSitterMetadata(analyzed, metadata);
   if (analyzed.emptyOnlyRules.has(rootRule.id)) {
     throw new BabaError({
       code: "TREE_SITTER_EMPTY_ONLY_ROOT",
@@ -615,14 +639,97 @@ function formatRuleKey(name: string): string {
   return JSON.stringify(name);
 }
 
-function validateTreeSitterMetadata(
+function treeSitterReachability(
   analyzed: AnalyzedGrammar,
   metadata: BabaMetadata,
+  parserRules: ReadonlyMap<string, AnalyzedRule>,
+  tokenRules: ReadonlyMap<string, AnalyzedToken>,
+): AnalyzedGrammar {
+  const { extras: namedExtras = [] } = metadata;
+  if (!namedExtras.length && metadata.word === undefined) return analyzed;
+  // Named extras and the word token are entry points only in this target.
+  // Keep the scanner, rules and queries on the same set of declarations.
+  const pending = new Map<RuleId, string>();
+  const tokens = new Set<TokenId>();
+  if (metadata.word !== undefined) {
+    const word = tokenRules.get(metadata.word);
+    if (!word) {
+      treeSitterMetadataError(
+        "METADATA_UNKNOWN_REFERENCE",
+        `Unknown Tree-sitter word token '${metadata.word}'.`,
+        "metadata.word",
+      );
+    }
+    if (!analyzed.reachableTokens.has(word.id)) tokens.add(word.id);
+  }
+  for (const [index, extra] of namedExtras.entries()) {
+    if (extra.kind !== "rule") continue;
+    const token = tokenRules.get(extra.name);
+    if (token) {
+      if (token.kind !== "skip" && !analyzed.reachableTokens.has(token.id)) {
+        tokens.add(token.id);
+      }
+      continue;
+    }
+    const rule = parserRules.get(extra.name);
+    const path = `metadata.extras[${index}].name`;
+    if (!rule) {
+      treeSitterMetadataError(
+        "METADATA_UNKNOWN_REFERENCE",
+        `Unknown Tree-sitter extra rule '${extra.name}'.`,
+        path,
+      );
+    }
+    if (rule.id === analyzed.rootRule || analyzed.emptyOnlyRules.has(rule.id)) {
+      treeSitterMetadataError(
+        "METADATA_INVALID_EXTRA",
+        `Tree-sitter extra '${rule.name}' must consume input and cannot be the root rule.`,
+        path,
+      );
+    }
+    if (!analyzed.reachableRules.has(rule.id)) pending.set(rule.id, path);
+  }
+  if (!pending.size && !tokens.size) return analyzed;
+  const reachableTokens = new Set(analyzed.reachableTokens);
+  for (const id of tokens) reachableTokens.add(id);
+  if (!pending.size) return { ...analyzed, reachableTokens };
+
+  const reachableRules = new Set(analyzed.reachableRules);
+  const reachableLiterals = new Set(analyzed.reachableLiterals);
+  for (const [id, path] of pending) {
+    const rule = analyzed.rules[id];
+    if (!analyzed.productiveRules.has(id)) {
+      treeSitterMetadataError(
+        "NONPRODUCTIVE_RULE",
+        `Tree-sitter extra references rule '${rule.name}' that cannot derive any sentence.`,
+        path,
+      );
+    }
+    reachableRules.add(id);
+    visitAnalyzedExpression(rule.expression, (node) => {
+      if (node.kind === "literal") reachableLiterals.add(node.literalId);
+      if (node.kind !== "ref") return;
+      const ref = node.reference;
+      if (ref.kind === "token") reachableTokens.add(ref.tokenId);
+      if (ref.kind === "rule" && !reachableRules.has(ref.ruleId)) {
+        pending.set(ref.ruleId, path);
+      }
+    });
+  }
+  return {
+    ...analyzed,
+    reachableRules,
+    reachableTokens,
+    reachableLiterals,
+  };
+}
+
+function validateTreeSitterMetadata(
+  { analyzed, parserRules, tokenRules }: ReturnType<
+    typeof resolveTreeSitterEntries
+  >,
+  metadata: BabaMetadata,
 ): RenderContext {
-  const parserRules = new Map<string, AnalyzedRule>();
-  for (const rule of analyzed.rules) parserRules.set(rule.name, rule);
-  const tokenRules = new Set<string>();
-  for (const token of analyzed.tokens) tokenRules.add(token.name);
   const normalizedRules = new Map<string, NormalizedRuleMetadata>();
   const context: RenderContext = {
     nullableRules: analyzed.nullableRules,
@@ -633,62 +740,50 @@ function validateTreeSitterMetadata(
     expanded: 0,
     rendered: new Map(),
   };
-  if (metadata.word !== undefined && !tokenRules.has(metadata.word)) {
-    treeSitterMetadataError(
-      "METADATA_UNKNOWN_REFERENCE",
-      `Unknown Tree-sitter word token '${metadata.word}'.`,
-      "metadata.word",
-    );
+  function requireRule(name: string, kind: string, path: string): AnalyzedRule {
+    const rule = parserRules.get(name);
+    if (!rule) {
+      let code = "METADATA_UNKNOWN_REFERENCE";
+      if (kind === "metadata") code = "METADATA_UNKNOWN_RULE";
+      treeSitterMetadataError(
+        code,
+        `Unknown Tree-sitter ${kind} rule '${name}'.`,
+        path,
+      );
+    }
+    if (!analyzed.reachableRules.has(rule.id)) {
+      treeSitterMetadataError(
+        "METADATA_UNREACHABLE_RULE",
+        `Tree-sitter ${kind} rule '${name}' is unreachable from '${
+          analyzed.rules[analyzed.rootRule].name
+        }'.`,
+        path,
+      );
+    }
+    return rule;
   }
-  validateRuleList(metadata.supertypes, parserRules, "supertypes");
-  validateRuleList(metadata.inline, parserRules, "inline");
-  if (metadata.conflicts !== undefined) {
-    for (const [conflictIndex, conflict] of metadata.conflicts.entries()) {
-      for (const [ruleIndex, rule] of conflict.entries()) {
-        if (!parserRules.has(rule)) {
-          treeSitterMetadataError(
-            "METADATA_UNKNOWN_REFERENCE",
-            `Unknown Tree-sitter conflict rule '${rule}'.`,
-            `metadata.conflicts[${conflictIndex}][${ruleIndex}]`,
-          );
-        }
-      }
+  for (const key of ["supertypes", "inline"] as const) {
+    const rules = metadata[key];
+    if (rules === undefined) continue;
+    for (const [index, name] of rules.entries()) {
+      requireRule(name, key, `metadata.${key}[${index}]`);
     }
   }
-  if (metadata.extras !== undefined) {
-    for (const [index, extra] of metadata.extras.entries()) {
-      if (
-        extra.kind === "rule" && !parserRules.has(extra.name) &&
-        !tokenRules.has(extra.name)
-      ) {
-        treeSitterMetadataError(
-          "METADATA_UNKNOWN_REFERENCE",
-          `Unknown Tree-sitter extra rule '${extra.name}'.`,
-          `metadata.extras[${index}].name`,
-        );
+  if (metadata.conflicts !== undefined) {
+    for (const [i, conflict] of metadata.conflicts.entries()) {
+      for (const [j, name] of conflict.entries()) {
+        requireRule(name, "conflict", `metadata.conflicts[${i}][${j}]`);
       }
     }
   }
   if (metadata.rules === undefined) return context;
   const aliasNodes = new Set<string>();
   for (const [ruleName, ruleMetadata] of Object.entries(metadata.rules)) {
-    const rule = parserRules.get(ruleName);
-    if (rule === undefined) {
-      treeSitterMetadataError(
-        "METADATA_UNKNOWN_RULE",
-        `Unknown Tree-sitter metadata rule '${ruleName}'.`,
-        `metadata.rules.${ruleName}`,
-      );
-    }
-    if (!analyzed.reachableRules.has(rule.id)) {
-      treeSitterMetadataError(
-        "METADATA_UNREACHABLE_RULE",
-        `Tree-sitter metadata rule '${ruleName}' is unreachable from '${
-          analyzed.rules[analyzed.rootRule].name
-        }'.`,
-        `metadata.rules.${ruleName}`,
-      );
-    }
+    const rule = requireRule(
+      ruleName,
+      "metadata",
+      `metadata.rules.${ruleName}`,
+    );
     const { paths = {} } = ruleMetadata;
     if (paths[""]?.hidden_path === true) context.inlineRules.add(ruleName);
     const entries = Object.entries(paths);
@@ -723,25 +818,6 @@ function validateTreeSitterMetadata(
     }
   }
   return context;
-}
-
-function validateRuleList(
-  rules: readonly string[] | undefined,
-  knownRules: ReadonlyMap<string, AnalyzedRule>,
-  metadataName: string,
-): void {
-  if (rules === undefined) {
-    return;
-  }
-  for (const [index, rule] of rules.entries()) {
-    if (!knownRules.has(rule)) {
-      treeSitterMetadataError(
-        "METADATA_UNKNOWN_REFERENCE",
-        `Unknown Tree-sitter ${metadataName} rule '${rule}'.`,
-        `metadata.${metadataName}[${index}]`,
-      );
-    }
-  }
 }
 
 function validateRuleMetadata(
