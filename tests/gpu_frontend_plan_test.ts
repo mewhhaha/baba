@@ -61,19 +61,23 @@ const METADATA = parseMetadata(JSON.stringify({
   },
 }));
 
-Deno.test("island locators propagate lexical starts through recursive groups", () => {
-  const metadata = parseMetadata(JSON.stringify({
+function rootIslandMetadata(...rules: string[]) {
+  return parseMetadata(JSON.stringify({
     version: 2,
     gpuFrontend: {
       version: 3,
       root: "module",
-      islands: ["module", "left", "right"].map((rule) => ({
+      islands: ["module", ...rules].map((rule) => ({
         rule,
         boundary: { kind: "root" },
       })),
       semantics: { rules: {} },
     },
   }));
+}
+
+Deno.test("island locators propagate lexical starts through recursive groups", () => {
+  const metadata = rootIslandMetadata("left", "right");
   for (const [suffix, expected] of [[' | "b"', "2,4"], ["", "2"]]) {
     const source =
       `module = left* ; left = right "?" | "a" ; right = left "!"${suffix} ;`;
@@ -98,17 +102,7 @@ Deno.test("island locators propagate lexical starts through recursive groups", (
 });
 
 Deno.test("island output bounds include wrappers and their incoming edges", () => {
-  const metadata = parseMetadata(JSON.stringify({
-    gpuFrontend: {
-      version: 3,
-      root: "module",
-      islands: ["module", "first", "leaf"].map((rule) => ({
-        rule,
-        boundary: { kind: "root" },
-      })),
-      semantics: { rules: {} },
-    },
-  }));
+  const metadata = rootIslandMetadata("first", "leaf");
   const source = 'module = first* ; first = leaf ; leaf = "x" ;';
   const file = compile(source, { metadata }).bundle?.files.find((file) =>
     file.path === "wasm/parser.plan"
@@ -149,6 +143,46 @@ Deno.test("island output bounds include wrappers and their incoming edges", () =
   };
   const pair = 'module = first ; first = leaf ; leaf = "(" leaf? ")" ;';
   assertEquals(validateGrammar(pair, { metadata }).length, 0);
+});
+
+Deno.test("GPU frontend long regions must match terminal-only islands within the chunk limit", () => {
+  const grammar = `
+    module = short | long ;
+    short = "a" "a" "a" "a" "a" "a"+ ;
+    long = "b" "b" "b" "b" "b" "b" "b"+ ;
+  `;
+  const metadata = rootIslandMetadata("short", "long");
+  const file = compile(grammar, { metadata }).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(file?.encoding === "binary");
+  const { islands, execution } = decodeGpuFrontendPlan(file.content);
+  assertEquals(islands.map((island) => island.states.length).join(), "3,7,8");
+  assertEquals(execution.longRegions.length, 1);
+  const [valid] = execution.longRegions;
+  assertEquals(valid.island, 1);
+  const decoded = decodeCombinedWasmParserPlan(file.content);
+  const core = file.content.subarray(0, decoded.coreByteLength);
+  const compact = decoded.compactRuntimePlan as {
+    g: { execution: { longRegions: unknown[] } };
+  };
+  for (
+    const regions of [
+      [null],
+      [valid, valid],
+      [{ island: 0, stateCount: 3 }],
+      [{ island: 1, stateCount: 6 }],
+      [{ island: 2, stateCount: 8 }],
+      [{ island: 3, stateCount: 1 }],
+    ]
+  ) {
+    compact.g.execution.longRegions = regions;
+    const invalid = encodeCombinedWasmParserPlan(core, compact);
+    assertThrowsIncludes(
+      () => decodeGpuFrontendPlan(invalid),
+      "GPU frontend long region",
+    );
+  }
 });
 
 Deno.test("islands share input prefixes and enforce the exact UTF-8 plan limit", () => {

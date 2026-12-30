@@ -5,6 +5,7 @@ import {
   GPU_FRONTEND_SEMANTICS,
   type GpuFrontendPlan,
   MAX_CONTRACTION_ROUNDS,
+  MAX_PARALLEL_CHUNK_STATES,
 } from "./frontend_contract.ts";
 
 /** Execution and memory bounds decoded without a GPU. */
@@ -230,7 +231,32 @@ export function decodeGpuFrontendPlanMetadata(
       } transitions, but the island tables contain ${islandStates} states and ${islandTransitions} transitions.`,
     );
   }
-  return plan as unknown as GpuFrontendPlan;
+  const frontend = plan as unknown as GpuFrontendPlan;
+  const seen = new Set<number>();
+  for (const region of frontend.execution.longRegions) {
+    const id = region?.island;
+    if (
+      !Number.isInteger(id) || frontend.islands[id]?.id !== id || seen.has(id)
+    ) {
+      throw new Error(
+        `GPU frontend long region island ${String(id)} is invalid or repeated.`,
+      );
+    }
+    seen.add(id);
+    const states = frontend.islands[id].states;
+    if (
+      region.stateCount !== states.length || states.length < 1 ||
+      states.length > MAX_PARALLEL_CHUNK_STATES ||
+      states.some((state) =>
+        state.transitions.some((edge) => edge?.inputKind !== "terminal")
+      )
+    ) {
+      throw new Error(
+        `GPU frontend long region ${id} must match a terminal-only island with 1..${MAX_PARALLEL_CHUNK_STATES} states.`,
+      );
+    }
+  }
+  return frontend;
 }
 
 /** Inspect a parser plan. Returns null when the section is absent. */

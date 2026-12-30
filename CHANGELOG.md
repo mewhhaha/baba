@@ -5,7 +5,8 @@
 - Match CPU choices and nesting limits on the GPU, including ties, repeated root
   rules and long leaves. Retain earlier matches only when a child changes. Skip
   long-region pipelines for finite forward-only token sequences. Share compiled
-  island pipelines across sessions on the same device.
+  island pipelines across sessions on the same device. Validate long-region
+  state counts and terminal transitions when loading a plan.
 - Make WebGPU frontend barriers uniform across each workgroup and validate the
   shaders in Chromium. Split large indirect dispatches across rows and skip
   pipelines the grammar cannot use. Software adapters share a single lexer
