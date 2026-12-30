@@ -54,6 +54,28 @@ Deno.test("Tree-sitter resolves nested field selectors and preserves diagnostic 
   );
 });
 
+Deno.test("Tree-sitter shares nested list items without expanding every combination", () => {
+  let direct = '"x"';
+  let grouped = "value:ID";
+  for (let depth = 1; depth <= 64; depth++) {
+    direct = `(${direct} % "${depth}")`;
+    grouped = `("[" ${grouped} "]") % ","`;
+    if (depth !== 12 && depth !== 64) continue;
+    const source = `token ID = /[a-z]/ ;
+      module = codes ":" ${grouped} ;
+      codes = ${direct} ;`;
+    const { bundle } = compile(source, {
+      targets: ["tree-sitter"],
+      metadata: { rules: { codes: { token: { kind: "token" } } } },
+    });
+    const grammar = bundle?.files.find((f) => f.path === "grammar.js")?.content;
+    assert(typeof grammar === "string");
+    assert(grammar.length < source.length * 8);
+    assertIncludes(grammar, 'field("value", $.ID)');
+    assertIncludes(grammar, 'codes: $ => token(seq("x", repeat(seq(choice(');
+  }
+});
+
 Deno.test("Tree-sitter reports recursive inlining at the original reference", () => {
   const result = compile('module = a ; a = one:b | "x" ; b = two:a | "y" ;', {
     targets: ["tree-sitter"],

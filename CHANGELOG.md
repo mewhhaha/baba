@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Tree-sitter output compact for nested lists by combining equivalent
+  separators and sharing the grammar for bracketed list items.
 - Generate valid Tree-sitter rules for nullable roots, helpers and aliases,
   including the README grammar. Reject roots that accept only empty text.
   Exclude recursion through required delimiters from empty-cycle warnings.

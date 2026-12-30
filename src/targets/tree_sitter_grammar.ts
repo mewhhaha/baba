@@ -260,11 +260,18 @@ function renderRuleExpression(
   if (cached !== undefined) return cached;
   const metadata = context.normalizedRules.get(ruleName);
   const { nullableRules } = context;
+  let listDepth = 0;
   let result = render(expression, nullableRules.has(id));
   if (result) result = applyToken(result, metadata?.token);
   else result = "blank()";
   context.rendered.set(ruleName, result);
   return result;
+
+  function hidden(body: string): string {
+    const name = `_baba-${context.aliasRules.size}`;
+    context.aliasRules.set(name, body);
+    return `$["${name}"]`;
+  }
 
   function render(node: AnalyzedExpression, required = false): string {
     const path = metadata?.paths.get(node);
@@ -315,9 +322,7 @@ function renderRuleExpression(
         for (let i = parts.length - 2; i >= 0; i--) {
           const head = parts[i];
           if (!metadata?.token) {
-            const name = `_baba-${context.aliasRules.size}`;
-            context.aliasRules.set(name, rendered);
-            rendered = `$["${name}"]`;
+            rendered = hidden(rendered);
           } else if (head.length < rendered.length) {
             // token() cannot reference helpers. Duplicate the shorter side.
             rendered = `choice(${head}, seq(optional(${head}), ${rendered}))`;
@@ -359,14 +364,32 @@ function renderRuleExpression(
         break;
       }
       case "separated": {
-        const element = render(node.item, true);
-        const nullable = isExpressionNullable(node.item, nullableRules);
-        const separator = render(node.separator, nullable);
+        // (item % a) % b accepts exactly item % (a | b). Flatten direct
+        // nesting even inside token(), where hidden rules are unavailable.
+        let { item, separator: between } = node;
+        if (item.kind === "separated") {
+          const options = [between];
+          do {
+            options.push(item.separator);
+            item = item.item;
+          } while (item.kind === "separated");
+          between = {
+            kind: "choice",
+            id: node.id,
+            span: node.span,
+            options: options.reverse(),
+          };
+        }
+        listDepth++;
+        const element = render(item, true);
+        listDepth--;
+        const nullable = isExpressionNullable(item, nullableRules);
+        const separator = render(between, nullable);
         if (!element && !separator) return "";
         if (!element) rendered = `repeat1(${separator})`;
         else if (!separator) rendered = `repeat1(${element})`;
         else if (
-          nullable && isExpressionNullable(node.separator, nullableRules)
+          nullable && isExpressionNullable(between, nullableRules)
         ) {
           rendered = `repeat1(choice(${element}, ${separator}))`;
         } else if (nullable) {
@@ -375,6 +398,11 @@ function renderRuleExpression(
             `choice(${element}, seq(optional(${element}), repeat1(${pair})))`;
         } else {
           rendered = `seq(${element}, repeat(seq(${separator}, ${element})))`;
+        }
+        // The enclosing list emits its element twice. Share inner lists
+        // across those two positions, including ones nested inside fields.
+        if (listDepth && !metadata?.token && !path?.alias_node) {
+          rendered = hidden(rendered);
         }
         if (!consume && nullable) rendered = `optional(${rendered})`;
         break;
