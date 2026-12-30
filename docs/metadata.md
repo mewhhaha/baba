@@ -189,7 +189,9 @@ when the grammar root never refers to them. For example, declare
 `token comment = /#[^\n]*/ ;` and set
 `"extras": [{"kind": "rule", "name": "comment"}]` to allow line comments. These
 settings leave the Wasm lexer unchanged. A named extra must be able to consume
-input and cannot be the grammar root.
+input and cannot be the grammar root. An explicit reference such as
+`required:comment` still consumes a comment in that field. A comment rule can
+also refer to itself to parse nested comments.
 
 `supertypes`, `conflicts`, `inline` and `rules` must name parser rules reachable
 from the grammar root or a named extra. An unused declaration produces

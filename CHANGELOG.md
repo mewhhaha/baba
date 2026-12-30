@@ -3,8 +3,9 @@
 ## Unreleased
 
 - Include Tree-sitter word tokens, named extras and their dependencies when only
-  metadata references them. Diagnose invalid extras and unreachable rule
-  annotations before emitting grammar files.
+  metadata references them. Preserve fields and aliases on explicit references
+  to extras, including nested comments. Diagnose invalid extras and unreachable
+  rule annotations before emitting grammar files.
 - Stop after 1,024 grammar syntax errors and report the first omitted span.
   Bound source excerpts in text and JSON output. Keep large diagnostic lists off
   the JavaScript call stack.

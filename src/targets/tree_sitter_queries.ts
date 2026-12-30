@@ -300,6 +300,7 @@ function generateHighlightsQuery(
   function addDefault(entry: TreeSitterCaptureMetadata, key?: string) {
     const source = entry.parent || entry.node;
     const use = source && uses.get(source);
+    if (!use && source?.startsWith("_")) return;
     if (!use) return emit(entry, key);
     if (suppressed(entry)) return;
     if (!entry.parent) {
@@ -418,8 +419,33 @@ function collectHighlights(
     }
   }
   const root = analyzed.rules[analyzed.rootRule].name;
-  uses.get(root)?.names.add(root);
+  if (root !== "source_file" && hidden(root)) {
+    usage(root).callers.push({ parent: "source_file", expanded: false });
+  } else uses.get(root)?.names.add(root);
+  // The parser can also insert an extra at its original name, even if
+  // every explicit reference to that rule uses an alias.
+  if (metadata.extras) {
+    for (const extra of metadata.extras) {
+      if (extra.kind === "rule" && !extra.name.startsWith("_")) {
+        uses.get(extra.name)?.names.add(extra.name);
+      }
+    }
+  }
   return { rich, literals, named, wrappers, keywords, identifiers, uses };
+
+  function hidden(name: string) {
+    return inline.has(name) || name.startsWith("_") ||
+      metadata.rules?.[name]?.paths?.[""]?.hidden_path;
+  }
+
+  function usage(name: string): Use {
+    let use = uses.get(name);
+    if (!use) {
+      use = { names: new Set(), callers: [] };
+      uses.set(name, use);
+    }
+    return use;
+  }
 
   function visit(
     node: AnalyzedExpression,
@@ -472,16 +498,10 @@ function collectHighlights(
         ) return;
         let visible = node.name;
         if (metadata.rules || inline.size || node.name.startsWith("_")) {
-          let use = uses.get(node.name);
-          if (!use) {
-            use = { names: new Set(), callers: [] };
-            uses.set(node.name, use);
-          }
+          const use = usage(node.name);
           if (path?.alias_ref) visible = path.alias_ref;
           else if (
-            path?.inline_path || path?.hidden_path || inline.has(node.name) ||
-            node.name.startsWith("_") ||
-            metadata.rules?.[node.name]?.paths?.[""]?.hidden_path
+            path?.inline_path || path?.hidden_path || hidden(node.name)
           ) {
             use.callers.push({
               parent,

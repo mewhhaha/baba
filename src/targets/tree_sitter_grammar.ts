@@ -37,25 +37,9 @@ interface RenderContext {
   readonly normalizedRules: ReadonlyMap<string, NormalizedRuleMetadata>;
   readonly aliasRules: Map<string, string>;
   readonly inlineRules: Set<string>;
+  readonly extraRules: Map<RuleId, string | undefined>;
   expanded: number;
   readonly rendered: Map<string, string>;
-}
-
-export function resolveTreeSitterEntries(
-  source: AnalyzedGrammar,
-  metadata: BabaMetadata,
-) {
-  const parserRules = new Map<string, AnalyzedRule>();
-  for (const rule of source.rules) parserRules.set(rule.name, rule);
-  const tokenRules = new Map<string, AnalyzedToken>();
-  for (const token of source.tokens) tokenRules.set(token.name, token);
-  const analyzed = treeSitterReachability(
-    source,
-    metadata,
-    parserRules,
-    tokenRules,
-  );
-  return { analyzed, parserRules, tokenRules };
 }
 
 export function emitTreeSitterTarget(
@@ -215,6 +199,14 @@ function renderTreeSitterGrammar(
     lines.push(
       `    ${formatRuleKey(token.name)}: $ => ${renderToken(token)},`,
     );
+  }
+  for (const [id, name] of context.extraRules) {
+    if (name) {
+      context.aliasRules.set(
+        name,
+        renderRuleExpression(analyzed.rules[id], context),
+      );
+    }
   }
   for (const [name, expression] of context.aliasRules) {
     lines.push(`    ${formatRuleKey(name)}: $ => ${expression},`);
@@ -378,6 +370,19 @@ function renderRuleExpression(
         if (nullable && name === "source_file") {
           rendered = '$["_baba-root"]';
           if (!path?.alias_ref) rendered = `alias(${rendered}, $.source_file)`;
+        } else if (
+          reference.kind === "rule" &&
+          context.extraRules.has(reference.ruleId) &&
+          !path?.inline_path && !path?.hidden_path
+        ) {
+          // An explicit child must reduce as ordinary syntax, even if
+          // the same rule also matches between tokens as an extra.
+          const hidden = `_baba-extra-${reference.ruleId}`;
+          context.extraRules.set(reference.ruleId, hidden);
+          rendered = `$["${hidden}"]`;
+          if (!path?.alias_ref && !name.startsWith("_")) {
+            rendered = `alias(${rendered}, $.${name})`;
+          }
         }
         if (path) {
           if (path.inline_path || path.hidden_path) {
@@ -639,14 +644,18 @@ function formatRuleKey(name: string): string {
   return JSON.stringify(name);
 }
 
-function treeSitterReachability(
+export function resolveTreeSitterEntries(
   analyzed: AnalyzedGrammar,
   metadata: BabaMetadata,
-  parserRules: ReadonlyMap<string, AnalyzedRule>,
-  tokenRules: ReadonlyMap<string, AnalyzedToken>,
-): AnalyzedGrammar {
+) {
+  const parserRules = new Map<string, AnalyzedRule>();
+  for (const rule of analyzed.rules) parserRules.set(rule.name, rule);
+  const tokenRules = new Map<string, AnalyzedToken>();
+  for (const token of analyzed.tokens) tokenRules.set(token.name, token);
+  const extraRules = new Map<RuleId, string | undefined>();
+  const entries = { analyzed, parserRules, tokenRules, extraRules };
   const { extras: namedExtras = [] } = metadata;
-  if (!namedExtras.length && metadata.word === undefined) return analyzed;
+  if (!namedExtras.length && metadata.word === undefined) return entries;
   // Named extras and the word token are entry points only in this target.
   // Keep the scanner, rules and queries on the same set of declarations.
   const pending = new Map<RuleId, string>();
@@ -687,12 +696,16 @@ function treeSitterReachability(
         path,
       );
     }
+    extraRules.set(rule.id, undefined);
     if (!analyzed.reachableRules.has(rule.id)) pending.set(rule.id, path);
   }
-  if (!pending.size && !tokens.size) return analyzed;
+  if (!pending.size && !tokens.size) return entries;
   const reachableTokens = new Set(analyzed.reachableTokens);
   for (const id of tokens) reachableTokens.add(id);
-  if (!pending.size) return { ...analyzed, reachableTokens };
+  if (!pending.size) {
+    entries.analyzed = { ...analyzed, reachableTokens };
+    return entries;
+  }
 
   const reachableRules = new Set(analyzed.reachableRules);
   const reachableLiterals = new Set(analyzed.reachableLiterals);
@@ -716,16 +729,17 @@ function treeSitterReachability(
       }
     });
   }
-  return {
+  entries.analyzed = {
     ...analyzed,
     reachableRules,
     reachableTokens,
     reachableLiterals,
   };
+  return entries;
 }
 
 function validateTreeSitterMetadata(
-  { analyzed, parserRules, tokenRules }: ReturnType<
+  { analyzed, parserRules, tokenRules, extraRules }: ReturnType<
     typeof resolveTreeSitterEntries
   >,
   metadata: BabaMetadata,
@@ -737,6 +751,7 @@ function validateTreeSitterMetadata(
     normalizedRules,
     aliasRules: new Map(),
     inlineRules: new Set(metadata.inline),
+    extraRules,
     expanded: 0,
     rendered: new Map(),
   };

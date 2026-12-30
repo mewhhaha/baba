@@ -390,6 +390,39 @@ Deno.test("a nullable recursive source_file consumes delimiters and list element
   });
 });
 
+Deno.test("recursive Tree-sitter extras preserve required children and captures", async () => {
+  const result = compile(
+    String.raw`token TEXT = /[b-y]+/ ;
+     skip _line_comment = /#[^\n]*/ ;
+     _module = "a" required:comment "z" ;
+     comment = "[" (TEXT | child:comment) "]" ;`,
+    {
+      name: "nested",
+      targets: ["tree-sitter"],
+      metadata: {
+        extras: [{ kind: "rule", name: "comment" }],
+        rules: {
+          comment: { paths: { child: { alias_ref: "nested_comment" } } },
+        },
+      },
+    },
+  );
+  assert(result.bundle, JSON.stringify(result.diagnostics));
+  await withTreeSitter(result.bundle, async (directory) => {
+    await Deno.writeTextFile(`${directory}/nested.txt`, "a[[[x]]]z");
+    const tree = await runTreeSitter(directory, ["parse", "nested.txt"]);
+    assertIncludes(tree, "required: (comment [0, 1] - [0, 8]");
+    assertIncludes(tree, "child: (nested_comment [0, 2] - [0, 7]");
+    assertIncludes(tree, "child: (nested_comment [0, 3] - [0, 6]");
+    const captures = await runTreeSitter(directory, [
+      "query",
+      "queries/generated-highlights.scm",
+      "nested.txt",
+    ]);
+    assertEquals(captures.match(/ - comment,/g)?.length, 3);
+  });
+});
+
 Deno.test("generated Tree-sitter scanner enforces contextual guards", async () => {
   const result = compile(
     `
