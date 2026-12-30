@@ -2,6 +2,11 @@ export const GPU_FRONTEND_FORMAT = "baba-gpu-frontend" as const;
 export const GPU_FRONTEND_PLAN_VERSION = 3 as const;
 export const GPU_FRONTEND_SEMANTICS = "baba-gpu-frontend-v3" as const;
 
+export const MAX_CONTRACTION_ROUNDS = 33;
+// Two 256-chunk summary tables, entry states, and scan storage fit the
+// WebGPU-guaranteed 16 KiB workgroup-storage limit at seven states.
+export const MAX_PARALLEL_CHUNK_STATES = 7;
+
 export const GPU_FRONTEND_HEADER_WORDS = 40;
 export const GPU_FRONTEND_TOKEN_WORDS = 4;
 export const GPU_FRONTEND_NODE_WORDS = 8;

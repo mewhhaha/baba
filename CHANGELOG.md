@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Enforce the GPU plan's nesting budget in `CpuFrontend` and reject invalid
+  limits in programmatic metadata. CPU and GPU runs now agree at the last
+  permitted level of nesting.
 - Resume interrupted upgrades when a tracked output already has the requested
   contents. Continue to protect untracked files and other local changes.
 - Resolve long Pratt atom chains and nested Tree-sitter query entries without

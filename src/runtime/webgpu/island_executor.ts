@@ -14,13 +14,10 @@ import {
   GPU_FRONTEND_STATUS_SUCCESS as STATUS_SUCCESS,
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
   type GpuFrontendPlan,
+  MAX_PARALLEL_CHUNK_STATES,
 } from "./frontend_contract.ts";
 import { GPU_LEX_STAGE_LABELS, type WebGpuLexer } from "./lexer.ts";
 
-// This must match the compiler eligibility bound and the shader's 16 KiB
-// workgroup-storage budget.
-const MAX_PARALLEL_CHUNK_STATES = 7;
-const MAX_CONTRACTION_ROUNDS = 33;
 const DISPATCH_PARAM_BYTES = 256;
 const MAX_EXECUTION_DISPATCHES = 256;
 const PIPELINE_ENTRY_POINTS = [
@@ -525,6 +522,7 @@ export class GpuIslandExecutor {
   readonly #bindGroupLayout: GPUBindGroupLayout;
   readonly #planBuffer: GPUBuffer;
   readonly #matchesDelimiters: boolean;
+  readonly #contractionRounds: number;
   readonly #slots = new Map<WebGpuLexer, ExecutionSlot>();
 
   private constructor(
@@ -539,6 +537,7 @@ export class GpuIslandExecutor {
     this.#pipelines = pipelines;
     this.#bindGroupLayout = bindGroupLayout;
     this.#planBuffer = planBuffer;
+    this.#contractionRounds = plan.statistics.contractionRounds;
     this.#matchesDelimiters = plan.boundaries.some((boundary) =>
       boundary.kind === "paired" || boundary.kind === "separated"
     );
@@ -747,15 +746,7 @@ export class GpuIslandExecutor {
     const candidateMultiplicity = this.plan.execution.bounds.candidatesPerToken;
     const candidateSlots = tokenCapacity * candidateMultiplicity;
     const candidateCount = 1 + candidateSlots;
-    const contractionRounds = this.plan.statistics.contractionRounds;
-    if (
-      contractionRounds < 1 ||
-      contractionRounds > MAX_CONTRACTION_ROUNDS
-    ) {
-      throw new Error(
-        `GPU frontend contraction round bound ${contractionRounds} is outside [1, ${MAX_CONTRACTION_ROUNDS}].`,
-      );
-    }
+    const contractionRounds = this.#contractionRounds;
     let slot = this.#slots.get(lexer);
     let schedule = slot?.schedule;
     const longRegions = this.plan.execution.longRegions.length;

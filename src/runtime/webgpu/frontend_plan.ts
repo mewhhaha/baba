@@ -4,6 +4,7 @@ import {
   GPU_FRONTEND_PLAN_VERSION,
   GPU_FRONTEND_SEMANTICS,
   type GpuFrontendPlan,
+  MAX_CONTRACTION_ROUNDS,
 } from "./frontend_contract.ts";
 
 export interface GpuFrontendPlanInspection {
@@ -164,10 +165,15 @@ export function decodeGpuFrontendPlanMetadata(
     plan.statistics,
     "GPU frontend statistics",
   );
-  expectPositiveSafeInteger(
+  const rounds = expectPositiveSafeInteger(
     statistics.contractionRounds,
     "GPU frontend contraction rounds",
   );
+  if (rounds > MAX_CONTRACTION_ROUNDS) {
+    throw new Error(
+      `GPU frontend contraction round bound ${rounds} is outside [1, ${MAX_CONTRACTION_ROUNDS}].`,
+    );
+  }
   const islands = plan.islands as unknown[];
   let islandStates = 0;
   let islandTransitions = 0;

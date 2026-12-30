@@ -314,8 +314,8 @@ function parseGpuFrontendLimits(
       continue;
     }
     const limit = expectInteger(object[key], `${path}.${key}`);
-    if (limit < 1) {
-      throwMetadataShape(`${path}.${key} must be a positive integer`);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throwMetadataShape(`${path}.${key} must be a positive safe integer`);
     }
     limits[key] = limit;
   }

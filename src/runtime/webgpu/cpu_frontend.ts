@@ -21,6 +21,7 @@ import {
   type GpuFrontendBoundaryPlan,
   type GpuFrontendDiagnosticRecord as RawDiagnostic,
   type GpuFrontendPlan,
+  MAX_CONTRACTION_ROUNDS,
 } from "./frontend_contract.ts";
 import {
   ASCII_CLASS_LIMIT,
@@ -51,9 +52,7 @@ interface CpuFrontendScratch {
   delimiterClose: Int32Array;
   stackExpectedClose: Int32Array;
   stackSyntaxIndex: Int32Array;
-  activeIsland: Int32Array;
-  activeStart: Int32Array;
-  activeLimit: Int32Array;
+  readonly frames: Int32Array;
   nodeArena: Int32Array;
   edgeArena: Int32Array;
   preorder: Int32Array;
@@ -68,9 +67,7 @@ function createCpuFrontendScratch(): CpuFrontendScratch {
     delimiterClose: EMPTY_I32,
     stackExpectedClose: new Int32Array(64),
     stackSyntaxIndex: new Int32Array(64),
-    activeIsland: new Int32Array(32),
-    activeStart: new Int32Array(32),
-    activeLimit: new Int32Array(32),
+    frames: new Int32Array((MAX_CONTRACTION_ROUNDS + 1) * 3),
     nodeArena: EMPTY_I32,
     edgeArena: EMPTY_I32,
     preorder: EMPTY_I32,
@@ -96,6 +93,7 @@ interface PreparedIsland {
 }
 
 interface PreparedCpuPlan {
+  readonly contractionRounds: number;
   readonly terminalClassification: Int32Array;
   readonly closeByOpen: Int32Array;
   readonly openByClose: Int32Array;
@@ -125,10 +123,7 @@ interface IslandExecutionContext {
   readonly syntaxDelimiterClose: Int32Array;
   readonly syntaxCount: number;
   readonly prepared: PreparedCpuPlan;
-  activeIsland: Int32Array;
-  activeStart: Int32Array;
-  activeLimit: Int32Array;
-  activeDepth: number;
+  readonly frames: Int32Array;
   // Flat node arena: [island, start, end, firstEdge, edgeCount, finalNodeId]
   nodeArena: Int32Array;
   nodeCapacity: number;
@@ -493,6 +488,7 @@ function getPreparedCpuPlan(plan: GpuFrontendPlan): PreparedCpuPlan {
   }
 
   const prepared: PreparedCpuPlan = {
+    contractionRounds: plan.statistics.contractionRounds,
     terminalClassification,
     closeByOpen,
     openByClose,
@@ -994,10 +990,7 @@ function createIslandExecutionContext(
     syntaxDelimiterClose: syntax.delimiterClose,
     syntaxCount: syntax.count,
     prepared,
-    activeIsland: scratch.activeIsland,
-    activeStart: scratch.activeStart,
-    activeLimit: scratch.activeLimit,
-    activeDepth: 0,
+    frames: scratch.frames,
     nodeArena: scratch.nodeArena,
     nodeCapacity: (scratch.nodeArena.length / NODE_ARENA_WORDS) | 0,
     nodeCount: 0,
@@ -1026,28 +1019,17 @@ function executeRootIsland(
     prepared,
     scratch,
   );
-  let rootSlot = runIsland(rootIsland, 0, syntax.count, exec, true);
-  scratch.activeIsland = exec.activeIsland;
-  scratch.activeStart = exec.activeStart;
-  scratch.activeLimit = exec.activeLimit;
-  scratch.nodeArena = exec.nodeArena;
-  scratch.edgeArena = exec.edgeArena;
-  if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
-    return { exec, rootSlot };
+  let rootSlot = runIsland(rootIsland, 0, syntax.count, exec, true, 0);
+  if (rootSlot < 0 || exec.lastNextToken !== syntax.count) {
+    // Match the diagnostic context of the unpruned speculative execution.
+    exec.nodeCount = 0;
+    exec.edgeCount = 0;
+    exec.farthestToken = 0;
+    exec.farthestIsland = rootIsland;
+    exec.farthestState = 0;
+    exec.lastNextToken = 0;
+    rootSlot = runIsland(rootIsland, 0, syntax.count, exec, false, 0);
   }
-  // Re-run without FIRST-set pruning on syntax failures so farthest-island
-  // diagnostic context matches unpruned speculative execution identically.
-  exec.activeDepth = 0;
-  exec.nodeCount = 0;
-  exec.edgeCount = 0;
-  exec.farthestToken = 0;
-  exec.farthestIsland = rootIsland;
-  exec.farthestState = 0;
-  exec.lastNextToken = 0;
-  rootSlot = runIsland(rootIsland, 0, syntax.count, exec, false);
-  scratch.activeIsland = exec.activeIsland;
-  scratch.activeStart = exec.activeStart;
-  scratch.activeLimit = exec.activeLimit;
   scratch.nodeArena = exec.nodeArena;
   scratch.edgeArena = exec.edgeArena;
   if (rootSlot >= 0 && exec.lastNextToken === syntax.count) {
@@ -1094,51 +1076,27 @@ function runIsland(
   limit: number,
   exec: IslandExecutionContext,
   prune: boolean,
+  activeDepth: number,
 ): number {
   // Active frames have monotonically non-decreasing start and non-increasing
   // limit, so any matching (start, limit) frame sits contiguously at the top.
-  const activeDepth = exec.activeDepth;
-  const activeIsland = exec.activeIsland;
-  const activeStart = exec.activeStart;
-  const activeLimit = exec.activeLimit;
-  if (
-    activeDepth > 0 &&
-    activeStart[activeDepth - 1] === start &&
-    activeLimit[activeDepth - 1] === limit
-  ) {
-    for (let frame = activeDepth - 1; frame >= 0; frame -= 1) {
-      if (activeStart[frame] !== start || activeLimit[frame] !== limit) {
-        break;
-      }
-      if (activeIsland[frame] === islandId) {
-        return -1;
-      }
-    }
+  const frames = exec.frames;
+  const offset = activeDepth * 3;
+  for (let frame = offset - 3; frame >= 0; frame -= 3) {
+    if (frames[frame] !== start || frames[frame + 1] !== limit) break;
+    if (frames[frame + 2] === islandId) return -1;
   }
-
   const prepared = exec.prepared;
   const island = prepared.islands[islandId];
   if (island === undefined) {
     throw new Error(`GPU frontend plan has no island ${islandId}.`);
   }
 
-  if (activeDepth === activeIsland.length) {
-    const grownCapacity = activeDepth * 2;
-    const grownIsland = new Int32Array(grownCapacity);
-    grownIsland.set(activeIsland);
-    exec.activeIsland = grownIsland;
-    const grownStart = new Int32Array(grownCapacity);
-    grownStart.set(activeStart);
-    exec.activeStart = grownStart;
-    const grownLimit = new Int32Array(grownCapacity);
-    grownLimit.set(activeLimit);
-    exec.activeLimit = grownLimit;
-  }
-  exec.activeIsland[activeDepth] = islandId;
-  exec.activeStart[activeDepth] = start;
-  exec.activeLimit[activeDepth] = limit;
-  exec.activeDepth = activeDepth + 1;
+  frames[offset] = start;
+  frames[offset + 1] = limit;
+  frames[offset + 2] = islandId;
 
+  const allowNested = activeDepth < prepared.contractionRounds;
   const states = island.states;
   const boundaryKinds = prepared.boundaryKinds;
   const boundaryOpenTerminals = prepared.boundaryOpenTerminals;
@@ -1176,147 +1134,84 @@ function runIsland(
     }
 
     const islandInputs = statePlan.islandInputs;
-    const totalIslandTransitions = islandInputs.length;
-    if (totalIslandTransitions === 0) {
-      if (termTarget < 0) {
-        break;
-      }
-      const edgeSlot = exec.edgeCount;
-      let edgeArena = exec.edgeArena;
-      if (edgeSlot === exec.edgeCapacity) {
-        edgeArena = growEdgeArena(exec);
-      }
-      const base = edgeSlot * EDGE_ARENA_WORDS;
-      edgeArena[base] = termField;
-      edgeArena[base + 1] = 0;
-      edgeArena[base + 2] = syntaxOutputIndex[cursor];
-      edgeArena[base + 3] = -1;
-      if (lastEdge >= 0) {
-        edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
-      } else {
-        firstEdge = edgeSlot;
-      }
-      exec.edgeCount = edgeSlot + 1;
-      lastEdge = edgeSlot;
-      edgeCount += 1;
-      state = termTarget;
-      cursor += 1;
-      continue;
-    }
-
     let bestNestedSlot = -1;
     let bestNestedNext = -1;
     let bestNestedTarget = -1;
     let bestNestedField = 0;
 
-    let iterStart = 0;
-    let iterEnd = totalIslandTransitions;
-    let usePrunedList = false;
-    const rowStarts = statePlan.islandRowStarts;
-    const byTerminal = statePlan.islandByTerminal;
-    if (prune && tokenTerminal + 1 < rowStarts.length) {
-      iterStart = rowStarts[tokenTerminal];
-      iterEnd = rowStarts[tokenTerminal + 1];
-      usePrunedList = true;
-    }
+    // The root runs after contraction. At the round limit a state may
+    // consume terminals, but no further nested island can have completed.
+    if (islandInputs.length > 0 && allowNested) {
+      let iterStart = 0;
+      let iterEnd = islandInputs.length;
+      let usePrunedList = false;
+      const rowStarts = statePlan.islandRowStarts;
+      const byTerminal = statePlan.islandByTerminal;
+      if (prune && tokenTerminal + 1 < rowStarts.length) {
+        iterStart = rowStarts[tokenTerminal];
+        iterEnd = rowStarts[tokenTerminal + 1];
+        usePrunedList = true;
+      }
 
-    for (let iter = iterStart; iter < iterEnd; iter += 1) {
-      let index = iter;
-      if (usePrunedList) {
-        index = byTerminal[iter];
-      }
-      const nestedIsland = islandInputs[index];
-      if (nestedIsland >= boundaryKinds.length) {
-        throw new Error(
-          `GPU frontend plan has no boundary for island ${nestedIsland}.`,
+      for (let iter = iterStart; iter < iterEnd; iter += 1) {
+        let index = iter;
+        if (usePrunedList) {
+          index = byTerminal[iter];
+        }
+        const nestedIsland = islandInputs[index];
+        if (nestedIsland >= boundaryKinds.length) {
+          throw new Error(
+            `GPU frontend plan has no boundary for island ${nestedIsland}.`,
+          );
+        }
+        const boundaryKind = boundaryKinds[nestedIsland];
+        let nestedLimit = limit;
+        let requiresExactLimit = false;
+        if (
+          boundaryKind === BOUNDARY_PAIRED ||
+          boundaryKind === BOUNDARY_SEPARATED
+        ) {
+          if (tokenTerminal !== boundaryOpenTerminals[nestedIsland]) {
+            continue;
+          }
+          const close = syntaxDelimiterClose[cursor];
+          if (close < 0 || close >= limit) {
+            continue;
+          }
+          nestedLimit = close + 1;
+          requiresExactLimit = true;
+        }
+        const savedNodeCount = exec.nodeCount;
+        const savedEdgeCount = exec.edgeCount;
+        const childSlot = runIsland(
+          nestedIsland,
+          cursor,
+          nestedLimit,
+          exec,
+          prune,
+          activeDepth + 1,
         );
-      }
-      const boundaryKind = boundaryKinds[nestedIsland];
-      let nestedLimit = limit;
-      let requiresExactLimit = false;
-      if (
-        boundaryKind === BOUNDARY_PAIRED ||
-        boundaryKind === BOUNDARY_SEPARATED
-      ) {
-        if (tokenTerminal !== boundaryOpenTerminals[nestedIsland]) {
-          continue;
-        }
-        const close = syntaxDelimiterClose[cursor];
-        if (close < 0 || close >= limit) {
-          continue;
-        }
-        nestedLimit = close + 1;
-        requiresExactLimit = true;
-      }
-      const savedNodeCount = exec.nodeCount;
-      const savedEdgeCount = exec.edgeCount;
-      const childSlot = runIsland(
-        nestedIsland,
-        cursor,
-        nestedLimit,
-        exec,
-        prune,
-      );
-      if (childSlot < 0) {
-        exec.nodeCount = savedNodeCount;
-        exec.edgeCount = savedEdgeCount;
-        continue;
-      }
-      const childNext = exec.lastNextToken;
-      if (requiresExactLimit && childNext !== nestedLimit) {
-        exec.nodeCount = savedNodeCount;
-        exec.edgeCount = savedEdgeCount;
-        continue;
-      }
-      if (bestNestedSlot >= 0) {
-        if (bestNestedNext === childNext) {
-          exec.activeDepth = activeDepth;
-          return -1;
-        }
-        if (bestNestedNext > childNext) {
+        const childNext = exec.lastNextToken;
+        if (
+          childSlot < 0 || (requiresExactLimit && childNext !== nestedLimit) ||
+          bestNestedNext > childNext
+        ) {
           exec.nodeCount = savedNodeCount;
           exec.edgeCount = savedEdgeCount;
           continue;
         }
+        if (bestNestedNext === childNext) {
+          return -1;
+        }
+        bestNestedSlot = childSlot;
+        bestNestedNext = childNext;
+        bestNestedTarget = statePlan.islandTargets[index];
+        bestNestedField = statePlan.islandFields[index];
       }
-      bestNestedSlot = childSlot;
-      bestNestedNext = childNext;
-      bestNestedTarget = statePlan.islandTargets[index];
-      bestNestedField = statePlan.islandFields[index];
     }
-
-    if (
-      termTarget >= 0 &&
-      (bestNestedSlot < 0 || bestNestedNext <= cursor + 1)
-    ) {
-      if (bestNestedSlot >= 0 && bestNestedNext === cursor + 1) {
-        exec.activeDepth = activeDepth;
-        return -1;
-      }
-      const edgeSlot = exec.edgeCount;
-      let edgeArena = exec.edgeArena;
-      if (edgeSlot === exec.edgeCapacity) {
-        edgeArena = growEdgeArena(exec);
-      }
-      const base = edgeSlot * EDGE_ARENA_WORDS;
-      edgeArena[base] = termField;
-      edgeArena[base + 1] = 0;
-      edgeArena[base + 2] = syntaxOutputIndex[cursor];
-      edgeArena[base + 3] = -1;
-      if (lastEdge >= 0) {
-        edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
-      } else {
-        firstEdge = edgeSlot;
-      }
-      exec.edgeCount = edgeSlot + 1;
-      lastEdge = edgeSlot;
-      edgeCount += 1;
-      state = termTarget;
-      cursor += 1;
-      continue;
-    }
-    if (bestNestedSlot < 0) {
-      break;
+    if (termTarget < 0 && bestNestedSlot < 0) break;
+    if (termTarget >= 0 && bestNestedNext === cursor + 1) {
+      return -1;
     }
     const edgeSlot = exec.edgeCount;
     let edgeArena = exec.edgeArena;
@@ -1324,9 +1219,19 @@ function runIsland(
       edgeArena = growEdgeArena(exec);
     }
     const base = edgeSlot * EDGE_ARENA_WORDS;
-    edgeArena[base] = bestNestedField;
-    edgeArena[base + 1] = 1;
-    edgeArena[base + 2] = bestNestedSlot;
+    if (termTarget >= 0 && bestNestedNext <= cursor) {
+      edgeArena[base] = termField;
+      edgeArena[base + 1] = 0;
+      edgeArena[base + 2] = syntaxOutputIndex[cursor];
+      state = termTarget;
+      cursor++;
+    } else {
+      edgeArena[base] = bestNestedField;
+      edgeArena[base + 1] = 1;
+      edgeArena[base + 2] = bestNestedSlot;
+      state = bestNestedTarget;
+      cursor = bestNestedNext;
+    }
     edgeArena[base + 3] = -1;
     if (lastEdge >= 0) {
       edgeArena[lastEdge * EDGE_ARENA_WORDS + 3] = edgeSlot;
@@ -1336,11 +1241,8 @@ function runIsland(
     exec.edgeCount = edgeSlot + 1;
     lastEdge = edgeSlot;
     edgeCount += 1;
-    state = bestNestedTarget;
-    cursor = bestNestedNext;
   }
 
-  exec.activeDepth = activeDepth;
   const finalState = states[state];
   if (finalState === undefined || !finalState.accepting) {
     return -1;

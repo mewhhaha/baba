@@ -244,6 +244,61 @@ Deno.test("GPU frontend v3 is persisted and interpreted by the CPU oracle", () =
   }
 });
 
+Deno.test("CPU frontend honors the plan's contraction rounds without recursing past them", () => {
+  const grammar = 'module = group ; group = "(" (group | "x") ")" ;';
+  const metadata = parseMetadata(JSON.stringify({
+    gpuFrontend: {
+      version: 3,
+      root: "module",
+      islands: [
+        { rule: "module", boundary: { kind: "root" } },
+        { rule: "group", boundary: { kind: "paired", open: "(", close: ")" } },
+      ],
+      limits: { maxContractionRounds: 2 },
+      semantics: { rules: {} },
+    },
+  }));
+  const plan = compile(grammar, { metadata }).bundle?.files.find((file) =>
+    file.path === "wasm/parser.plan"
+  );
+  assert(plan?.encoding === "binary");
+  const cpu = CpuFrontend.create(plan.content);
+  for (const n of [3, 10_000]) {
+    const result = cpu.ingest("(".repeat(n) + "x" + ")".repeat(n));
+    assert(!result.ok);
+    assertEquals(result.program, null);
+    assertEquals(result.diagnostics[0].code, "GPU_FRONTEND_SYNTAX_ERROR");
+    assertEquals(result.diagnostics[0].record.join(","), "3,2,3,2,1,1,0,0");
+    assert(cpu.ingest("((x))").ok);
+  }
+  const decoded = decodeCombinedWasmParserPlan(plan.content);
+  const compact = decoded.compactRuntimePlan as {
+    g: { statistics: { contractionRounds: number } };
+  };
+  compact.g.statistics.contractionRounds = 34;
+  const invalid = encodeCombinedWasmParserPlan(
+    plan.content.subarray(0, decoded.coreByteLength),
+    compact,
+  );
+  assertThrowsIncludes(() => CpuFrontend.create(invalid), "outside [1, 33]");
+
+  assert(metadata.gpuFrontend);
+  for (const limit of [0, -1, 2.5, NaN, Infinity, 2 ** 53]) {
+    metadata.gpuFrontend.limits = { maxContractionRounds: limit };
+    const result = compile(grammar, { metadata });
+    assert(!result.bundle);
+    assertEquals(result.diagnostics[0].code, "GPU_FRONTEND_INVALID_LIMIT");
+    assertEquals(
+      result.diagnostics[0].path,
+      "metadata.gpuFrontend.limits.maxContractionRounds",
+    );
+    assertEquals(
+      validateGrammar(grammar, { metadata })[0].code,
+      result.diagnostics[0].code,
+    );
+  }
+});
+
 Deno.test("GPU frontend reports malformed delimiter syntax deterministically", () => {
   const metadata = parseMetadata(JSON.stringify({
     version: 2,
@@ -785,6 +840,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
           ),
         ),
         `emit [1] => ${"(".repeat(16)}id${")".repeat(16)};`,
+        `def a = ${"(".repeat(32)}inc${")".repeat(32)};`,
       ]
     ) {
       const cpuFuncfuck = cpuFuncfuckFrontend.ingest(source);
@@ -817,6 +873,7 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
         "emit [1) => id;",
         "emit [1 => id;",
         "emit 1] => id;",
+        `def a = ${"(".repeat(33)}inc${")".repeat(33)};`,
       ]
     ) {
       const cpuFailure = cpuFuncfuckFrontend.ingest(malformed);

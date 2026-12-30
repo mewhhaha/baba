@@ -105,8 +105,11 @@ expansion more tightly, or raise it for grammars that require more inlining.
 resolves one additional level in a nested island chain. Lower values remove two
 GPU dispatches per omitted round, one during contraction and one during the
 reachability down-sweep, but inputs with deeper island nesting are outside that
-profile. The default is 33. Set a smaller value only after parity tests cover
-the deepest input the application accepts.
+profile. The CPU and GPU frontends both enforce this budget. The root runs after
+contraction, so a bound of two allows a child island and its child. Inputs
+requiring another level report `GPU_FRONTEND_SYNTAX_ERROR`. The default and
+maximum are 33. Set a smaller value only after parity tests cover the deepest
+input the application accepts.
 
 The boundary is an allocation and parallelism promise, not only syntax
 documentation. Prefer explicit terminators and typed delimiter pairs, distinct

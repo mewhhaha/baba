@@ -35,6 +35,8 @@ import {
   type GpuSemanticFieldPlan,
   type GpuSemanticMappingPlan,
   type GpuSemanticRecipePlan,
+  MAX_CONTRACTION_ROUNDS,
+  MAX_PARALLEL_CHUNK_STATES,
 } from "../runtime/webgpu/frontend_contract.ts";
 
 const DEFAULT_MAX_LEXER_STATES = 50_000;
@@ -44,11 +46,6 @@ const DEFAULT_MAX_ISLAND_TRANSITIONS = 100_000;
 const DEFAULT_MAX_ISLAND_EXPRESSIONS = 100_000;
 const DEFAULT_MAX_SEMANTIC_OPCODES = 4_096;
 const DEFAULT_MAX_PLAN_BYTES = 16 * 1024 * 1024;
-const MAX_CONTRACTION_ROUNDS = 33;
-// Two 256-chunk summary tables, entry states, and scan storage fit the
-// WebGPU-guaranteed 16 KiB workgroup-storage limit at seven states.
-const MAX_PARALLEL_CHUNK_STATES = 7;
-
 const SEMANTIC_OPCODE_CATALOG = new Set([
   "module",
   "scope",
@@ -253,10 +250,20 @@ export function compileGpuFrontendPlan(
   }
 
   validateSemanticMetadata(metadata, ruleByName, diagnostics);
+  const { limits = {}, semantics } = metadata;
+  for (const [key, value] of Object.entries(limits)) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) {
+      const path = `metadata.gpuFrontend.limits.${key}`;
+      diagnostics.push(metadataDiagnostic(
+        "GPU_FRONTEND_INVALID_LIMIT",
+        `Expected ${path} to be a positive safe integer.`,
+        path,
+      ));
+    }
+  }
   if (diagnostics.some((diagnostic) => diagnostic.severity === "error")) {
     return { diagnostics };
   }
-  const { limits = {}, semantics } = metadata;
   const {
     maxLexerStates = DEFAULT_MAX_LEXER_STATES,
     maxIslandExpressions = DEFAULT_MAX_ISLAND_EXPRESSIONS,
