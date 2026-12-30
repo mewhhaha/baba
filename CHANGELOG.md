@@ -3,8 +3,8 @@
 ## 10.0.0
 
 **Breaking change:** Regenerate parser artifacts and upgrade their loaders
-together. This release uses compact metadata version 2; old generated plans
-are not migrated automatically.
+together. This release uses compact metadata version 2; old generated plans are
+not migrated automatically.
 
 - Collect lookahead bounds while uploading parser records and reuse the source
   position across distant Wasm edits in fragmented documents.
