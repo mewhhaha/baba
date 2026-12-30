@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reduce WebGPU shader compilation memory on software adapters by using smaller
+  workgroups for long islands. Hardware adapters keep 256 lanes.
 - Snapshot WebGPU plan inputs before asynchronous compilation. Keep the runtime
   usable after a busy shutdown attempt and preserve replacement contexts during
   concurrent lookup and disposal.

@@ -579,7 +579,10 @@ choices; it does not establish a cross-system speed ranking.
    Candidate-domain work uses indirect dispatch counts. Worst-case reusable
    allocation remains necessary unless a caller supplies a tighter capacity.
 2. **Long islands.** Terminal-only transducers with at most seven states
-   summarize 256 chunks for every entry state, then compose those functions.
+   summarize up to 256 chunks per region and compose their transitions. On
+   software adapters, 16 lanes share the same 256 candidate slots. Each region
+   then uses up to 16 chunks. This reduces the two shared summary tables from
+   14,336 to 896 bytes and limits shader compilation memory on Mesa llvmpipe.
    Larger or placeholder-bearing islands keep the serial per-region path because
    simultaneous-state overhead or child spans would dominate.
 3. **Resident syntax IR.** `ingestResident()` exposes the device buffer without

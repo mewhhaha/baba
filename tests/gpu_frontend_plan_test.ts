@@ -959,8 +959,8 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
     const chunk = `${"x ".repeat(257)};`;
     for (
       const sample of [
-        // A seven-group grid selects lanes 31, 32 and 33. The second grid
-        // selects lane 255 in group zero, the final bit of the last word.
+        // A seven-group grid selects slots 31, 32 and 33. The second grid
+        // selects slot 255 in group zero, the final bit of the last word.
         `${";".repeat(222)}${chunk.repeat(2)};;;;;;${chunk}`,
         `${";".repeat(65_534)}${"x".repeat(256)};`,
         ";",

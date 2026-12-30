@@ -529,7 +529,7 @@ const DEVICE_KERNELS = new WeakMap<
 
 function createIslandKernel(device: GPUDevice) {
   const module = device.createShaderModule({
-    code: buildIslandExecutorWgsl(),
+    code: buildIslandExecutorWgsl(device.adapterInfo?.isFallbackAdapter),
   });
   const bindings: GPUBufferBindingLayout[] = [
     { type: "read-only-storage" }, // compact records
@@ -1954,7 +1954,11 @@ function decodeExecution(
   };
 }
 
-export function buildIslandExecutorWgsl(): string {
+export function buildIslandExecutorWgsl(software = false): string {
+  // Large workgroup arrays can cost gigabytes of JIT memory on software
+  // adapters. Stripe the same 256 candidate slots over fewer lanes there.
+  let longLanes = 256;
+  if (software) longLanes = 16;
   return String.raw`
 const TOKEN_WORDS: u32 = ${TOKEN_WORDS}u;
 const NODE_WORDS: u32 = ${NODE_WORDS}u;
@@ -1982,9 +1986,10 @@ struct DispatchParams {
 @group(0) @binding(7) var<uniform> dispatch_params: DispatchParams;
 @group(0) @binding(8) var<storage, read_write> candidate_tail: array<atomic<u32>>;
 var<workgroup> scan_values: array<u32, 256>;
-var<workgroup> long_targets: array<u32, 1792>;
-var<workgroup> long_positions: array<u32, 1792>;
-var<workgroup> long_entries: array<u32, 256>;
+const LONG_LANES = ${longLanes}u;
+var<workgroup> long_targets: array<u32, LONG_LANES * ${MAX_PARALLEL_CHUNK_STATES}u>;
+var<workgroup> long_positions: array<u32, LONG_LANES * ${MAX_PARALLEL_CHUNK_STATES}u>;
+var<workgroup> long_entries: array<u32, LONG_LANES>;
 var<workgroup> rc_count: atomic<u32>;
 var<workgroup> rc_base: u32;
 var<workgroup> group_value: u32;
@@ -3050,16 +3055,18 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
   }
 }
 
-// Stripe adjacent regions across groups. Each lane filters one candidate.
+// Stripe adjacent regions across groups. Each group filters 256 slots.
 // Broadcast the mask so all lanes enter the same chunk loops.
 fn parallel_regions(first: u32, stride: u32, lane: u32, emitting: bool) {
-  let candidate = first + lane * stride;
-  if (
-    arena[0u] == 0u && candidate < arena[20u] &&
-    (!emitting || candidate_word(candidate, 2u) == 1u) &&
-    is_parallel_long_candidate(candidate)
-  ) {
-    atomicOr(&long_mask[lane / 32u], 1u << (lane % 32u));
+  for (var slot = lane; slot < 256u; slot += LONG_LANES) {
+    let candidate = first + slot * stride;
+    if (
+      arena[0u] == 0u && candidate < arena[20u] &&
+      (!emitting || candidate_word(candidate, 2u) == 1u) &&
+      is_parallel_long_candidate(candidate)
+    ) {
+      atomicOr(&long_mask[slot / 32u], 1u << (slot % 32u));
+    }
   }
   workgroupBarrier();
   if (lane < 8u) {
@@ -3117,7 +3124,7 @@ fn chunk_transition(
   return vec2<u32>((events << 8u) | stopped | states, position);
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(LONG_LANES)
 fn contract_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
@@ -3133,7 +3140,7 @@ fn contract_long_region(candidate: u32, lane: u32) {
   let start = candidate_word(candidate, 1u);
   let limit = long_region_limit(candidate);
   let region_length = limit - start;
-  let chunk_size = (region_length + 255u) / 256u;
+  let chunk_size = (region_length + LONG_LANES - 1u) / LONG_LANES;
   let chunk_start = min(limit, start + lane * chunk_size);
   let chunk_end = min(limit, chunk_start + chunk_size);
 
@@ -3155,7 +3162,7 @@ fn contract_long_region(candidate: u32, lane: u32) {
   var diagnostic_state = state;
   var chunk = 0u;
   loop {
-    if (chunk >= 256u || start + chunk * chunk_size >= limit) {
+    if (chunk >= LONG_LANES || start + chunk * chunk_size >= limit) {
       break;
     }
     let state_local = state - state_offset;
@@ -3870,7 +3877,7 @@ fn emit(@builtin(global_invocation_id) invocation: vec3<u32>) {
   emit_region(candidate);
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(LONG_LANES)
 fn emit_long_regions(
   @builtin(local_invocation_index) lane: u32,
   @builtin(workgroup_id) workgroup: vec3<u32>,
@@ -3886,7 +3893,7 @@ fn emit_long_region(candidate: u32, lane: u32) {
   let start = candidate_word(candidate, 1u);
   let limit = candidate_word(candidate, FINAL_SUMMARY + 1u);
   let region_length = limit - start;
-  let chunk_size = (region_length + 255u) / 256u;
+  let chunk_size = (region_length + LONG_LANES - 1u) / LONG_LANES;
   let chunk_start = min(limit, start + lane * chunk_size);
   let chunk_end = min(limit, chunk_start + chunk_size);
 
@@ -3902,7 +3909,7 @@ fn emit_long_region(candidate: u32, lane: u32) {
     var state = island_word(island, 1u);
     var chunk = 0u;
     loop {
-      if (chunk >= 256u || start + chunk * chunk_size >= limit) {
+      if (chunk >= LONG_LANES || start + chunk * chunk_size >= limit) {
         break;
       }
       let state_local = state - state_offset;
