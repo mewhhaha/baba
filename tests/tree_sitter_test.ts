@@ -1,3 +1,4 @@
+import type { GeneratedBundle } from "../src/mod.ts";
 import {
   applyBundle,
   assert,
@@ -8,6 +9,7 @@ import {
   BabaError,
   compile,
   parseMetadata,
+  validateGrammar,
 } from "./helpers.ts";
 
 Deno.test("Tree-sitter target emits grammar.js and query files", () => {
@@ -82,6 +84,22 @@ Deno.test("Tree-sitter reserves source_file for the root", () => {
   assert(
     compile('module = "ok" ; source_file = "unused" ;', { targets }).bundle,
   );
+});
+
+Deno.test("Tree-sitter rejects a root that can only match empty text", () => {
+  const options = { targets: ["tree-sitter"] } as const;
+  for (const source of ['module = "" ;', 'source_file = gap* ; gap = "" ;']) {
+    const result = compile(source, options);
+    assertEquals(result.bundle, undefined);
+    const error = result.diagnostics.find((d) => d.severity === "error");
+    assertEquals(error?.code, "TREE_SITTER_EMPTY_ONLY_ROOT");
+    assertEquals(error?.backend, "tree-sitter");
+    assertEquals(error?.span?.start, 0);
+    assertEquals(
+      JSON.stringify(validateGrammar(source, options)),
+      JSON.stringify(result.diagnostics),
+    );
+  }
 });
 
 Deno.test("Tree-sitter metadata renders conflicts precedence aliases and hidden rules", () => {
@@ -255,18 +273,81 @@ Deno.test("generated grammar.js builds and parses with Tree-sitter", async () =>
   );
   assert(result.bundle);
 
-  const directory = await Deno.makeTempDir();
-  try {
-    await applyBundle(result.bundle, { root: directory });
+  await withTreeSitter(result.bundle, async (directory) => {
     await Deno.writeTextFile(`${directory}/sample.tiny`, "name(other)");
-    await runTreeSitter(directory, ["generate"]);
-    await runTreeSitter(directory, ["build"]);
     const parsed = await runTreeSitter(directory, ["parse", "sample.tiny"]);
     assertIncludes(parsed, "(source_file");
     assertNotIncludes(parsed, "ERROR");
-  } finally {
-    await Deno.remove(directory, { recursive: true });
-  }
+  });
+});
+
+Deno.test("nullable Tree-sitter rules keep fields, aliases and captures on populated input", async () => {
+  const result = compile(
+    `
+      module = groups:group* ;
+      group = "[" body:items "]" ;
+      items = prefix:"!"? values:item* ;
+      item = "x" ;
+    `,
+    {
+      name: "nullable",
+      targets: ["tree-sitter"],
+      metadata: {
+        rules: { items: { paths: { values: { alias_node: "entries" } } } },
+        queries: {
+          highlights: { entries: [{ node: "item", capture: "variable" }] },
+        },
+      },
+    },
+  );
+  assert(result.bundle);
+  await withTreeSitter(result.bundle, async (directory) => {
+    await Deno.writeTextFile(`${directory}/empty.txt`, "");
+    await Deno.writeTextFile(`${directory}/full.txt`, "[][!][x][!xx]");
+    const empty = await runTreeSitter(directory, ["parse", "empty.txt"]);
+    assertIncludes(empty, "(source_file");
+    assertNotIncludes(empty, "(module");
+    const full = await runTreeSitter(directory, ["parse", "full.txt"]);
+    assertIncludes(full, "(module");
+    assertEquals(full.match(/groups: \(group /g)?.length, 4);
+    assertEquals(full.match(/body: \(items /g)?.length, 3);
+    assertEquals(full.match(/values: \(entries /g)?.length, 2);
+    const captures = await runTreeSitter(directory, [
+      "query",
+      "queries/generated-highlights.scm",
+      "full.txt",
+    ]);
+    assertEquals(captures.match(/ - variable,/g)?.length, 3);
+  });
+});
+
+Deno.test("a nullable recursive source_file consumes delimiters and list elements", async () => {
+  const result = compile(
+    `
+      source_file = ("(" nested:source_file ")" gap tail:list)? ;
+      gap = "" ;
+      list = piece % separator ;
+      piece = "x"? ;
+      separator = ","? ;
+    `,
+    { name: "recursive", targets: ["tree-sitter"] },
+  );
+  assertEquals(result.diagnostics.map((d) => d.code).join(), "EMPTY_ONLY_RULE");
+  assert(result.bundle);
+  await withTreeSitter(result.bundle, async (directory) => {
+    await Deno.writeTextFile(`${directory}/nested.txt`, "(()xx,),x,");
+    const tree = await runTreeSitter(directory, ["parse", "nested.txt"]);
+    assertIncludes(tree, "nested: (source_file");
+    assertEquals(tree.match(/tail: \(list /g)?.length, 2);
+    assertEquals(tree.match(/\(piece /g)?.length, 3);
+    assertEquals(tree.match(/\(separator /g)?.length, 3);
+    const captures = await runTreeSitter(directory, [
+      "query",
+      "queries/generated-highlights.scm",
+      "nested.txt",
+    ]);
+    assertEquals(captures.match(/ - keyword,/g)?.length, 3);
+  });
 });
 
 Deno.test("generated Tree-sitter scanner enforces contextual guards", async () => {
@@ -293,9 +374,7 @@ Deno.test("generated Tree-sitter scanner enforces contextual guards", async () =
   assertEquals(result.diagnostics.length, 0);
   assert(result.bundle);
 
-  const directory = await Deno.makeTempDir();
-  try {
-    await applyBundle(result.bundle, { root: directory });
+  await withTreeSitter(result.bundle, async (directory) => {
     await Deno.writeTextFile(
       `${directory}/application.guarded`,
       "app:f x if y z",
@@ -308,8 +387,6 @@ Deno.test("generated Tree-sitter scanner enforces contextual guards", async () =
       `${directory}/terminator.guarded`,
       "end:value   ",
     );
-    await runTreeSitter(directory, ["generate"]);
-    await runTreeSitter(directory, ["build"]);
     const parsed = await runTreeSitter(directory, [
       "parse",
       "application.guarded",
@@ -317,9 +394,7 @@ Deno.test("generated Tree-sitter scanner enforces contextual guards", async () =
       "terminator.guarded",
     ]);
     assertNotIncludes(parsed, "ERROR");
-  } finally {
-    await Deno.remove(directory, { recursive: true });
-  }
+  });
 });
 
 Deno.test("generated Tree-sitter scanner resolves guarded alternatives together", async () => {
@@ -340,20 +415,29 @@ Deno.test("generated Tree-sitter scanner resolves guarded alternatives together"
   assertEquals(grammar.split("source_file: $ =>").length, 2);
   assertIncludes(grammar, "source_file: $ => $.module");
 
-  const directory = await Deno.makeTempDir();
-  try {
-    await applyBundle(result.bundle, { root: directory });
+  await withTreeSitter(result.bundle, async (directory) => {
     await Deno.writeTextFile(`${directory}/sample.alt`, "value: ax");
-    await runTreeSitter(directory, ["generate"]);
-    await runTreeSitter(directory, ["build"]);
     const parsed = await runTreeSitter(directory, ["parse", "sample.alt"]);
     assertIncludes(parsed, "(source_file ");
     assertIncludes(parsed, "(SHORT ");
     assertNotIncludes(parsed, "ERROR");
+  });
+});
+
+async function withTreeSitter(
+  bundle: GeneratedBundle,
+  verify: (directory: string) => Promise<void>,
+): Promise<void> {
+  const directory = await Deno.makeTempDir();
+  try {
+    await applyBundle(bundle, { root: directory });
+    await runTreeSitter(directory, ["generate"]);
+    await runTreeSitter(directory, ["build"]);
+    await verify(directory);
   } finally {
     await Deno.remove(directory, { recursive: true });
   }
-});
+}
 
 async function runTreeSitter(
   directory: string,

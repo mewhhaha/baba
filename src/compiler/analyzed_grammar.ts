@@ -21,7 +21,13 @@ export function analyzeRuntimeRules(
     matchingRules(rules, dependents, isExpressionProductive);
   const { members: nullableRules, iterations: nullableIterations } =
     matchingRules(rules, dependents, isExpressionNullable);
-  const facts = { nullableRules, productiveIterations, nullableIterations };
+  const emptyOnlyRules = new Set<RuleId>();
+  const facts = {
+    nullableRules,
+    emptyOnlyRules,
+    productiveIterations,
+    nullableIterations,
+  };
   if (diagnostics.some(isError)) return facts;
   const { members: nonemptyRules } = matchingRules(
     rules,
@@ -48,6 +54,7 @@ export function analyzeRuntimeRules(
       continue;
     }
     if (!nonemptyRules.has(rule.id)) {
+      emptyOnlyRules.add(rule.id);
       let message = `Rule '${rule.name}' can only derive empty text.`;
       if (rule.id === rootRule) {
         message = `Root rule '${rule.name}' can only derive empty text.`;
@@ -72,9 +79,9 @@ export function analyzeRuntimeRules(
 
 export function visitAnalyzedExpression(
   expression: AnalyzedExpression,
-  visit: (expression: AnalyzedExpression) => void,
+  visit: (expression: AnalyzedExpression) => void | false,
 ): void {
-  visit(expression);
+  if (visit(expression) === false) return;
   switch (expression.kind) {
     case "field":
     case "optional":
@@ -260,6 +267,12 @@ function ruleComponents(
   function enter(id: RuleId) {
     const edges: RuleId[] = [];
     visitAnalyzedExpression(rules[id].expression, (expression) => {
+      // Recursion through a required delimiter cannot derive empty text.
+      if (
+        nullable &&
+        (expression.kind === "sequence" || expression.kind === "separated") &&
+        !isExpressionNullable(expression, nullable)
+      ) return false;
       if (expression.kind !== "ref" || expression.reference.kind !== "rule") {
         return;
       }

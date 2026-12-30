@@ -29,6 +29,13 @@ identifier for `--name`. `TREE_SITTER_RESERVED_SYMBOL` reports a declaration
 that would overwrite the generated `source_file` root. An alias using the
 reserved name produces `METADATA_ALIAS_CONFLICT`.
 
+`TREE_SITTER_EMPTY_ONLY_ROOT` means the root can derive only empty text. Include
+a consuming alternative or select another root. Optional and repeated rules that
+can also consume input remain valid.
+
+`NULLABLE_RECURSIVE_CYCLE` warns when a cycle can repeat without consuming
+input. Required delimiters around a recursive reference break that cycle.
+
 ### Recovering an interrupted build
 
 Baba replaces files individually and updates `.baba-manifest.json` last. Deploy

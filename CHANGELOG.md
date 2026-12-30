@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Generate valid Tree-sitter rules for nullable roots, helpers and aliases,
+  including the README grammar. Reject roots that accept only empty text.
+  Exclude recursion through required delimiters from empty-cycle warnings.
 - Report shared grammar restrictions consistently for both targets and use
   current Tree-sitter conflict metadata in the conflict-resolution fixture.
 - Enforce the GPU plan's nesting budget in `CpuFrontend` and reject invalid

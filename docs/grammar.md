@@ -131,6 +131,12 @@ For Tree-sitter, `--name` must match `[A-Za-z_][A-Za-z0-9_]*`. Baba emits a
 single `source_file` entry for the root. The root rule may use that name. Other
 emitted rules, tokens and alias nodes must choose another name.
 
+Tree-sitter allows only the entry rule to match empty input. For a rule such as
+`module = statement* ;`, Baba makes the reference to `module` optional and
+requires at least one statement in the named node. Empty files have just the
+`source_file` root. Nested nullable rules and aliases also appear only when they
+consume input. The root must accept at least one nonempty input.
+
 ## Diagnostics
 
 Expected user failures are reported as structured diagnostics. Grammar syntax
