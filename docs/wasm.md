@@ -1,7 +1,7 @@
 # Wasm Target
 
-The Wasm target is Baba's public output target. It emits a small generic core
-Wasm module, an external grammar plan, and a small TypeScript adapter.
+Wasm is Baba's default target. It emits a generic core Wasm module, an external
+grammar plan and a TypeScript adapter.
 
 Default output:
 
@@ -86,7 +86,8 @@ The parser instance returned by `createParser({ bytes, plan })` or
   for a fixed `"lex"`, `"validate"`, or `"parse"` goal. `applyEdits` accepts
   sorted, non-overlapping UTF-16 ranges and returns exact lexer/parser work
   counters. Results retain immutable source snapshots, so tokens and cursors
-  returned for an older version remain valid after later edits.
+  returned for an older version remain valid after later edits. Call
+  `document.dispose()` when closing a document.
 - `reset()` and `dispose()`.
 
 Generated Wasm parser instances expose only the methods listed above.

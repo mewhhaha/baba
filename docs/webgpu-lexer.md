@@ -24,8 +24,8 @@ each DFA accepting state's ordered candidates. Plans with source-dependent
 guards are rejected.
 
 The design and the measurements are recorded in
-[ADR 0001](adr/0001-webgpu-lexer-backend.md). Regenerate the numbers with
-`deno task bench:webgpu-lexer`.
+[ADR 0001](https://github.com/mewhhaha/baba/blob/main/docs/adr/0001-webgpu-lexer-backend.md).
+Regenerate the numbers with `deno task bench:webgpu-lexer`.
 
 ## Using It
 
@@ -37,7 +37,8 @@ yourself and get raw records rather than a token tape.
 ```ts
 import { WebGpuLexer } from "@mewhhaha/baba/runtime/webgpu";
 
-// `plan` is the bytes of the generated wasm/parser.plan.
+const plan = await Deno.readFile("generated/wasm/parser.plan");
+const source = await Deno.readTextFile("input.txt");
 const lexer = await WebGpuLexer.create(plan);
 
 // UTF-16 code units, which is what the plan's spans are measured in.
@@ -94,6 +95,7 @@ check without acquiring a device:
 ```ts
 import { decodeLexerPlanTables } from "@mewhhaha/baba/runtime/webgpu";
 
+const plan = await Deno.readFile("generated/wasm/parser.plan");
 const tables = decodeLexerPlanTables(plan);
 if (!tables.guardFree) {
   console.error(tables.guardDiagnostics.join("; "));
@@ -151,10 +153,9 @@ Compare the current Wasm and GPU implementations with
 copy, `lex_all`, and an owned record copy. GPU total includes upload, command
 encoding, submission/map, and compact-record expansion. The generated
 `parser.lex()` returns a lazy token tape and handles channels and diagnostics,
-so its timings measure a different public surface. Earlier measurements and the
-retired quadratic scan are recorded in
-[ADR 0001](adr/0001-webgpu-lexer-backend.md); its older CPU rates and crossover
-are historical.
+so its timings measure a different public surface. See
+[ADR 0001](https://github.com/mewhhaha/baba/blob/main/docs/adr/0001-webgpu-lexer-backend.md)
+for historical measurements and the retired quadratic scan.
 
 ### Kernel Work
 

@@ -23,61 +23,22 @@ def summarize = [id, boost, sum];
 emit [1, 2, 3] => summarize;
 ```
 
-Output:
+## Run the Example
 
-```text
-[1, 2, 3, 9, 16, 25, 6]
-```
-
-## Recreate This Example
-
-All commands in this section assume your current directory is
-`examples/funcfuck`.
-
-Step 1: create the project directory.
+From the repository root, generate the parser and run the sample programs.
 
 ```sh
-mkdir -p examples/funcfuck/programs
 cd examples/funcfuck
-```
-
-Step 2: write the starting files:
-
-- `grammar.baba`: the Baba grammar.
-- `baba.json`: optional parser metadata.
-- `programs/*.ff`: sample source files.
-
-The generated files under `generated/` are ignored local artifacts. Regenerate
-them when you want to inspect or run the example.
-
-Step 3: generate the parser artifacts.
-
-```sh
 deno task generate
+deno task test
 ```
 
-That command creates:
+`interpreter.ts` loads `generated/wasm/parser.plan` and runs the CPU island
+frontend. It reports token, node and edge counts. To check a single program, run
+`deno task pipeline`, `deno task fanout` or `deno task window`.
 
-- `generated/.baba-manifest.json`: generated-file ownership manifest.
-- `generated/wasm/*`: generated Wasm lexer and island-frontend artifacts.
-
-Step 4: run `interpreter.ts` against the shared CPU frontend:
-
-The runner loads `generated/wasm/parser.plan`, executes the same island
-transducers used by the GPU backend, and reports the compact token/node/edge IR.
-
-Step 5: run the sample programs.
+Save the example above as `sample.ff` to try it directly.
 
 ```sh
-deno task pipeline
-deno task fanout
-deno task window
+deno run --allow-read interpreter.ts sample.ff
 ```
-
-Validate the generated plan and runner:
-
-```sh
-deno task check
-```
-
-`generated/` is a local build output; it does not need to be committed.

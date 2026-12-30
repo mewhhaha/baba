@@ -2,9 +2,9 @@
 
 Status: current metadata guide.
 
-Baba metadata is optional JSON loaded next to a grammar or passed through the
-CLI. It controls the island frontend, Tree-sitter grammar shaping, and editor
-query fragments without changing the grammar language itself.
+Pass optional JSON metadata with `--metadata baba.json` or supply the result of
+`parseMetadata()` as the API's `metadata` option. It controls the island
+frontend, Tree-sitter grammar and editor queries.
 
 ## Versioning
 
@@ -89,13 +89,11 @@ properties:
 - the dense transition table, contraction descriptors, output bounds, and packed
   plan fit the configured limits.
 
-`throughput` is optional. When it is `"strict"`, generation additionally
-requires exactly one root self-loop over a repeated island, an explicit
-`paired`, `separated`, or `terminated` boundary for that island, and proof that
-the repeated island does not contain itself as a placeholder. The resulting
-`rootLoopIsland` is stored in the execution plan rather than rediscovered by the
-runtime. GPU Duck uses this profile; Funcfuck remains on the general profile
-because its root has no single repeated-island loop.
+Omit `throughput` for the general profile used by both GPU Duck and Funcfuck.
+Set `"throughput": "strict"` for [Wasm parsing and validation](wasm.md#api). The
+root must repeat one terminated, terminal-only island with at most seven states.
+GPU Duck has a root loop but its declarations contain nested islands. Funcfuck
+has no single repeated root island.
 
 `limits.maxContractionRounds` is an explicit source-shape budget. Each pass
 resolves one additional level in a nested island chain. Lower values remove two
@@ -115,6 +113,7 @@ parallel DFA summary work. Inspect both before adopting the profile:
 ```ts
 import { inspectGpuFrontendPlan } from "@mewhhaha/baba/runtime/webgpu";
 
+const plan = await Deno.readFile("generated/wasm/parser.plan");
 const inspection = inspectGpuFrontendPlan(plan);
 if (inspection === null) {
   throw new Error("parser.plan has no version-3 GPU frontend section");
@@ -130,8 +129,8 @@ The semantic `opcode` is selected from Baba's shared catalog; metadata cannot
 inject WGSL. `primitives` and `operators` map source spellings to shared runtime
 operations. `scopes`, `namespaces`, `binders`, `references`, `patterns`, and
 `typeEntries` identify the grammar rules that participate in semantic passes.
-The profile is ignored only when it is absent. A malformed or ineligible profile
-fails generation with a `GPU_FRONTEND_*` diagnostic.
+Profile planning errors use `GPU_FRONTEND_*` codes. Strict profiles that fail
+the additional Wasm checks report `WASM_ISLAND_*`.
 
 See [WebGPU Frontend](webgpu-frontend.md) for runtime capacity behavior,
 performance-oriented grammar guidance, and comparison with other parallel parser

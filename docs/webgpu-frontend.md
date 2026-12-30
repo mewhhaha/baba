@@ -22,7 +22,6 @@ target, and compile the resulting `parser.plan` into a long-lived runtime:
 
 ```ts
 import {
-  CpuFrontend,
   inspectGpuFrontendPlan,
   WebGpuRuntime,
 } from "@mewhhaha/baba/runtime/webgpu";
@@ -37,6 +36,7 @@ const runtime = await WebGpuRuntime.create({
   powerPreference: "high-performance",
 });
 const frontend = await runtime.compileFrontend(plan);
+const source = await Deno.readTextFile("input.txt");
 const result = await frontend.ingest(source);
 
 if (!result.ok) {
@@ -67,17 +67,21 @@ allow a caller with tighter proven bounds to avoid worst-case allocation.
 ### Keeping the Syntax IR on the GPU
 
 Use the resident surface only when a downstream GPU pass understands Baba's flat
-buffer layout. Pass UTF-16 units directly when the caller already owns them:
+buffer layout. Before disposing the frontend, use a compute `pipeline` created
+on `runtime.device` and your chosen `workgroups` count. You can also pass a
+`Uint16Array` of UTF-16 code units as `source`.
 
 ```ts
-const resident = await frontend.ingestResident(sourceUnits);
+const { device } = runtime;
+const resident = await frontend.ingestResident(source);
 try {
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
   pass.setBindGroup(
     0,
     device.createBindGroup({
-      layout,
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: resident.buffer } },
       ],
@@ -103,8 +107,9 @@ submission rather than completion. Submit consumers to the same queue before
 `dispose()`; a reused slot waits for its pending submission before recycling or
 growing buffers.
 
-The [GPU Duck syntax overview](../examples/gpu-duck/resident_overview.ts) is a
-complete downstream consumer. From the repository root, after bootstrap:
+The
+[GPU Duck syntax overview](https://github.com/mewhhaha/baba/blob/main/examples/gpu-duck/resident_overview.ts)
+is a complete downstream consumer. From the repository root, after bootstrap:
 
 ```sh
 WGPU_BACKENDS=vulkan WGPU_POWER_PREF=high \
@@ -226,7 +231,8 @@ skewed chain.
 device:
 
 - `lexerStates`: a direct multiplier in the current parallel DFA summary pass;
-- `throughput` and `rootLoopIsland`: whether strict root-loop proofs succeeded;
+- `throughput`: the selected profile, `general` or `strict`;
+- `rootLoopIsland`: the repeated island ID or `null`, in either profile;
 - `parallelLongRegionIslands`: islands eligible for bounded chunk composition;
 - `maxCandidateMultiplicity`: the worst number of island candidates allocated
   per token;

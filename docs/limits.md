@@ -46,11 +46,9 @@ output intact on compilation errors.
 
 ## Runtime Limits
 
-Generated parser options can bound parser work:
-
-- `maxParserActions`.
-
-Exhaustion reports the structured `PARSER_TRACE_LIMIT` diagnostic.
+`maxParserActions` limits island transitions. It defaults to 1,000,000 and
+accepts positive safe integers. The Wasm adapter caps larger values at
+2,147,483,647. Exhaustion reports `PARSER_TRACE_LIMIT`.
 
 The generated Wasm adapter grows its internal token, stack, and cursor buffers
 as needed within WebAssembly memory limits. The lexer memo is
@@ -77,10 +75,9 @@ diagnostic, naming the byte count the call would need, the address-space limit,
 and the source size. It is returned from `parse()`, `validate()` and `lex()`,
 never thrown. Split oversized inputs and process them separately.
 
-Note that `maxParserActions` (default 1,000,000) usually binds first on a large
-source and reports `PARSER_TRACE_LIMIT`; raise it explicitly when parsing
-multi-megabyte inputs. `validate()` counts actions without storing an action
-trace, so raising the limit does not reserve additional linear memory.
+For large sources, raise `maxParserActions` if you encounter
+`PARSER_TRACE_LIMIT`. `validate()` counts actions without storing a trace, so
+raising the limit does not reserve additional linear memory.
 
 ## Cursor Traversal Cost
 

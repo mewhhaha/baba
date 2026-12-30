@@ -7,5 +7,5 @@ They are the runnable examples for the current package.
 
 - `funcfuck/`: generates parser artifacts for a small functional stream language
   and exercises the shared GPU frontend plan through its CPU oracle.
-- `gpu-duck/`: a constrained Duck-like grammar with explicit structural islands,
-  flat operator chains, and a runnable WebGPU-lexer-to-Wasm-parser handoff.
+- `gpu-duck/`: runs a Duck-like grammar with explicit structural islands and
+  flat operator chains through the WebGPU or CPU island frontend.

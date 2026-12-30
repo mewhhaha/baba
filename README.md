@@ -188,6 +188,8 @@ for Tree-sitter shaping and editor queries.
 
 ## CLI
 
+Here `baba` stands for `deno run --allow-read --allow-write @mewhhaha/baba/cli`.
+
 ```text
 baba <grammar.baba> --out generated
 baba check <grammar.baba>
@@ -236,11 +238,13 @@ Parser instances expose a Wasm-first runtime surface:
   for indexed access to token records.
 - `validate(source, options?)` runs output-free Rust island validation and
   returns diagnostics without building token objects or an object tree.
+- `createDocument(source, { goal })` maintains a lex, validation or parse result
+  across UTF-16 edits.
 
-Wasm parsing requires `gpuFrontend.throughput: "strict"`, one repeated root
-island, and a terminated terminal-only region with at most seven states. Other
-plans remain usable with `lex()`, but parser operations report that their plan
-is unsupported.
+Wasm parsing and validation require `gpuFrontend.throughput: "strict"`. The
+[root rule](docs/wasm.md#api) must repeat a single terminal-only region with at
+most seven states. Each region must consume its terminator exactly once at the
+end. Other plans support lexing only on the generated parser.
 
 ## Experimental WebGPU Frontend
 

@@ -223,10 +223,7 @@ unsafe fn rebuild_triple_lut(trans_base: usize, terminal_count: i32) {
             while c < t_count {
                 let tc = v128_load((raw_base + (c << 4)) as *const v128);
                 let idx = ab | (c << 6);
-                v128_store(
-                    (lut_base + (idx << 4)) as *mut v128,
-                    i8x16_swizzle(tc, pab),
-                );
+                v128_store((lut_base + (idx << 4)) as *mut v128, i8x16_swizzle(tc, pab));
                 c += 1;
             }
             b += 1;

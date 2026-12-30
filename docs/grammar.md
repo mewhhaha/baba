@@ -40,9 +40,10 @@ token ident priority 0 = /[A-Za-z_][A-Za-z0-9_]*/ ;
 Skips are trivia. Generated runtimes can preserve trivia when requested, but
 parser rules should describe significant syntax.
 
-Literal strings in rules are terminals too. If a literal and a named token can
-both match the same source text, Baba uses parser context during `parse()` when
-the grammar and metadata make the choice deterministic.
+Literal strings in rules are terminals too. At equal priority a literal wins
+over a named token of the same length. The Wasm parser keeps that choice even
+when it expects the named token. In the [Quick Start](../README.md#quick-start)
+grammar, `let let = 42;` fails because the second `let` is a keyword.
 
 ## Contextual Tokens
 
