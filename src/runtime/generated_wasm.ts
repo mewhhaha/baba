@@ -3839,27 +3839,25 @@ class ExternalRuleCursor implements RuleCursor {
   readonly tokenRange: Span;
   readonly childCount: number;
   readonly #tape: ExternalCursorTapeView;
-  readonly #ruleIndex: number;
   readonly #ruleId: number;
-  readonly #childStart: number;
+  // Only the root has rule children. Regions start at a token or child edge.
+  readonly #childStart: number | undefined;
   readonly #fieldStart: number;
   readonly #fieldCount: number;
   #childrenCache: readonly SyntaxCursor[] | undefined;
 
   constructor(
     tape: ExternalCursorTapeView,
-    ruleIndex: number,
     ruleId: number,
     name: string,
     span: Span,
     tokenRange: Span,
-    childStart: number,
+    childStart: number | undefined,
     childCount: number,
     fieldStart: number,
     fieldCount: number,
   ) {
     this.#tape = tape;
-    this.#ruleIndex = ruleIndex;
     this.#ruleId = ruleId;
     this.name = name;
     this.span = span;
@@ -3877,7 +3875,7 @@ class ExternalRuleCursor implements RuleCursor {
     ) {
       return undefined;
     }
-    return this.#tape.childForRule(this.#ruleIndex, this.#childStart, index);
+    return this.#tape.childForRule(this.#childStart, index);
   }
 
   children(): readonly SyntaxCursor[] {
@@ -3887,11 +3885,7 @@ class ExternalRuleCursor implements RuleCursor {
     const count = this.childCount;
     const children: SyntaxCursor[] = new Array(count);
     for (let index = 0; index < count; index++) {
-      const child = this.#tape.childForRule(
-        this.#ruleIndex,
-        this.#childStart,
-        index,
-      );
+      const child = this.#tape.childForRule(this.#childStart, index);
       if (child === undefined) {
         throw new Error("Cursor child edge is missing.");
       }
@@ -4005,8 +3999,11 @@ class ExternalCursorTapeView {
     let spanEnd = ruleRecords[base + 2];
     const tokenStart = ruleRecords[base + 3];
     const tokenEnd = ruleRecords[base + 4];
-    let childStart = tokenStart;
-    if (this.childRefs !== undefined) childStart = ruleRecords[base + 5];
+    let childStart: number | undefined;
+    if (ruleIndex !== 0) {
+      if (this.childRefs === undefined) childStart = tokenStart;
+      else childStart = ruleRecords[base + 5];
+    }
     const childCount = ruleRecords[base + 6];
     const fieldStart = ruleRecords[base + 7];
     const fieldCount = ruleRecords[base + 8];
@@ -4038,7 +4035,6 @@ class ExternalCursorTapeView {
     }
     const cursor = new ExternalRuleCursor(
       this,
-      ruleIndex,
       ruleId,
       name,
       span,
@@ -4052,12 +4048,8 @@ class ExternalCursorTapeView {
     return cursor;
   }
 
-  childForRule(
-    ruleIndex: number,
-    childStart: number,
-    index: number,
-  ): SyntaxCursor {
-    if (ruleIndex === 0) {
+  childForRule(childStart: number | undefined, index: number): SyntaxCursor {
+    if (childStart === undefined) {
       return this.ruleCursor(index + 1);
     }
     if (this.childRefs === undefined) {
@@ -4132,35 +4124,30 @@ class ExternalCursorTapeView {
     if (spec === undefined) {
       throw new Error("Cursor token references an unknown lexer spec.");
     }
-    let cursor: TokenCursor;
+    let text: string;
+    let kind: string;
     if (spec.type === "literal") {
-      cursor = {
-        type: "token",
-        tokenType: "literal",
-        kind: spec.value,
-        text: spec.value,
-        span: { start, end },
-        tokenIndex,
-      };
+      kind = spec.value;
+      text = spec.value;
     } else {
       if (spec.channel !== "main") {
         throw new Error("Cursor references an unknown named token.");
       }
-      let text: string;
+      kind = spec.name;
       if (typeof this.source === "string") {
         text = this.source.slice(start, end);
       } else {
         text = this.source.sliceUnchecked(start, end);
       }
-      cursor = {
-        type: "token",
-        tokenType: "named",
-        kind: spec.name,
-        text,
-        span: { start, end },
-        tokenIndex,
-      };
     }
+    const cursor: TokenCursor = {
+      type: "token",
+      tokenType: spec.type,
+      kind,
+      text,
+      span: { start, end },
+      tokenIndex,
+    };
     this.tokenCache[tokenIndex] = cursor;
     return cursor;
   }

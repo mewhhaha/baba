@@ -86,6 +86,11 @@ Deno.test("sparse Wasm cursor and tape reads follow retained edits across chunk 
           assert(rule?.type === "rule");
           const token = rule.child(1);
           assert(token?.type === "token");
+          assertEquals(parsed.cursor.child(index), rule);
+          assertEquals(rule.children()[1], token);
+          assertEquals(rule.field("name"), token);
+          assertEquals(token.tokenType, "named");
+          assertEquals(token.kind, "IDENT");
           let expected = "value";
           if (index === 511) expected = name;
           assertEquals(token.text, expected);
