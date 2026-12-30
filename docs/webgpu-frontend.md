@@ -68,14 +68,15 @@ There is no automatic CPU fallback and no partial program on failure. Use
 oracle or owns a fallback policy.
 
 Reuse the runtime to avoid repeating adapter and device setup. Frontends on one
-device share the island shader and compile each required pipeline once. Lexer
-plans with identical shader source also share pipelines, even during concurrent
-setup. The runtime keeps at most `maxCompiledPlans` lexer programs in its cache.
-A cache hit reports zero for shader module and pipeline creation. Each plan
-retains its own tables and each worker its own mutable buffers. Dispose a
-frontend when its session ends. Disposing the runtime also disposes every
-remaining frontend. Neither operation is allowed while an ingestion or resident
-result is active.
+device share the island shader and compile each required pipeline once, even
+when sessions start concurrently or use different grammars. Each frontend owns
+its plan and grow-only execution buffers. Dispose it when the session ends.
+
+The runtime caches up to `maxCompiledPlans` lexer contexts (eight by default).
+Disposing a frontend keeps its shared lexer cached. When the last user of a plan
+has finished, `(await runtime.compileLexer(planBytes)).dispose()` releases that
+slot. Disposing the runtime releases every remaining frontend and lexer. Finish
+active ingestions and dispose resident results before shutdown.
 
 `ingest()` sizes its device buffers before submission. An input that exceeds a
 buffer, binding, or dispatch limit raises `GpuFrontendCapacityError` naming the
@@ -218,6 +219,17 @@ The root can itself be a child of another island. Nodes starting at the same
 token are emitted parent first, regardless of the declaration order of the other
 islands.
 
+A child inherits its caller's closing boundary. For example, a child allowed to
+consume `")" "!"?` must stop after the `)` when that token closes its caller.
+The same child can consume the `!` under a competing caller without that
+boundary. A call to an active island at the same token and with the same limit
+cannot match again. A stricter limit constitutes a new call.
+
+The GPU rechecks a candidate when its summary can cross the caller's limit or
+when a cycle of leading calls can revisit the same token. Rechecking stays on
+the device and uses the configured round budget. Grammars without these cases,
+including GPU Duck and Funcfuck, use the summaries directly.
+
 The metadata shape and exact rejection behavior are documented under
 [GPU Frontend Profile](metadata.md#gpu-frontend-profile). GPU Duck and Funcfuck
 are complete profiles with different grammar shapes.
@@ -277,7 +289,8 @@ device:
 - `parallelLongRegionIslands`: candidates for bounded chunk composition before
   the forward-only check;
 - `maxCandidateMultiplicity`: the compiler's upper bound on island candidates
-  per token, including the root locator;
+  per token, including the root locator and any extra slots for recursive calls
+  with a narrower limit;
 - `denseTransitionBytes`: immutable device table size;
 - `contractionRounds`: the configured nested-island dispatch bound;
 - `scratchExpansionFactors`: worst-case region, candidate, summary, node, edge,
@@ -286,10 +299,12 @@ device:
 
 The executor reserves a dedicated root entry. It sizes the candidate buffers
 from the largest number of locators sharing a terminal, including the root
-locator only if another island calls it. Funcfuck needs one slot per token
-despite a compiler bound of two. GPU Duck needs all nine. Recognition scans the
-matching slots into dense candidate IDs. Both direct and indirect work wrap at
-65,535 workgroups per row.
+locator only if another island calls it. An unpaired island in a cycle of
+leading calls through a paired island can use a second slot at the same token.
+Regenerate plans for these grammars to update their reported bounds. Funcfuck
+needs one slot per token despite a compiler bound of two. GPU Duck needs all
+nine. Recognition scans the matching slots into dense candidate IDs. Both direct
+and indirect work wrap at 65,535 workgroups per row.
 
 If the Wasm shape check proves the entire root is a sequence of one terminated
 region, only the first syntax token and tokens after a terminator can start a

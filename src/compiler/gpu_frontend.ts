@@ -1,4 +1,7 @@
-import type { IslandCheck } from "../runtime/island_plan.ts";
+import {
+  type IslandCheck,
+  leadingIslandSlots,
+} from "../runtime/island_plan.ts";
 import type {
   Diagnostic,
   GpuFrontendBoundaryMetadata,
@@ -674,6 +677,7 @@ function compileExecutionPlan(
       users.push(id);
     }
   }
+  const slots = leadingIslandSlots(islands, boundaries);
   let candidatesPerToken = 1;
   for (const [terminal, pending] of starts.entries()) {
     if (!pending) continue;
@@ -683,7 +687,7 @@ function compileExecutionPlan(
       const found = firstTerminals[id];
       if (found[found.length - 1] === terminal) continue;
       found.push(terminal);
-      count++;
+      count += Math.max(1, slots[id]);
       for (const parent of parents[id]) pending.push(parent);
     }
     candidatesPerToken = Math.max(candidatesPerToken, count);

@@ -7,6 +7,7 @@ export const RUNTIME_SOURCES = {
   "src/targets/runtime/parser_plan_contract.ts": "parser-plan-contract",
   "src/runtime/wasm_plan.ts": "combined-wasm-parser-plan-format",
   "src/runtime/generated_wasm.ts": "generated-wasm-parser-loader",
+  "src/graph.ts": "island-component-traversal",
   "src/runtime/island_plan.ts": "island-parser-loader",
   "src/runtime/webgpu/frontend_plan.ts": "island-frontend-plan-decoder",
   "src/runtime/webgpu/frontend_contract.ts": "island-frontend-shared-contract",

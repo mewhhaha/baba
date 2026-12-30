@@ -653,20 +653,39 @@ Deno.test("Funcfuck reuses the GPU frontend transducer and semantic catalog", as
   }
 });
 
-function groupedIslandPlan(grammar: string, rules: string[], rounds: number) {
-  const metadata = rootIslandMetadata("group", ...rules);
+function islandPlan(grammar: string, rules: string[]) {
+  const metadata = rootIslandMetadata(...rules);
   assert(metadata.gpuFrontend);
-  metadata.gpuFrontend.islands[1].boundary = {
-    kind: "paired",
-    open: "(",
-    close: ")",
-  };
-  metadata.gpuFrontend.limits = { maxContractionRounds: rounds };
+  for (const island of metadata.gpuFrontend.islands) {
+    if (island.rule === "group") {
+      island.boundary = { kind: "paired", open: "(", close: ")" };
+    }
+  }
+  metadata.gpuFrontend.limits = { maxContractionRounds: 4 };
   const file = compile('skip WS = " " ; ' + grammar, { metadata }).bundle?.files
-    .find((file) => file.path === "wasm/parser.plan");
+    .find((f) => f.path === "wasm/parser.plan");
   assert(file?.encoding === "binary");
   return file.content;
 }
+
+// The same unpaired island starts twice on the opening token, first at
+// the incoming limit and again at the paired rule's closing token.
+const MIXED_CYCLE =
+  'module = maybe "!" ; maybe = group | "(" "a" ")" ; group = maybe ;';
+
+Deno.test("islands reserve a second slot only across a narrowing leading cycle", () => {
+  const plan = islandPlan(MIXED_CYCLE, ["maybe", "group"]);
+  const { execution, statistics } = decodeGpuFrontendPlan(plan);
+  assertEquals(execution.locators.length, 3);
+  assertEquals(execution.bounds.candidatesPerToken, 4);
+  assertEquals(statistics.maxCandidateMultiplicity, 4);
+  const result = CpuFrontend.create(plan).ingest("(a)!");
+  assert(result.ok);
+  assertEquals(
+    result.program.nodes.filter((_, i) => i % 8 === 0).join(),
+    "0,1,2,1",
+  );
+});
 
 async function compareIslandCases(
   cpu: CpuFrontend,
@@ -1084,23 +1103,67 @@ Deno.test("GPU and CPU frontend sessions return byte-identical compact IR", asyn
     ]);
     gpuGroups.dispose();
 
-    // A recursive root can start inside a group. Declaration order must
-    // not put a leaf before its wrapper at the same token.
-    const wrappers = groupedIslandPlan(
-      'module = group ; group = "(" ("!" module | child?) ")" ; child = leaf ; leaf = "a" "b" ;',
-      ["leaf", "child"],
-      4,
-    );
-    const gpuWrappers = await runtime.compileFrontend(wrappers);
-    await compareIslandCases(CpuFrontend.create(wrappers), gpuWrappers, [
-      ["(ab)", true],
-      ["(a b )", true],
-      ["(!())", true],
-      ["(!(ab))", false],
-      ["(a)", false],
-      ["(!)", false],
-    ]);
-    gpuWrappers.dispose();
+    const cases: [string, string[], [string, boolean][]][] = [
+      // A recursive root can start inside a group. Declaration order must
+      // not put a leaf before its wrapper at the same token.
+      [
+        'module = group ; group = "(" ("!" module | child?) ")" ; child = leaf ; leaf = "a" "b" ;',
+        ["group", "leaf", "child"],
+        [
+          ["(ab)", true],
+          ["(a b )", true],
+          ["(!())", true],
+          ["(!(ab))", false],
+          ["(a)", false],
+          ["(!)", false],
+        ],
+      ],
+      // A child whose limit depends on which competing parent wins.
+      [
+        'module = group "!" | sibling ; group = "(" wrapper ; sibling = "(" wrapper "q" ; wrapper = "a" leaf ; leaf = "x" ")" "!"? ;',
+        ["group", "sibling", "wrapper", "leaf"],
+        [["(ax)!", true], ["(ax)!q", true], ["( ax ) ! q", true], [
+          "(ax)",
+          false,
+        ]],
+      ],
+      [
+        'module = maybe ; maybe = group "x" | "(" "a" ")" ; group = maybe ;',
+        ["maybe", "group"],
+        [["(a)", true], [" ( a )  ", true], ["(a)x", true], ["(a)xx", false]],
+      ],
+      [MIXED_CYCLE, ["maybe", "group"], [["(a)!", true], ["( a ) !", true], [
+        "(a)",
+        false,
+      ]]],
+      [
+        'module = group "x" | tail ; group = "(" module ; tail = "a" ")" "x"? ;',
+        ["group", "tail"],
+        [["(a)x", true], ["(a) x", true], ["(a)xx", false]],
+      ],
+      // A failed suffix must retain the final iteration's diagnostic.
+      ['module = stmt+ "z" ; stmt = "a" ;', ["stmt"], [["aaaz", true], [
+        "aaaa",
+        false,
+      ], ["a ".repeat(310), false]]],
+      [
+        'module = first group "!" ; first = "x"+ (second extra)? ; group = second ; second = "(" "a" ")" ("!" "b")? ; extra = "!" ;',
+        ["first", "group", "second", "extra"],
+        [["xxx(a)!", true], ["x".repeat(300) + "(a)!", true], ["x(a)", false]],
+      ],
+      ['module = left* ; left = right "?" | "a" ; right = left "!" | "b" ;', [
+        "left",
+        "right",
+      ], [["a", true], ["b?", true], ["a!?", false], ["a!", false]]],
+    ];
+    for (const [grammar, rules, samples] of cases) {
+      const plan = islandPlan(grammar, rules);
+      const gpu = await runtime.compileFrontend(plan);
+      await compareIslandCases(CpuFrontend.create(plan), gpu, samples);
+      gpu.dispose();
+      // Each fixture owns its plan. Release the shared lexer slot as well.
+      (await runtime.compileLexer(plan)).dispose();
+    }
 
     const gpuDuckPlan = await examplePlan("gpu-duck");
     const gpuDuckSource = await Deno.readTextFile(

@@ -1,3 +1,4 @@
+import { leadingIslandSlots } from "../island_plan.ts";
 import { decodeCombinedWasmParserPlan } from "../wasm_plan.ts";
 import {
   GPU_FRONTEND_FORMAT,
@@ -161,14 +162,6 @@ export function decodeGpuFrontendPlanMetadata(
       `GPU frontend execution bound ${key}`,
     );
   }
-  if (
-    typeof bounds.candidatesPerToken === "number" &&
-    bounds.candidatesPerToken > locators.length
-  ) {
-    throw new Error(
-      `GPU frontend candidate multiplicity ${bounds.candidatesPerToken} exceeds its ${locators.length} boundary locators.`,
-    );
-  }
   const capacity = expectRecord(plan.capacity, "GPU frontend capacity");
   for (
     const key of [
@@ -232,6 +225,18 @@ export function decodeGpuFrontendPlanMetadata(
     );
   }
   const frontend = plan as unknown as GpuFrontendPlan;
+  if (frontend.execution.bounds.candidatesPerToken > locators.length) {
+    const slots = leadingIslandSlots(frontend.islands, frontend.boundaries);
+    let maximum = locators.length;
+    for (const count of slots) {
+      if (count === 2) maximum++;
+    }
+    if (frontend.execution.bounds.candidatesPerToken > maximum) {
+      throw new Error(
+        `GPU frontend candidate multiplicity ${bounds.candidatesPerToken} exceeds its ${maximum} boundary locators.`,
+      );
+    }
+  }
   const seen = new Set<number>();
   for (const region of frontend.execution.longRegions) {
     const id = region?.island;

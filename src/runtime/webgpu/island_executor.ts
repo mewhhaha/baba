@@ -1,4 +1,4 @@
-import { checkStrictIslandShape } from "../island_plan.ts";
+import { checkStrictIslandShape, leadingIslandSlots } from "../island_plan.ts";
 import type { CompactFrontendProgram } from "./frontend.ts";
 import { GpuFrontendCapacityError } from "./frontend_capacity.ts";
 import {
@@ -17,6 +17,7 @@ import {
   GPU_FRONTEND_TOKEN_WORDS as TOKEN_WORDS,
   type GpuFrontendDiagnosticRecord,
   type GpuFrontendPlan,
+  MAX_CONTRACTION_ROUNDS,
   MAX_PARALLEL_CHUNK_STATES,
   tokenDiagnostics,
 } from "./frontend_contract.ts";
@@ -554,17 +555,23 @@ function createIslandKernel(device: GPUDevice) {
   const pipelines = new Map<string, Promise<GPUComputePipeline>>();
   return {
     bindGroupLayout,
-    compile(entryPoint: string) {
-      let pending = pipelines.get(entryPoint);
+    compile(entryPoint: string, scoped: boolean) {
+      let key = entryPoint;
+      if (scoped) key += ":scoped";
+      let pending = pipelines.get(key);
       if (!pending) {
         pending = device.createComputePipelineAsync({
           layout: pipelineLayout,
-          compute: { module, entryPoint },
+          compute: {
+            module,
+            entryPoint,
+            constants: { SCOPED: Number(scoped) },
+          },
         }).catch((error) => {
-          pipelines.delete(entryPoint);
+          pipelines.delete(key);
           throw error;
         });
-        pipelines.set(entryPoint, pending);
+        pipelines.set(key, pending);
       }
       return pending;
     },
@@ -616,8 +623,14 @@ export class GpuIslandExecutor {
         device.limits.maxStorageBuffersPerShaderStage,
       );
     }
-    const { words: packedPlan, candidateMultiplicity, nested, longRegions } =
-      packPlan(plan);
+    const {
+      words: packedPlan,
+      candidateMultiplicity,
+      nested,
+      longRegions,
+      scoped,
+      recursiveRoot,
+    } = packPlan(plan);
     const planLimit = Math.min(
       device.limits.maxBufferSize,
       device.limits.maxStorageBufferBindingSize,
@@ -646,7 +659,12 @@ export class GpuIslandExecutor {
     const pipelines = new Map<string, GPUComputePipeline>();
     for (const [entryPoint, feature] of Object.entries(PIPELINE_FEATURES)) {
       if (!enabled[feature]) continue;
-      pipelines.set(entryPoint, await kernel.compile(entryPoint));
+      // Only contraction and selection ever need the bounded call stack.
+      const revisit = (scoped &&
+        (entryPoint === "contract_regions" ||
+          entryPoint === "reachability")) ||
+        (recursiveRoot && entryPoint === "contract_root");
+      pipelines.set(entryPoint, await kernel.compile(entryPoint, revisit));
     }
     const planBuffer = device.createBuffer({
       label: "baba gpu frontend island plan",
@@ -1479,6 +1497,47 @@ function mergePredecessor(
   table[index] = terminal;
 }
 
+// A caller's closer cannot change a child that never consumes an unmatched
+// closing token. Track the relative nesting depth through each DFA. Nested
+// paired calls are balanced. For other calls we prove the same lower bound
+// independently. Give up the shortcut when incoming depths disagree.
+function needsCallerLimit(plan: GpuFrontendPlan, nested: ReadonlySet<number>) {
+  const change = new Int8Array(plan.execution.denseTransitions.terminalSymbols);
+  let paired = false;
+  for (const [id, boundary] of plan.boundaries.entries()) {
+    if (boundary.kind !== "paired" && boundary.kind !== "separated") continue;
+    paired = true;
+    change[boundary.openTerminal] = 1;
+    change[boundary.closeTerminal] = -1;
+    const { states, startState } = plan.islands[id];
+    if (states[startState].transitions.some((t) => t.inputKind === "island")) {
+      return true;
+    }
+  }
+  if (!paired) return false;
+  for (const id of nested) {
+    const { kind } = plan.boundaries[id];
+    if (kind === "paired" || kind === "separated") continue;
+    const { states, startState } = plan.islands[id];
+    const depths: number[] = [];
+    depths[startState] = 0;
+    const pending = [startState];
+    for (const state of pending) {
+      for (const edge of states[state].transitions) {
+        let depth = depths[state];
+        if (edge.inputKind === "terminal") depth += change[edge.input];
+        if (depth < 0) return true;
+        const old = depths[edge.target];
+        if (old === undefined) {
+          depths[edge.target] = depth;
+          pending.push(edge.target);
+        } else if (old !== depth) return true;
+      }
+    }
+  }
+  return false;
+}
+
 function packPlan(plan: GpuFrontendPlan) {
   const headerWords = 21;
   const islandWords = 8;
@@ -1490,6 +1549,7 @@ function packPlan(plan: GpuFrontendPlan) {
   const islandPredecessors: number[] = [];
   let islandOnlyTransitionCount = 0;
   let reorder = false;
+  const slots = leadingIslandSlots(plan.islands, plan.boundaries);
   for (const island of plan.islands) {
     const incoming: number[] = [];
     incoming[island.startState] = 0;
@@ -1538,6 +1598,11 @@ function packPlan(plan: GpuFrontendPlan) {
   // In addition to its dedicated candidate a recursive root can also be
   // selected as a child. Only then does it need a per-token slot.
   const rootOnly = !nestedIslands.has(plan.rootIsland);
+  if (!rootOnly) {
+    for (const { island } of plan.execution.rootAnchors) {
+      nestedIslands.add(island);
+    }
+  }
   const locatorCounts = new Uint32Array(terminalSymbols);
   const predecessors: number[] = [];
   for (const locator of plan.execution.locators) {
@@ -1571,6 +1636,12 @@ function packPlan(plan: GpuFrontendPlan) {
   if (!root) throw new Error("Missing GPU frontend root locator.");
   if (rootOnly) {
     for (const terminal of root.startTerminals) locatorCounts[terminal] -= 1;
+  }
+  // Older version-3 plans counted only base locators. A mixed cycle can
+  // select one extra copy of an unpaired island at the opener.
+  for (const locator of plan.execution.locators) {
+    if (slots[locator.island] !== 2) continue;
+    for (const terminal of locator.startTerminals) locatorCounts[terminal]++;
   }
   let candidateMultiplicity = 1;
   for (const count of locatorCounts) {
@@ -1612,7 +1683,7 @@ function packPlan(plan: GpuFrontendPlan) {
   // general transducer compares lengths and rejects ties on overlapping exits.
   const loop = plan.execution.rootLoop;
   words[15] = 0xffffffff;
-  if (loop !== null) {
+  if (loop !== null && !slots[plan.rootIsland]) {
     const locator = plan.execution.locators.find((l) =>
       l.island === loop.island
     );
@@ -1702,7 +1773,8 @@ function packPlan(plan: GpuFrontendPlan) {
     words[islandBase + 3] = openTerminal;
     words[islandBase + 4] = closeTerminal;
     words[islandBase + 5] = globalState;
-    words[islandBase + 6] = Number(nestedIslands.has(island.id));
+    words[islandBase + 6] = Number(nestedIslands.has(island.id)) |
+      (slots[island.id] << 1);
     words[islandBase + 7] = longRegionStateCounts[island.id];
     for (const state of island.states) {
       const stateBase = stateOffset + globalState * stateWords;
@@ -1763,13 +1835,25 @@ function packPlan(plan: GpuFrontendPlan) {
     if (rootOnly && locator.island === plan.rootIsland) continue;
     for (const terminal of locator.startTerminals) {
       const slot = words[locatorCountOffset + terminal]++;
-      words[locatorOffset + terminal * candidateMultiplicity + slot] =
-        locator.island + 1;
+      const index = locatorOffset + terminal * candidateMultiplicity + slot;
+      words[index] = locator.island + 1;
+      if (slots[locator.island] === 2) {
+        words[index + 1] = words[index] | 0x80000000;
+        words[locatorCountOffset + terminal]++;
+      }
     }
   }
   const nested = nestedIslands.size > 0 &&
     plan.statistics.contractionRounds > 1;
-  return { words, candidateMultiplicity, nested, longRegions };
+  const scoped = slots.some(Boolean) || needsCallerLimit(plan, nestedIslands);
+  return {
+    words,
+    candidateMultiplicity,
+    nested,
+    longRegions,
+    scoped,
+    recursiveRoot: slots[plan.rootIsland] !== 0,
+  };
 }
 
 function decodeExecution(
@@ -2374,6 +2458,7 @@ struct ChildMatch {
   ambiguous: bool,
 }
 
+override SCOPED: bool = false;
 const CONTRACT = 0u;
 const SELECT_CHILDREN = 1u;
 const EMIT = 2u;
@@ -2404,10 +2489,124 @@ fn child_version(id: u32, base: u32, budget: u32, mode: u32) -> vec2<u32> {
   return vec2<u32>(candidate_word(id, base + 1u), candidate_word(id, base + 2u));
 }
 
+// A caller can stop an unpaired child at a closer that its ordinary run
+// consumed, or block an already active leading call. Revisit only that path
+// on the device. Each frame costs one round and emits no speculative nodes.
+struct CallFrame {
+  candidate: u32,
+  limit: u32,
+  cursor: u32,
+  state: u32,
+  next: u32,
+  best: u32,
+  target_state: u32,
+  events: u32,
+}
+
+fn active_caller(parent: u32, child: u32, limit: u32, mode: u32) -> bool {
+  let start = candidate_word(child, 1u);
+  let island = candidate_word(child, 0u);
+  var caller = parent;
+  loop {
+    if (candidate_word(caller, 1u) != start || candidate_word(caller, 15u) != limit) { break; }
+    if (candidate_word(caller, 0u) == island) { return true; }
+    if (mode != SELECT_CHILDREN || caller == 0u) { break; }
+    caller = candidate_word(caller, 9u);
+  }
+  return false;
+}
+
+fn revisit(
+  parent: u32, child: u32, limit: u32, budget: u32, mode: u32,
+) -> vec4<u32> {
+  if (active_caller(parent, child, limit, mode)) {
+    return vec4<u32>(0u, 0u, 0u, 0xffffffffu);
+  }
+  var stack: array<CallFrame, ${MAX_CONTRACTION_ROUNDS}>;
+  var end = 0u;
+  var depth = 0u;
+  var frame = CallFrame(child, limit, candidate_word(child, 1u),
+    island_word(candidate_word(child, 0u), 1u), 0u, 0u, 0u, 0u);
+  var farthest = 0u;
+  var context = 0xffffffffu;
+  loop {
+    let island = candidate_word(frame.candidate, 0u);
+    let cursor = frame.cursor;
+    if (cursor < frame.limit) {
+      if (frame.next == 0u && cursor >= farthest) {
+        farthest = cursor;
+        context = diagnostic_value(island, frame.state);
+      }
+      let symbol = u32(terminal(cursor));
+      if (depth + 1u < budget && frame.next < state_word(frame.state, 2u)) {
+        let edge = state_word(frame.state, 1u) + frame.next;
+        frame.next += 1u;
+        let nested = transition_word(edge, 0u);
+        let id = candidate_at_token_term(nested, cursor, symbol);
+        if (id == 0xffffffffu) { continue; }
+        var stop = frame.limit;
+        if ((island_word(nested, 2u) & 1u) != 0u) {
+          stop = candidate_word(id, 15u);
+          if (stop > frame.limit) { continue; }
+        }
+        stack[depth] = frame;
+        var blocked = active_caller(parent, id, stop, mode);
+        for (var i = depth + 1u; i > 0u; i -= 1u) {
+          let saved = stack[i - 1u];
+          if (saved.limit != stop || candidate_word(saved.candidate, 1u) != cursor) { break; }
+          if (saved.candidate == id) { blocked = true; break; }
+        }
+        if (blocked) { continue; }
+        depth += 1u;
+        frame = CallFrame(id, stop, cursor, island_word(nested, 1u), 0u, 0u, 0u, 0u);
+        continue;
+      }
+      let direct = dense_transition_word(frame.state, symbol, 9u) == 1u;
+      if (frame.best > 0u || direct) {
+        let after = next_syntax(cursor + 1u, frame.limit);
+        if (direct && frame.best == after) {
+          frame.cursor = 0xffffffffu;
+          continue;
+        }
+        if (frame.best > 0u) {
+          frame.cursor = frame.best;
+          frame.state = frame.target_state;
+        } else {
+          frame.cursor = after;
+          frame.state = dense_transition_word(frame.state, symbol, 7u);
+        }
+        frame.next = 0u;
+        frame.best = 0u;
+        frame.events += 1u;
+        continue;
+      }
+    }
+    let accepted = cursor <= frame.limit && frame.events > 0u &&
+      state_word(frame.state, 0u) == 1u &&
+      ((island_word(island, 2u) & 1u) == 0u || cursor == frame.limit);
+    if (depth == 0u) {
+      end = select(0u, cursor, accepted);
+      break;
+    }
+    depth -= 1u;
+    frame = stack[depth];
+    if (accepted) {
+      end = next_syntax(cursor, frame.limit);
+      if (end == frame.best) {
+        frame.cursor = 0xffffffffu;
+      } else if (end > frame.best) {
+        frame.best = end;
+        frame.target_state = transition_word(state_word(frame.state, 1u) + frame.next - 1u, 1u);
+      }
+    }
+  }
+  return vec4<u32>(end, frame.events, farthest, context);
+}
+
 // Match the CPU transducer in contraction, root linking, reachability and
 // emission. A tie rejects this path. A longer island beats a direct token.
 fn match_child(
-  state: u32, cursor: u32, symbol: u32, limit: u32,
+  parent: u32, state: u32, cursor: u32, symbol: u32, limit: u32,
   base: u32, budget: u32, mode: u32,
 ) -> ChildMatch {
   var best: ChildMatch;
@@ -2422,19 +2621,47 @@ fn match_child(
   for (var index = 0u; index < count; index += 1u) {
     let edge = first + index;
     let island = transition_word(edge, 0u);
-    let id = candidate_at_token_term(island, cursor, symbol);
+    var id = candidate_at_token_term(island, cursor, symbol);
     if (id == 0xffffffffu) { continue; }
-    if (mode == CONTRACT) {
-      if (candidate_word(id, 15u) == 0xffffffffu) { continue; }
-      if (candidate_word(id, 4u) != 0xfffffffdu) { best.stable = 0u; }
-      if (budget == 0u) { continue; }
-      let farthest = candidate_word(id, base + 3u);
-      if (farthest >= best.farthest) {
-        best.farthest = farthest;
-        best.context = candidate_word(id, base + 4u);
+    let flags = island_word(island, 6u);
+    let second = (flags & 4u) != 0u && mode != CONTRACT &&
+      candidate_word(id, 2u) == 1u && candidate_word(id, FINAL_SUMMARY) > budget;
+    if (mode == EMIT && second) { id += 1u; }
+    let natural = candidate_word(id, 15u);
+    if (natural == 0xffffffffu) { continue; }
+    if (mode == CONTRACT && candidate_word(id, 4u) != 0xfffffffdu) {
+      best.stable = 0u;
+    }
+    if (budget == 0u) { continue; }
+    var version = child_version(id, base, budget, mode);
+    var farthest = candidate_word(id, base + 3u);
+    var context = candidate_word(id, base + 4u);
+    if (SCOPED && mode != EMIT) {
+      let bounded = natural > limit;
+      if (bounded && (island_word(island, 2u) & 1u) != 0u) { continue; }
+      // Selection may use an earlier contract version. Its reads are
+      // covered by the high-water mark, except in reused root chain slots.
+      var crossed = farthest >= limit;
+      if (mode == SELECT_CHILDREN) {
+        crossed = candidate_word(id, 3u) >= limit || plan[14u] == island + 1u;
+      }
+      let leading = flags >= 2u && candidate_word(parent, 1u) == cursor &&
+        island_word(candidate_word(parent, 0u), 6u) >= 2u;
+      if (leading || (bounded && crossed)) {
+        let run = revisit(parent, id, min(limit, natural), budget, mode);
+        version = run.xy;
+        farthest = run.z;
+        context = run.w;
+        best.stable = 0u;
+      } else if (bounded) {
+        // Only trivia lay between the closing token and this end.
+        version.x = min(version.x, limit);
       }
     }
-    let version = child_version(id, base, budget, mode);
+    if (mode == CONTRACT && context != 0xffffffffu && farthest >= best.farthest) {
+      best.farthest = farthest;
+      best.context = context;
+    }
     let end = version.x;
     if (end <= cursor || end > limit) { continue; }
     if (best.end != 0u) {
@@ -2448,6 +2675,7 @@ fn match_child(
       }
     }
     best.candidate = id;
+    if (mode == SELECT_CHILDREN && second) { best.candidate += 1u; }
     best.transition = edge;
     best.end = end;
     best.events = version.y;
@@ -2486,7 +2714,9 @@ fn region_limit_term(island: u32, start: u32, token_terminal: u32) -> u32 {
     if (close == 0xffffffffu) {
       return 0xffffffffu;
     }
-    return close + 1u;
+    // Active calls compare syntax limits. Trivia after the closer must not
+    // make a second call at the same token appear to have a narrower scope.
+    return next_syntax(close + 1u, arena[1u]);
   }
   return arena[1u];
 }
@@ -2516,7 +2746,7 @@ fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
       let valid_terminal = token_terminal >= 0i &&
         u32(token_terminal) < terminal_symbols;
       let child = match_child(
-        state, cursor, u32(token_terminal), limit, child_base, budget, CONTRACT,
+        candidate, state, cursor, u32(token_terminal), limit, child_base, budget, CONTRACT,
       );
       dependencies_stable &= child.stable;
       if (child.context != 0xffffffffu && child.farthest >= farthest) {
@@ -2547,6 +2777,9 @@ fn summarize_region(candidate: u32, child_base: u32) -> RegionSummary {
         if (is_root) {
           set_candidate_word(child_candidate, 2u, arena[21u]);
           set_candidate_word(child_candidate, FINAL_SUMMARY, arena[21u]);
+          set_candidate_word(child_candidate, FINAL_SUMMARY + 1u, child.end);
+          set_candidate_word(child_candidate, FINAL_SUMMARY + 2u, child.events);
+          set_candidate_word(child_candidate, 9u, 0u);
           arena[arena[18u] + cursor] = events;
           arena[arena[19u] + cursor] = child_candidate;
           arena[arena[25u] + cursor] = transition_word(child.transition, 2u);
@@ -2728,11 +2961,15 @@ fn regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     dispatch_params.output_offset + token_index
   ] + 1u + slot;
   arena[lookup_cell] = candidate;
-  let island = located - 1u;
-  let limit = region_limit_term(island, token_index, term_u);
+  let island = (located & 0x7fffffffu) - 1u;
+  var limit = 0xffffffffu;
+  if ((located & 0x80000000u) == 0u) {
+    limit = region_limit_term(island, token_index, term_u);
+  }
   set_candidate_word(candidate, 0u, island);
   set_candidate_word(candidate, 1u, token_index);
   set_candidate_word(candidate, 2u, 0u);
+  set_candidate_word(candidate, 3u, 0u);
   set_candidate_word(candidate, 4u, 0xffffffffu);
   for (var w = 5u; w < 15u; w += 1u) {
     set_candidate_word(candidate, w, 0u);
@@ -2772,11 +3009,14 @@ fn contract_regions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     return;
   }
   let summary = summarize_region(candidate, read_base);
+  if (SCOPED) {
+    set_candidate_word(candidate, 3u, max(candidate_word(candidate, 3u), summary.diagnostic_position));
+  }
   // Zero rejects. For an accepted span retain the first budget at which
   // this version became available. Most candidates never need a snapshot.
   var since = summary.accepted * (round + 1u);
   var previous = 0u;
-  if (round > 0u && island_word(candidate_word(candidate, 0u), 6u) != 0u) {
+  if (round > 0u && (island_word(candidate_word(candidate, 0u), 6u) & 1u) != 0u) {
     previous = candidate_word(candidate, read_base);
   }
   if (previous != 0u) {
@@ -2938,6 +3178,7 @@ fn contract_long_region(candidate: u32, lane: u32) {
   let kind = island_word(island, 2u);
   if ((kind == 1u || kind == 3u) && end != limit) { accepted = 0u; }
   let diagnostic_context = diagnostic_value(island, diagnostic_state);
+  set_candidate_word(candidate, 3u, diagnostic_position);
   for (var base = 5u; base <= FINAL_SUMMARY; base += 5u) {
     set_candidate_word(candidate, base, accepted);
     set_candidate_word(candidate, base + 1u, end);
@@ -3034,7 +3275,7 @@ fn root_chain_start() {
     let token_terminal = terminal(cursor);
     let valid_terminal = token_terminal >= 0i && u32(token_terminal) < plan[11u];
     let child = match_child(
-      state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, arena[21u], CONTRACT,
+      0u, state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, arena[21u], CONTRACT,
     );
     if (child.ambiguous) { return; }
     if (child.end > 0u) {
@@ -3134,7 +3375,15 @@ fn contract_root() {
   if (arena[0u] != 0u) {
     return;
   }
-  let summary = summarize_region(0u, FINAL_SUMMARY);
+  var summary: RegionSummary;
+  loop {
+    summary = summarize_region(0u, FINAL_SUMMARY);
+    if (arena[30u] == 0xffffffffu ||
+      (summary.accepted != 0u && next_syntax(summary.end, arena[1u]) == arena[1u])) { break; }
+    // A chain skips the diagnostic sites of its later members. On a
+    // failed root, visit each member once to report the farthest one.
+    arena[30u] = 0xffffffffu;
+  }
   let base = FINAL_SUMMARY;
   set_candidate_word(0u, base, summary.accepted);
   set_candidate_word(0u, base + 1u, summary.end);
@@ -3207,6 +3456,7 @@ fn select_root_chain(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let start = candidate_word(candidate, 1u);
     set_candidate_word(candidate, 2u, arena[21u]);
     set_candidate_word(candidate, FINAL_SUMMARY, arena[21u]);
+    set_candidate_word(candidate, 9u, 0u);
     arena[arena[18u] + start] = arena[31u] + distance;
     arena[arena[19u] + start] = candidate;
     arena[arena[25u] + start] = dense_transition_word(
@@ -3236,7 +3486,7 @@ fn mark_region_children(candidate: u32, round: u32) {
     let valid_terminal = token_terminal >= 0i &&
       u32(token_terminal) < terminal_symbols;
     let child = match_child(
-      state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, budget, SELECT_CHILDREN,
+      candidate, state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, budget, SELECT_CHILDREN,
     );
     if (child.ambiguous) { return; }
     if (child.end > 0u) {
@@ -3244,6 +3494,10 @@ fn mark_region_children(candidate: u32, round: u32) {
       set_candidate_word(child.candidate, FINAL_SUMMARY + 1u, child.end);
       set_candidate_word(child.candidate, FINAL_SUMMARY + 2u, child.events);
       set_candidate_word(child.candidate, 2u, budget);
+      if (SCOPED) {
+        set_candidate_word(child.candidate, 9u, candidate);
+        set_candidate_word(child.candidate, 15u, min(limit, candidate_word(child.candidate, 15u)));
+      }
       if (budget > 1u) { signal_next_round(round); }
       cursor = child.end;
       state = transition_word(child.transition, 1u);
@@ -3545,7 +3799,7 @@ fn emit_region(candidate: u32) {
     cursor = next_syntax(cursor, limit);
     let token_terminal = terminal(cursor);
     let child = match_child(
-      state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, budget, EMIT,
+      candidate, state, cursor, u32(token_terminal), limit, FINAL_SUMMARY, budget, EMIT,
     );
     let edge_base = edges_arena_offset + (edge_offset + ordinal) * EDGE_WORDS;
     if (child.end > 0u) {
@@ -3630,7 +3884,7 @@ fn emit_long_region(candidate: u32, lane: u32) {
   let state_count = island_word(island, 7u);
   let state_offset = island_word(island, 5u);
   let start = candidate_word(candidate, 1u);
-  let limit = long_region_limit(candidate);
+  let limit = candidate_word(candidate, FINAL_SUMMARY + 1u);
   let region_length = limit - start;
   let chunk_size = (region_length + 255u) / 256u;
   let chunk_start = min(limit, start + lane * chunk_size);

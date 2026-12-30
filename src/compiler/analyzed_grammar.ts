@@ -1,3 +1,4 @@
+import { stronglyConnected } from "../graph.ts";
 import { isError } from "../errors.ts";
 import type { Diagnostic } from "../ast.ts";
 import { matchingRules } from "./grammar_analysis.ts";
@@ -245,72 +246,31 @@ function collectNullableRecursiveCycleDiagnostics(
   }
 }
 
-/**
- * Iterative Tarjan traversal. Grammar reference chains can be much longer
- * than the host call stack. With a nullable filter, emit only actual cycles.
- */
 function ruleComponents(
   rules: readonly AnalyzedRule[],
   reachable: ReadonlySet<RuleId>,
   nullable?: ReadonlySet<RuleId>,
 ): RuleId[][] {
-  const components: RuleId[][] = [];
-  const index = new Uint32Array(rules.length);
-  const low = new Uint32Array(rules.length);
-  const active = new Uint8Array(rules.length);
-  const stack: RuleId[] = [];
-  const frames: { id: RuleId; edges: RuleId[]; next: number }[] = [];
-  let serial = 0;
-
-  function enter(id: RuleId) {
-    const edges: RuleId[] = [];
-    visitAnalyzedExpression(rules[id].expression, (expression) => {
-      // Recursion through a required delimiter cannot derive empty text.
-      if (
-        nullable &&
-        (expression.kind === "sequence" || expression.kind === "separated") &&
-        !isExpressionNullable(expression, nullable)
-      ) return false;
-      if (expression.kind !== "ref" || expression.reference.kind !== "rule") {
-        return;
-      }
-      const target = expression.reference.ruleId;
-      if (!nullable || nullable.has(target)) edges.push(target);
-    });
-    index[id] = low[id] = ++serial;
-    active[id] = 1;
-    stack.push(id);
-    frames.push({ id, edges, next: 0 });
-  }
-
-  for (const rule of rules) {
-    if (
-      index[rule.id] || !reachable.has(rule.id) ||
-      (nullable && !nullable.has(rule.id))
-    ) continue;
-    enter(rule.id);
-    while (frames.length) {
-      const frame = frames[frames.length - 1];
-      const { id, edges } = frame;
-      if (frame.next < edges.length) {
-        const target = edges[frame.next++];
-        if (!index[target]) enter(target);
-        else if (active[target]) low[id] = Math.min(low[id], index[target]);
-        continue;
-      }
-
-      frames.pop();
-      if (frames.length) {
-        const parent = frames[frames.length - 1].id;
-        low[parent] = Math.min(low[parent], low[id]);
-      }
-      if (low[id] !== index[id]) continue;
-      const component = stack.splice(stack.lastIndexOf(id)).reverse();
-      for (const member of component) active[member] = 0;
-      if (!nullable || component.length > 1 || edges.includes(id)) {
-        components.push(component);
-      }
-    }
-  }
-  return components;
+  return stronglyConnected(
+    rules.length,
+    (id) => {
+      const edges: RuleId[] = [];
+      visitAnalyzedExpression(rules[id].expression, (expression) => {
+        // Recursion through a required delimiter cannot derive empty text.
+        if (
+          nullable &&
+          (expression.kind === "sequence" || expression.kind === "separated") &&
+          !isExpressionNullable(expression, nullable)
+        ) return false;
+        if (expression.kind !== "ref" || expression.reference.kind !== "rule") {
+          return;
+        }
+        const target = expression.reference.ruleId;
+        if (!nullable || nullable.has(target)) edges.push(target);
+      });
+      return edges;
+    },
+    (id) => reachable.has(id) && (!nullable || nullable.has(id)),
+    nullable !== undefined,
+  );
 }

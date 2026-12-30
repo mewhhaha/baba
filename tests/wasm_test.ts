@@ -580,6 +580,7 @@ Deno.test("runtime manifest contains only active Wasm sources", async () => {
       "parser-plan-contract",
       "combined-wasm-parser-plan-format",
       "generated-wasm-parser-loader",
+      "island-component-traversal",
       "island-parser-loader",
       "island-frontend-plan-decoder",
       "island-frontend-shared-contract",

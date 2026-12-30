@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Respect caller boundaries and active recursion in nested GPU islands that
+  share a starting token. Regenerate plans for cycles of leading calls through
+  paired and unpaired islands. Report the failing iteration of a repeated root
+  even when the GPU consumes the loop in one step.
 - Bound repeated CPU frontend lexer scans on long failed matches. Report the
   first 1,024 lexical and delimiter errors in source order on both host
   frontends. Fix GPU delimiter matching after an unmatched closer.

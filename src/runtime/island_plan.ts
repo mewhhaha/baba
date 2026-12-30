@@ -1,3 +1,4 @@
+import { stronglyConnected } from "../graph.ts";
 import type {
   GpuFrontendExecutionPlan,
   GpuFrontendPlan,
@@ -46,6 +47,42 @@ export type IslandCheck =
       "rootLoop" | "longRegions"
     >;
   };
+
+// A cycle of leading calls can revisit the same token. Zero marks an
+// acyclic island. A cyclic island normally needs one candidate. If the
+// cycle passes a paired boundary, an unpaired island can appear once
+// under the incoming limit and again under this token's own closer.
+export function leadingIslandSlots(
+  islands: GpuFrontendPlan["islands"],
+  boundaries: GpuFrontendPlan["boundaries"],
+): Uint8Array {
+  const slots = new Uint8Array(islands.length);
+  const components = stronglyConnected(
+    islands.length,
+    (id) => {
+      const { states, startState } = islands[id];
+      const children: number[] = [];
+      for (const edge of states[startState].transitions) {
+        if (edge.inputKind === "island") children.push(edge.input);
+      }
+      return children;
+    },
+    undefined,
+    true,
+  );
+  function paired(id: number) {
+    const { kind } = boundaries[id];
+    return kind === "paired" || kind === "separated";
+  }
+  for (const group of components) {
+    const narrows = group.some(paired);
+    for (const id of group) {
+      slots[id] = 1;
+      if (narrows && !paired(id)) slots[id] = 2;
+    }
+  }
+  return slots;
+}
 
 export interface StrictIslandShape {
   readonly root: GpuIslandTransducerPlan;

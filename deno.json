@@ -50,6 +50,7 @@
       "src/compiler/regex/parser.ts",
       "src/errors.ts",
       "src/grammar.ts",
+      "src/graph.ts",
       "src/grammar_parser_wasm_bytes.ts",
       "src/metadata.ts",
       "src/mod.ts",
