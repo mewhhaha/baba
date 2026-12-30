@@ -30,6 +30,7 @@
  * assertion only has to separate linear from quadratic, not measure throughput.
  */
 
+import { cpuUsage } from "node:process";
 import { assert, assertEquals, compile } from "./helpers.ts";
 import { CpuReferenceLexer } from "../scripts/webgpu_lexer_cpu_reference.ts";
 import { wasmCoreRuntimeBytes } from "../src/targets/runtime/wasm_core_runtime_bytes.ts";
@@ -171,14 +172,6 @@ Deno.test("lex_all stays within a linear cost envelope on the backtracking shape
     errorHeavyPlan(),
   );
 
-  // The bound is a RATIO against ordinary source of the same length on the same
-  // grammar, not an absolute millisecond budget, so it does not depend on the
-  // speed of the machine running it. Measured on the unfixed engine the ratio
-  // at 32,768 units is about 2,900x; measured on the fixed engine it is under
-  // 2x. `MAX_RATIO` sits far above the latter and far below the former, so a
-  // wide margin of scheduling noise cannot flip the verdict in either
-  // direction, while any return of the quadratic scan fails it outright.
-  const MAX_RATIO = 25;
   const UNITS = 32768;
 
   const pathological = toUnits('"\\'.repeat(UNITS / 2));
@@ -189,23 +182,7 @@ Deno.test("lex_all stays within a linear cost envelope on the backtracking shape
   }
   const ordinary = toUnits(ordinaryText.slice(0, UNITS));
 
-  const [ordinaryMs, pathologicalMs] = pairedLexTimes(
-    lexer,
-    ordinary,
-    pathological,
-  );
-  const ratio = pathologicalMs / ordinaryMs;
-
-  assert(
-    ratio < MAX_RATIO,
-    `lex_all on ${UNITS} units of the backtracking shape took ${
-      pathologicalMs.toFixed(2)
-    } ms against ${
-      ordinaryMs.toFixed(2)
-    } ms for ordinary source of the same length (ratio ${
-      ratio.toFixed(1)
-    }x, bound ${MAX_RATIO}x). Check the (position, state) memo and host contention.`,
-  );
+  assertLexCost(lexer, ordinary, pathological, "escaped string", 25);
 });
 
 /**
@@ -332,14 +309,6 @@ Deno.test("lex_all still matches the same repeated groups when they terminate", 
 });
 
 Deno.test("lex_all stays within a linear cost envelope on repeated-group backtracking", () => {
-  // Same construction as the escaped-string bound above: a RATIO against input
-  // of the same length on the SAME grammar, so it does not depend on machine
-  // speed. Measured at 16,384 units on the fixed engine the ratios are 5.0x
-  // (pair run), 6.1x (hex run) and 13.9x (base64 run); on the engine with a
-  // per-position memo the pathological side alone is 1,430-1,450 ms against
-  // about 0.15-0.20 ms for the terminated input, i.e. ratios near 10,000x.
-  // `MAX_RATIO` sits far above the former and far below the latter.
-  const MAX_RATIO = 60;
   const UNITS = 16384;
 
   for (const shape of REPEATED_GROUP_SHAPES) {
@@ -350,38 +319,46 @@ Deno.test("lex_all stays within a linear cost envelope on repeated-group backtra
     const terminated = toUnits(shape.terminated(UNITS));
     const unterminated = toUnits(shape.unterminated(UNITS));
 
-    const [terminatedMs, unterminatedMs] = pairedLexTimes(
-      lexer,
-      terminated,
-      unterminated,
-    );
-    const ratio = unterminatedMs / terminatedMs;
-
-    assert(
-      ratio < MAX_RATIO,
-      `lex_all on ${UNITS} units of ${shape.name} without a terminator took ${
-        unterminatedMs.toFixed(2)
-      } ms against ${
-        terminatedMs.toFixed(2)
-      } ms for terminated input of the same length (ratio ${
-        ratio.toFixed(1)
-      }x, bound ${MAX_RATIO}x). Check the (position, state) memo and host contention.`,
-    );
+    assertLexCost(lexer, terminated, unterminated, shape.name, 60);
   }
 });
 
-// Interleave both inputs and compare their lower quartiles. A scheduler pause
-// adds time and is more likely during the longer, unterminated scan.
-function pairedLexTimes(
+// Measure CPU time for the whole reference call, including record copies.
+// A scheduler pause can cost many times the duration of a short Wasm scan.
+// When the CPU clock is too coarse, use elapsed time for both inputs.
+function assertLexCost(
   lexer: CpuReferenceLexer,
   ordinary: Uint16Array,
   pathological: Uint16Array,
+  name: string,
+  maxRatio: number,
 ) {
-  const control: number[] = [];
-  const stress: number[] = [];
-  for (let trial = 0; trial < 11; trial++) {
-    control.push(lexer.lex(ordinary).timings.lexAllMs);
-    stress.push(lexer.lex(pathological).timings.lexAllMs);
+  assertEquals(pathological.length, ordinary.length);
+  let clock: "cpu" | "wall" = "cpu";
+  function measure(input: Uint16Array) {
+    const start = cpuUsage();
+    const { timings } = lexer.lex(input);
+    const { user, system } = cpuUsage(start);
+    if (user + system === 0) clock = "wall";
+    return { cpu: (user + system) / 1000, wall: timings.totalMs };
   }
-  return [control, stress].map((times) => times.sort((a, b) => a - b)[2]);
+  const control = [];
+  const stress = [];
+  for (let trial = 0; trial < 11; trial++) {
+    control.push(measure(ordinary));
+    stress.push(measure(pathological));
+  }
+  // Compare the lower quartiles to limit the effect of unrelated GC work.
+  const [ordinaryMs, pathologicalMs] = [control, stress].map((samples) =>
+    samples.map((t) => t[clock]).sort((a, b) => a - b)[2]
+  );
+  const ratio = pathologicalMs / ordinaryMs;
+  assert(
+    ratio < maxRatio,
+    `Lexing ${pathological.length} units of ${name} took ${
+      pathologicalMs.toFixed(2)
+    } ms against ${ordinaryMs.toFixed(2)} ms on ordinary input (ratio ${
+      ratio.toFixed(1)
+    }x, bound ${maxRatio}x). Check the (position, state) memo.`,
+  );
 }
