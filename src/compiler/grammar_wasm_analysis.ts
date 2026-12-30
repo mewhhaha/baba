@@ -63,7 +63,7 @@ export function analyzeGrammarDocumentForWasm(
     reachableLiterals,
   } = analyzeReachability(source, options.rootRule);
   const { diagnostics, literals } = source;
-  collectWasmSubsetDiagnostics(document, source, diagnostics);
+  collectRuntimeSubsetDiagnostics(document, source, diagnostics);
 
   const context: ConversionContext = {
     diagnostics,
@@ -250,7 +250,7 @@ function convertReference(
       code: "GRAMMAR_UNSUPPORTED_EOF_REFERENCE",
       severity: "error",
       message:
-        `Reference '${expression.name}' resolves to a grammar literal that the current Wasm parser plan does not encode as a named reference.`,
+        `The shared grammar plan cannot reference the literal '${expression.name}' by name.`,
       span: expression.span,
     });
     return { kind: "unknown", name: expression.name };
@@ -258,7 +258,7 @@ function convertReference(
   return expression.reference;
 }
 
-function collectWasmSubsetDiagnostics(
+function collectRuntimeSubsetDiagnostics(
   document: GrammarDocument,
   source: AnalyzerContext,
   diagnostics: Diagnostic[],
@@ -286,7 +286,7 @@ function collectWasmSubsetDiagnostics(
         code: "GRAMMAR_UNSUPPORTED_SYNC_ANNOTATION",
         severity: "error",
         message:
-          `Rule '${declaration.name}' declares sync recovery, but the current Wasm parser plan does not encode sync sets.`,
+          `The shared grammar plan does not support sync recovery for rule '${declaration.name}'.`,
         span: annotation.span,
       });
     }
@@ -303,45 +303,38 @@ function collectUnsupportedDeclarationDiagnostic(
   declaration: GrammarDeclaration,
   diagnostics: Diagnostic[],
 ): void {
-  if (declaration.kind === "mode") {
-    diagnostics.push({
-      code: "GRAMMAR_UNSUPPORTED_LEXER_MODE_DECLARATION",
-      severity: "error",
-      message:
-        `Lexer mode '${declaration.name}' cannot be encoded in the current Wasm parser plan.`,
-      span: declaration.span,
-    });
-    return;
+  let code: string;
+  let message: string;
+  switch (declaration.kind) {
+    case "mode":
+      code = "GRAMMAR_UNSUPPORTED_LEXER_MODE_DECLARATION";
+      message =
+        `The shared grammar plan does not support lexer mode '${declaration.name}'.`;
+      break;
+    case "layout":
+      code = "GRAMMAR_UNSUPPORTED_LAYOUT_DECLARATION";
+      message =
+        `The shared grammar plan does not support layout '${declaration.name}'.`;
+      break;
+    case "import":
+      code = "GRAMMAR_UNSUPPORTED_IMPORT_DECLARATION";
+      message =
+        `Compose import '${declaration.source}' before generating a parser.`;
+      break;
+    case "extend":
+      code = "GRAMMAR_UNSUPPORTED_EXTENSION_DECLARATION";
+      message =
+        `Compose the extension for '${declaration.target}' before generating a parser.`;
+      break;
+    default:
+      return;
   }
-  if (declaration.kind === "layout") {
-    diagnostics.push({
-      code: "GRAMMAR_UNSUPPORTED_LAYOUT_DECLARATION",
-      severity: "error",
-      message:
-        `Layout declaration '${declaration.name}' cannot be encoded in the current Wasm parser plan.`,
-      span: declaration.span,
-    });
-    return;
-  }
-  if (declaration.kind === "import") {
-    diagnostics.push({
-      code: "GRAMMAR_UNSUPPORTED_IMPORT_DECLARATION",
-      severity: "error",
-      message:
-        `Import '${declaration.source}' must be composed before Wasm generation.`,
-      span: declaration.span,
-    });
-    return;
-  }
-  if (declaration.kind === "extend") {
-    diagnostics.push({
-      code: "GRAMMAR_UNSUPPORTED_EXTENSION_DECLARATION",
-      severity: "error",
-      message:
-        `Extension for '${declaration.target}' must be composed before Wasm generation.`,
-      span: declaration.span,
-    });
-  }
+  diagnostics.push({
+    code,
+    severity: "error",
+    message,
+    span: declaration.span,
+  });
 }
 
 function collectTokenSubsetDiagnostics(
@@ -354,7 +347,7 @@ function collectTokenSubsetDiagnostics(
       code: "GRAMMAR_UNSUPPORTED_TOKEN_CHANNEL",
       severity: "error",
       message:
-        `Token '${token.name}' declares channel '${token.channel}', but the current Wasm parser plan has no channel model.`,
+        `The shared grammar plan does not support channel '${token.channel}' on token '${token.name}'.`,
       span: token.span,
     });
   }
@@ -363,7 +356,7 @@ function collectTokenSubsetDiagnostics(
       code: "GRAMMAR_UNSUPPORTED_LEXER_MODE",
       severity: "error",
       message:
-        `Token '${token.name}' is scoped to a non-default lexer mode, but the current Wasm parser plan is single-mode.`,
+        `Token '${token.name}' must use the default lexer mode for generation.`,
       span: token.span,
     });
   }
@@ -372,7 +365,7 @@ function collectTokenSubsetDiagnostics(
       code: "GRAMMAR_UNSUPPORTED_LEXER_MODE_TRANSITION",
       severity: "error",
       message:
-        `Token '${token.name}' declares a lexer mode transition, but the current Wasm parser plan is single-mode.`,
+        `The shared grammar plan does not support lexer mode transitions on token '${token.name}'.`,
       span: token.transition.span,
     });
   }
@@ -414,8 +407,7 @@ function collectExpressionSubsetDiagnostics(
     diagnostics.push({
       code: "GRAMMAR_AST_CONSTRUCTOR_IGNORED",
       severity: "warning",
-      message:
-        `AST constructor '${expression.name}' is accepted by the grammar frontend, but the current Wasm bundle only emits cursor-shaped parse results.`,
+      message: `Generated parsers ignore AST constructor '${expression.name}'.`,
       span: expression.span,
     });
     collectExpressionSubsetDiagnostics(expression.expression, diagnostics);
@@ -426,7 +418,7 @@ function collectExpressionSubsetDiagnostics(
       code: "GRAMMAR_UNSUPPORTED_EXPRESSION_ISLAND",
       severity: "error",
       message:
-        "Pratt expression islands cannot be encoded in the current Wasm parser plan.",
+        "The shared grammar plan does not support Pratt expression islands.",
       span: expression.span,
     });
   }

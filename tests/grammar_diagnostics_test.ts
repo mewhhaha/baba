@@ -223,6 +223,21 @@ Deno.test("grammar diagnostics reject pratt atom left recursion", () => {
   );
 });
 
+Deno.test("shared grammar diagnostics describe the restriction for both targets", async () => {
+  for (const name of ["core", "modes-layout-modules"]) {
+    const source = await Deno.readTextFile(
+      `fixtures/grammar/valid/${name}.grammar`,
+    );
+    const diagnostics = validateGrammar(source, { targets: ["tree-sitter"] });
+    assert(diagnostics.some((d) => d.code.startsWith("GRAMMAR_UNSUPPORTED_")));
+    assert(diagnostics.every((d) => !d.message.includes("Wasm")));
+    assertEquals(
+      JSON.stringify(diagnostics),
+      JSON.stringify(validateGrammar(source, { targets: ["wasm"] })),
+    );
+  }
+});
+
 Deno.test("deep Pratt atom aliases preserve the Wasm eligibility diagnostic", () => {
   const rules = ['expr = r0 { infix left 10 "+" } ;'];
   for (let i = 0; i < 9_000; i++) rules.push(`r${i} = r${i + 1} ;`);

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report shared grammar restrictions consistently for both targets and use
+  current Tree-sitter conflict metadata in the conflict-resolution fixture.
 - Enforce the GPU plan's nesting budget in `CpuFrontend` and reject invalid
   limits in programmatic metadata. CPU and GPU runs now agree at the last
   permitted level of nesting.
