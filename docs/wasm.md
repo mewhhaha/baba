@@ -30,9 +30,10 @@ time for `wasm32-unknown-unknown`, and embedded in the Baba package; grammar
 generation does not invoke Cargo or require Rust on the user's machine.
 `parser.plan` contains generated DFA data, contextual trailing-guard DFAs and
 excluded-word tables, exact strict-island transition/field tables when
-configured, and runtime metadata version 6. `mod.ts` is a thin wrapper around
-`@mewhhaha/baba/runtime/generated-wasm`; `syntax.ts` is the typed token/cursor
-surface and does not contain runtime tables.
+configured, and runtime metadata version 6 in the version 2 compact container.
+Regenerate the output when upgrading the shared loader. `mod.ts` wraps
+`@mewhhaha/baba/runtime/generated-wasm`. The generated `syntax.ts` defines the
+token and cursor types.
 
 The Rust grammar frontend lives under `src/compiler/grammar_rs` and is embedded
 as `src/grammar_parser_wasm_bytes.ts`. It is checked with

@@ -63,9 +63,10 @@ release.
 plan. Its current version is `3` with deterministic-only `baba-portable-v3`
 semantics.
 
-Generated `parser.plan` files currently use runtime metadata subsection version
-`6` and Wasm island plan version `5`. The loader accepts only this current
-contract; regenerate plans produced by earlier Baba releases.
+Generated `parser.plan` files use a version 2 compact container for the version
+6 runtime metadata. The Wasm island plan remains at version 5. Regenerate the
+parser artifacts and upgrade the shared loader together. The loader rejects
+earlier compact containers on the first metadata read.
 
 These numbers version independent contracts, not concurrently supported parser
 generations. Baba emits and accepts one combination:
@@ -76,7 +77,7 @@ generations. Baba emits and accepts one combination:
 | Wasm island parser plan          |               5 |
 | Wasm core table encoding         |               9 |
 | Wasm runtime metadata subsection |               6 |
-| Compact metadata container       |               1 |
+| Compact metadata container       |               2 |
 | Optional GPU frontend section    |               3 |
 
 There are no migrations or compatibility readers for older versions. The

@@ -17,7 +17,7 @@ Deno.test("compact metadata retains wire order, UTF-8 strings and root-only filt
   const bytes = encodeCompactPlanBinary(value);
   assertEquals(
     bytes.toHex(),
-    "424142415f504c414e00010005016d01610167016e04f09fa6861606020005040401020301038001020602000401030404",
+    "424142415f504c414e00020005016d01610167016e04f09fa68615060200050404010281038001020602000401030404",
   );
   assertEquals(
     JSON.stringify(decodeCompactPlanBinary(bytes)),
@@ -62,6 +62,73 @@ Deno.test("compact metadata handles dense integer runs, large ids and mixed tail
     () => encodeCompactPlanBinary([...mixed, 1.25]),
     "safe integer",
   );
+});
+
+Deno.test("compact v2 packs bounded zero and minus-one runs and preserves wider tails", () => {
+  const edges = [
+    -16384,
+    -8192,
+    -65,
+    -64,
+    -49,
+    -48,
+    -1,
+    0,
+    47,
+    48,
+    63,
+    64,
+    8192,
+    16383,
+  ];
+  const value = {
+    g: [...Array(18).fill(0), ...edges, ...Array(35).fill(-1)],
+    wide: [...Array(32).fill(0), 16384, -16385],
+  };
+  const bytes = encodeCompactPlanBinary(value, 3).subarray(3);
+  assertEquals(
+    JSON.stringify(decodeCompactPlanBinary(bytes)),
+    JSON.stringify(value),
+  );
+  assertEquals(
+    JSON.stringify(decodeCompactPlanBinarySelectingKey(bytes, "g")),
+    JSON.stringify({ g: value.g }),
+  );
+  assertEquals(
+    JSON.stringify(decodeCompactPlanBinaryExcludingKey(bytes, "g")),
+    JSON.stringify({ wide: value.wide }),
+  );
+  const old = bytes.slice();
+  old[10] = 1;
+  assertThrowsIncludes(
+    () => decodeCompactPlanBinary(old),
+    "Unsupported compact plan version 1.",
+  );
+});
+
+Deno.test("compact reads validate packed lengths and runs even in skipped branches", () => {
+  const encoded = encodeCompactPlanBinary({ g: Array(17).fill(-1) });
+  assertEquals(encoded.subarray(-3).toHex(), "07117f");
+  for (
+    const [count, body, message] of [
+      [16, 127, "Invalid compact plan integer run"],
+      [18, 127, "Unexpected end of compact plan"],
+      [1, 128, "Unexpected end of compact plan"],
+      [2, 0, "Unexpected end of compact plan"],
+    ] as const
+  ) {
+    const bytes = encoded.slice();
+    bytes.set([count, body], bytes.length - 2);
+    assertThrowsIncludes(() => decodeCompactPlanBinary(bytes), message);
+    assertThrowsIncludes(
+      () => decodeCompactPlanBinaryExcludingKey(bytes, "g"),
+      message,
+    );
+    assertThrowsIncludes(
+      () => decodeCompactPlanBinarySelectingKey(bytes, "x"),
+      message,
+    );
+  }
 });
 
 Deno.test("filtered compact reads validate skipped tags, keys, ids and integers", () => {

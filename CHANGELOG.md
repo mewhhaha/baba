@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Regenerate parser artifacts when upgrading the loader.** Compact metadata
+  version 2 stores small integers inline and packs runs of empty transition
+  cells. The Wasm core tables, ABI and generated TypeScript API are unchanged.
 - Expand deep helper rules without exhausting the host stack. Set
   `gpuFrontend.limits.maxIslandExpressions` to adjust the default limit of
   100,000 expression visits per island.

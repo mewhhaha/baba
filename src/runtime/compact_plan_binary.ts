@@ -96,17 +96,6 @@ class ByteWriter {
     this.length = offset + 1;
   }
 
-  zigZag(value: number): void {
-    if (!Number.isSafeInteger(value)) {
-      throw new RangeError("Expected safe integer.");
-    }
-    if (value >= 0) {
-      this.varUint(value * 2, 3);
-      return;
-    }
-    this.varUint(-value * 2 - 1, 3);
-  }
-
   utf8String(value: string): void {
     const length = value.length;
     if (length < 0x80) {
@@ -228,18 +217,23 @@ function writeValue(
   } else if (value === true) {
     writer.u8(2);
   } else if (typeof value === "number") {
-    writer.zigZag(value);
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError("Expected safe integer.");
+    }
+    let raw = value * 2;
+    if (value < 0) raw = -raw - 1;
+    // A high tag bit stores the seven-bit zigzag value inline.
+    if (raw < 128) writer.u8(raw | 128);
+    else writer.varUint(raw, 3);
   } else if (typeof value === "string") {
     writer.varUint(internString(value, stringIds), 4);
   } else if (Array.isArray(value)) {
+    if (
+      value.length >= 16 && typeof value[0] === "number" &&
+      writePacked(writer, value)
+    ) return;
     writer.varUint(value.length, 5);
-    let index = 0;
-    // Large transition arrays are predominantly one- and two-byte zigzags.
-    // Encode the integer prefix directly, then resume generic value encoding.
-    if (value.length >= 16 && typeof value[0] === "number") {
-      index = writeIntegerPrefix(writer, value);
-    }
-    for (; index < value.length; index++) {
+    for (let index = 0; index < value.length; index++) {
       writeValue(writer, value[index], stringIds);
     }
   } else {
@@ -247,45 +241,44 @@ function writeValue(
   }
 }
 
-function writeIntegerPrefix(
+// Tag 7 encodes signed 15-bit integer arrays. A byte below 96 is a
+// zigzag value. Bytes 96..127 repeat 0 or -1 between 2 and 17 times.
+// A high bit introduces a two-byte zigzag. All other arrays use tag 5.
+function writePacked(
   writer: ByteWriter,
   value: readonly CompactValue[],
-): number {
-  let index = 0;
-  writer.ensure(value.length * 3);
+): boolean {
+  const start = writer.length;
+  writer.varUint(value.length, 7);
+  writer.ensure(value.length * 2);
   const buffer = writer.buffer;
-  const view = new DataView(buffer.buffer);
   let offset = writer.length;
-  for (; index < value.length; index++) {
-    const item = value[index];
+  for (let i = 0; i < value.length; i++) {
+    const item = value[i];
     if (
-      typeof item !== "number" || !Number.isInteger(item) || item < -8192 ||
-      item >= 8192
-    ) break;
-    const raw = (item << 1) ^ (item >> 31);
-    // Dense tables repeat small sentinels. Four equal elements fit
-    // in two little-endian words, even at unaligned byte offsets.
-    if (
-      raw < 128 && index + 3 < value.length && value[index + 1] === item &&
-      value[index + 2] === item && value[index + 3] === item
+      typeof item !== "number" || !Number.isInteger(item) || item < -16384 ||
+      item >= 16384
     ) {
-      const pair = 0x00030003 | (raw << 8) | (raw << 24);
-      view.setUint32(offset, pair, true);
-      view.setUint32(offset + 4, pair, true);
-      offset += 8;
-      index += 3;
-      continue;
+      writer.length = start;
+      return false;
     }
-    buffer[offset++] = 3;
-    if (raw >= 128) {
+    const raw = (item << 1) ^ (item >> 31);
+    if (raw < 2 && i + 1 < value.length && value[i + 1] === item) {
+      i++;
+      const second = i;
+      while (i - second < 15 && i + 1 < value.length && value[i + 1] === item) {
+        i++;
+      }
+      buffer[offset++] = 96 + 2 * (i - second) + raw;
+    } else if (raw < 96) {
+      buffer[offset++] = raw;
+    } else {
       buffer[offset++] = raw | 128;
       buffer[offset++] = raw >>> 7;
-    } else {
-      buffer[offset++] = raw;
     }
   }
   writer.length = offset;
-  return index;
+  return true;
 }
 
 function writeRecord(
@@ -308,6 +301,7 @@ function readValue(
   selectedKey?: string,
 ): CompactValue {
   const tag = reader.u8();
+  if (tag >= 128) return ((tag & 127) >>> 1) ^ -(tag & 1);
   if (tag === 0) return null;
   if (tag === 1) return false;
   if (tag === 2) return true;
@@ -319,32 +313,7 @@ function readValue(
       throw new Error("Unexpected end of compact plan.");
     }
     const values = new Array<CompactValue>(length);
-    const source = reader.source;
-    const sourceLength = source.length;
-    let offset = reader.offset;
-    for (let index = 0; index < length; index += 1) {
-      if (offset + 2 <= sourceLength && source[offset] === 3) {
-        const first = source[offset + 1];
-        if (first < 0x80) {
-          offset += 2;
-          values[index] = (first >>> 1) ^ -(first & 1);
-          continue;
-        }
-        if (offset + 3 <= sourceLength) {
-          const second = source[offset + 2];
-          if (second < 0x80) {
-            offset += 3;
-            const raw = (first & 0x7f) | (second << 7);
-            values[index] = (raw >>> 1) ^ -(raw & 1);
-            continue;
-          }
-        }
-      }
-      reader.offset = offset;
-      values[index] = readValue(reader);
-      offset = reader.offset;
-    }
-    reader.offset = offset;
+    for (let i = 0; i < length; i++) values[i] = readValue(reader);
     return values;
   }
   if (tag === 6) {
@@ -370,7 +339,40 @@ function readValue(
     }
     return value;
   }
+  if (tag === 7) return readPacked(reader, reader.varUint(), true);
   throw new Error(`Unknown compact plan value tag ${tag}.`);
+}
+
+function readPacked(reader: Reader, length: number, keep: boolean): number[] {
+  const source = reader.source;
+  let offset = reader.offset;
+  // Reject impossible counts before reserving space for decoded cells.
+  if (length > (source.length - offset) * 17 || length > 0xffffffff) {
+    throw new Error("Unexpected end of compact plan.");
+  }
+  const values: number[] = [];
+  if (keep) values.length = length;
+  let i = 0;
+  while (i < length && offset < source.length) {
+    let raw = source[offset++];
+    if (raw >= 128) raw = (raw & 127) | (source[offset++] << 7);
+    else if (raw >= 96) {
+      const end = i + 2 + ((raw - 96) >> 1);
+      if (end > length) throw new Error("Invalid compact plan integer run.");
+      if (keep) {
+        const repeated = 0 - (raw & 1);
+        while (i < end) values[i++] = repeated;
+      } else i = end;
+      continue;
+    }
+    if (keep) values[i] = (raw >>> 1) ^ -(raw & 1);
+    i++;
+  }
+  if (i !== length || offset > source.length) {
+    throw new Error("Unexpected end of compact plan.");
+  }
+  reader.offset = offset;
+  return values;
 }
 
 // Positive counts are pending array elements, negative counts are object
@@ -383,7 +385,6 @@ function skipValue(reader: Reader): void {
   const length = source.length;
   const count = reader.strings.length;
   let offset = reader.offset;
-  const view = reader.view;
   while (true) {
     if (remaining === 0) {
       const parent = stack.pop();
@@ -404,23 +405,12 @@ function skipValue(reader: Reader): void {
       if (key >= count) throw new Error(`Invalid string id ${key}.`);
       remaining++;
     } else {
-      // Two tagged one-byte integers per word. Require both tags to be 3
-      // and both continuation bits to be clear. Resume after wider integers.
-      while (
-        remaining >= 4 && offset + 8 <= length &&
-        (view.getUint32(offset, true) & 0x80ff80ff) === 0x00030003 &&
-        (view.getUint32(offset + 4, true) & 0x80ff80ff) === 0x00030003
-      ) {
-        remaining -= 4;
-        offset += 8;
-      }
-      if (!remaining) continue;
       remaining--;
     }
     if (offset >= length) throw new Error("Unexpected end of compact plan.");
     const tag = source[offset++];
-    if (tag <= 2) continue;
-    if (tag > 6) throw new Error(`Unknown compact plan value tag ${tag}.`);
+    if (tag <= 2 || tag >= 128) continue;
+    if (tag > 7) throw new Error(`Unknown compact plan value tag ${tag}.`);
     let arg = source[offset];
     if (arg < 128) offset++;
     else if (source[offset + 1] < 128) {
@@ -434,6 +424,12 @@ function skipValue(reader: Reader): void {
     if (tag === 3) continue;
     if (tag === 4) {
       if (arg >= count) throw new Error(`Invalid string id ${arg}.`);
+      continue;
+    }
+    if (tag === 7) {
+      reader.offset = offset;
+      readPacked(reader, arg, false);
+      offset = reader.offset;
       continue;
     }
     if (tag === 6) arg = -arg;
@@ -460,12 +456,9 @@ function readZigZag(reader: Reader): number {
 class Reader {
   offset = 0;
 
-  readonly view: DataView;
   strings: string[] = [];
 
-  constructor(readonly source: Uint8Array) {
-    this.view = new DataView(source.buffer, source.byteOffset, source.length);
-  }
+  constructor(readonly source: Uint8Array) {}
 
   readStrings(count: number): void {
     const source = this.source;

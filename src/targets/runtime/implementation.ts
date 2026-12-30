@@ -3,5 +3,5 @@ export const RUNTIME_IMPLEMENTATION_METADATA = {
   format: "baba-runtime-implementation",
   version: 6,
   semantics: "baba-runtime-island-v6",
-  hash: "fnv1a64:4e43207722c2347e",
+  hash: "fnv1a64:2c442a3c6ec30b1d",
 } as const;
