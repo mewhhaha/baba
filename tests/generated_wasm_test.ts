@@ -206,6 +206,42 @@ Deno.test("incremental Wasm widens past long tokens, split surrogates and guard 
   }
 });
 
+Deno.test("shifted token boundaries converge before a long unchanged suffix", () => {
+  const parser = createParser(wasmAssets(generate(`
+    token PAIR = /[ab][ab]/;
+    token ONE = /[ab]/;
+    token LONG = /c+/;
+    module = (PAIR | ONE | LONG)*;
+  `)));
+  const count = 4096;
+  const source = "aa".repeat(count) + "c".repeat(131072);
+  const doc = parser.createDocument(source, { goal: "lex" });
+  try {
+    doc.applyEdits(Array.from({ length: count }, (_, i) => ({
+      start: i * 2,
+      oldEnd: i * 2 + 1,
+      newText: "b",
+    })));
+    const prior = doc.lex().tokenTape;
+    // Every pair shifts by one code unit until the final singleton.
+    const { lexer } = doc.applyEdits([{ start: 0, oldEnd: 1, newText: "" }]);
+    assertEquals(lexer.createdTokens, count);
+    assertEquals(lexer.reusedTokens, 1);
+    assertEquals(lexer.scannedCodeUnits, count * 2);
+    const shifted = doc.lex().tokenTape;
+    const tail = count * 2 - 1;
+    doc.applyEdits([{ start: tail, oldEnd: tail + 1, newText: "b" }]);
+    assertEquals(doc.lex().tokenTape.token(count - 1)?.text, "ab");
+    assertEquals(prior.token(count - 1)?.text, "ba");
+    assertEquals(shifted.token(count - 1)?.text, "a");
+    assertEquals(shifted.token(count)?.span.start, tail);
+    assertEquals(prior.token(count)?.span.start, tail + 1);
+  } finally {
+    doc.dispose();
+    parser.dispose();
+  }
+});
+
 Deno.test("partial source uploads and external records invalidate the previous full source", () => {
   const parser = createParser(options);
   try {

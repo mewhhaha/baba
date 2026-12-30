@@ -5,7 +5,7 @@ export const runtimeImplementationVersion = 6;
 /** Runtime semantics identifier. */
 export const runtimeImplementationSemantics = "baba-runtime-island-v6";
 /** Source fingerprint computed from the private build manifest. */
-export const runtimeImplementationHash = "fnv1a64:06a72c20f2b2630e";
+export const runtimeImplementationHash = "fnv1a64:cbb93e5e717e01c6";
 
 export const RUNTIME_IMPLEMENTATION_METADATA = {
   format: runtimeImplementationFormat,

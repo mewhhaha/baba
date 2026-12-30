@@ -139,8 +139,11 @@ work.
 ### Incremental Token Chunks
 
 The document shares immutable token chunks and shifts suffixes through chunk
-offsets. The same kind of parse edit went from 1.54 to 0.26 ms in the chunk
-comparison. Holding older snapshots keeps their data alive.
+offsets. If an edit shifts token boundaries, the lexer doubles the scan window
+until it can reuse an unchanged suffix. It rounds the window to earlier token
+boundaries to avoid rescanning long tokens after the edit. Compaction sizes
+groups of adjacent chunks before copying each record once. Holding older
+snapshots keeps their data alive.
 
 ### Incremental Source Pieces
 

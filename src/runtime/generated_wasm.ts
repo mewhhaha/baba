@@ -1945,6 +1945,33 @@ class ExternalIncrementalLexState {
     return chunk;
   }
 
+  tokenStart(index: number, sourceLength: number): number {
+    if (index === this.count) return sourceLength;
+    const chunk = this.chunkForToken(index);
+    const start = chunk
+      .records[
+        (index - chunk.tokenStart) * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT +
+        1
+      ];
+    if (start === undefined) {
+      throw new Error(`Incremental token record ${index} has no start offset.`);
+    }
+    return start + chunk.offsetDelta;
+  }
+
+  // The token containing an offset, or the end of the tape at EOF.
+  tokenAt(offset: number, sourceLength: number): number {
+    if (offset >= sourceLength) return this.count;
+    let lower = 0;
+    let upper = this.count;
+    while (lower + 1 < upper) {
+      const middle = (lower + upper) >>> 1;
+      if (this.tokenStart(middle, sourceLength) <= offset) lower = middle;
+      else upper = middle;
+    }
+    return lower;
+  }
+
   chunkIndex(index: number): number {
     let lower = 0;
     let upper = this.chunks.length;
@@ -2058,50 +2085,47 @@ class ExternalIncrementalLexState {
       }
       count += chunk.records.length / width;
     }
-    // Join small adjacent chunks after edits at many sites. Compact only those
-    // chunks, rather than copying a whole document at the fragmentation limit.
+    // Size each group before copying. A run of tiny chunks should move
+    // each record once, without repeatedly copying a growing prefix.
     if (chunks.length > Math.ceil(count / MAX_INCREMENTAL_CHUNK_TOKENS) + 64) {
-      const compacted: ExternalIncrementalLexChunk[] = [];
-      for (const chunk of chunks) {
-        const last = compacted[compacted.length - 1];
-        if (
-          last === undefined ||
-          last.records.length + chunk.records.length >
-            MAX_INCREMENTAL_CHUNK_TOKENS *
-              WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-        ) {
-          compacted.push(chunk);
+      let output = 0;
+      for (let i = 0; i < chunks.length;) {
+        const first = chunks[i];
+        let end = i + 1;
+        while (
+          end < chunks.length &&
+          chunks[end].tokenEnd - first.tokenStart <=
+            MAX_INCREMENTAL_CHUNK_TOKENS
+        ) end++;
+        if (end === i + 1) {
+          chunks[output++] = first;
+          i++;
           continue;
         }
         const records = new Int32Array(
-          last.records.length + chunk.records.length,
+          (chunks[end - 1].tokenEnd - first.tokenStart) * width,
         );
-        let output = 0;
-        for (const part of [last, chunk]) {
-          for (
-            let base = 0;
-            base < part.records.length;
-            base += WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT
-          ) {
-            records[output] = part.records[base];
-            records[output + 1] = part.records[base + 1] + part.offsetDelta;
-            records[output + 2] = part.records[base + 2] + part.offsetDelta;
-            records[output + 3] = part.records[base + 3];
-            records[output + 4] = part.records[base + 4] + part.offsetDelta;
-            output += WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+        let offset = 0;
+        for (; i < end; i++) {
+          const part = chunks[i];
+          records.set(part.records, offset);
+          const limit = offset + part.records.length;
+          if (part.offsetDelta !== 0) {
+            for (let j = offset; j < limit; j += width) {
+              records[j + 1] += part.offsetDelta;
+              records[j + 2] += part.offsetDelta;
+              records[j + 4] += part.offsetDelta;
+            }
           }
+          offset = limit;
         }
-        compacted[compacted.length - 1] = new ExternalIncrementalLexChunk(
+        chunks[output++] = new ExternalIncrementalLexChunk(
           records,
-          last.tokenStart,
+          first.tokenStart,
           0,
-          Math.max(
-            last.maxDependencyEnd + last.offsetDelta,
-            chunk.maxDependencyEnd + chunk.offsetDelta,
-          ),
         );
       }
-      return new ExternalIncrementalLexState(compacted, count);
+      chunks.length = output;
     }
     return new ExternalIncrementalLexState(chunks, count);
   }
@@ -2359,23 +2383,7 @@ function externalIncrementalRelex(
     if (earliestToken !== previous.count) break;
   }
 
-  let relexStart = 0;
-  if (earliestToken < previous.count) {
-    const chunk = previous.chunkForToken(earliestToken);
-    const selected = chunk.records[
-      (earliestToken - chunk.tokenStart) *
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT + 1
-    ];
-    if (selected === undefined) {
-      throw new Error(
-        `Incremental token record ${earliestToken} has no start offset.`,
-      );
-    }
-    relexStart = selected + chunk.offsetDelta;
-  } else {
-    relexStart = oldSourceLength;
-  }
-
+  const relexStart = previous.tokenStart(earliestToken, oldSourceLength);
   const finalEdit = edits[edits.length - 1];
   if (finalEdit === undefined) {
     throw new Error("Incremental relex requires at least one edit.");
@@ -2387,14 +2395,9 @@ function externalIncrementalRelex(
   let createdCount = 0;
   let cursor = relexStart;
   let oldSuffixTokenStart = previous.count;
+  let minimumEnd = Math.max(newSuffixStart, cursor + 1);
+  let window = 1;
   while (cursor < source.length) {
-    let minimumEnd = newSuffixStart;
-    if (minimumEnd <= cursor) {
-      minimumEnd = cursor + 1;
-    }
-    if (minimumEnd > source.length) {
-      minimumEnd = source.length;
-    }
     const lexed = lexExternalIncrementalRecords(
       wasm,
       planByteLength,
@@ -2403,42 +2406,40 @@ function externalIncrementalRelex(
       cursor,
       minimumEnd,
     );
-    if (lexed.count === 0) {
-      cursor = source.length;
-    } else {
-      createdParts.push(lexed);
-      createdCount += lexed.count;
-      const last = lexed.chunks[lexed.chunks.length - 1];
-      if (last === undefined) {
-        throw new Error("Incremental lexer has no final token chunk.");
+    const last = lexed.chunks[lexed.chunks.length - 1];
+    if (last === undefined) {
+      throw new Error("Incremental lexer has no final token chunk.");
+    }
+    const lastBase = last.records.length -
+      WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
+    cursor = last.records[lastBase + 2] + last.offsetDelta;
+    if (!(cursor >= minimumEnd && cursor <= source.length)) {
+      throw new Error("Incremental lexer returned an invalid end offset.");
+    }
+    createdParts.push(lexed);
+    createdCount += lexed.count;
+    if (cursor === source.length) break;
+
+    const oldCursor = cursor - lengthDelta;
+    let suffix = earliestToken + createdCount;
+    if (
+      suffix >= previous.count ||
+      previous.tokenStart(suffix, oldSourceLength) !== oldCursor
+    ) {
+      suffix = previous.tokenAt(oldCursor, oldSourceLength);
+      if (previous.tokenStart(suffix, oldSourceLength) !== oldCursor) {
+        // The edit shifted token boundaries. Grow the scan geometrically,
+        // rounding to old boundaries so a long suffix token stays reusable.
+        window *= 2;
+        const limit = previous.tokenAt(oldCursor + window, oldSourceLength);
+        minimumEnd =
+          previous.tokenStart(Math.max(suffix + 1, limit), oldSourceLength) +
+          lengthDelta;
+        continue;
       }
-      const lastBase = last.records.length -
-        WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-      const nextCursor = last.records[lastBase + 2] + last.offsetDelta;
-      if (nextCursor === undefined || nextCursor <= cursor) {
-        throw new Error(
-          `Incremental lexer did not advance from source offset ${cursor}.`,
-        );
-      }
-      cursor = nextCursor;
     }
-    if (cursor < newSuffixStart) {
-      continue;
-    }
-    const mappedOldOffset = cursor - lengthDelta;
-    const suffixToken = externalIncrementalTokenAtStart(
-      previous,
-      oldSourceLength,
-      mappedOldOffset,
-      earliestToken + createdCount,
-    );
-    if (suffixToken !== undefined) {
-      oldSuffixTokenStart = suffixToken;
-      break;
-    }
-  }
-  if (cursor === source.length) {
-    oldSuffixTokenStart = previous.count;
+    oldSuffixTokenStart = suffix;
+    break;
   }
 
   const reusedSuffixCount = previous.count - oldSuffixTokenStart;
@@ -2470,53 +2471,6 @@ function externalIncrementalRelex(
     oldSuffixTokenStart,
     newSuffixTokenStart: earliestToken + createdCount,
   };
-}
-
-function externalIncrementalTokenAtStart(
-  state: ExternalIncrementalLexState,
-  sourceLength: number,
-  start: number,
-  expected: number,
-): number | undefined {
-  if (start === sourceLength) return state.count;
-  if (expected < state.count) {
-    const chunk = state.chunkForToken(expected);
-    const base = (expected - chunk.tokenStart) *
-      WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT;
-    if (chunk.records[base + 1] + chunk.offsetDelta === start) return expected;
-  }
-  // Incremental lexer records advance monotonically through the source.
-  let lower = 0;
-  let upper = state.count;
-  while (lower < upper) {
-    const middle = lower + Math.floor((upper - lower) / 2);
-    const chunk = state.chunkForToken(middle);
-    const tokenStart = chunk.records[
-      (middle - chunk.tokenStart) * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT + 1
-    ] + chunk.offsetDelta;
-    if (tokenStart === undefined) {
-      throw new Error(`Incremental token record ${middle} has no start.`);
-    }
-    if (tokenStart < start) {
-      lower = middle + 1;
-    } else {
-      upper = middle;
-    }
-  }
-  if (lower === state.count) {
-    return undefined;
-  }
-  const chunk = state.chunkForToken(lower);
-  const tokenStart = chunk.records[
-    (lower - chunk.tokenStart) * WASM_INCREMENTAL_TOKEN_RECORD_I32_COUNT + 1
-  ] + chunk.offsetDelta;
-  if (tokenStart === undefined) {
-    throw new Error(`Incremental token record ${lower} has no start.`);
-  }
-  if (tokenStart !== start) {
-    return undefined;
-  }
-  return lower;
 }
 
 interface ExternalIncrementalLexResult {
