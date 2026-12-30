@@ -65,10 +65,14 @@ that total counts the same work twice. Regular builds omit the timing observer.
 
 For repeated rule edits, keep one `createCompiler()` instance. It retains one
 clean Wasm lexer while token definitions, literals, reachability and limits stay
-compatible. Call `clear()` to release it. Changing a keyword on every edit can
-cost more than calling `compile()` directly. Use `validateGrammar()` or
-`baba check` for diagnostics alone. Byte limits, statistics and custom output
-paths can require extra generation work.
+compatible. Keyword edits rebuild the combined lexer but can reuse the token
+automata. The cache keeps these extra tables only when the transition count plus
+the product of NFA and DFA state counts is at most 16,384. This bounds the
+retained state lists. Call `clear()` to release the cache.
+
+For frequent token changes, compare against `compile()` on your own input. Use
+`validateGrammar()` or `baba check` for diagnostics alone. Byte limits,
+statistics and custom output paths can require extra generation work.
 
 In the earlier `large-runtime` comparison, the compiler pipeline went from 16.18
 to 14.38 ms and combined DFA construction from 8.67 to 7.32 ms.

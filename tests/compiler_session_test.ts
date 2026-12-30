@@ -69,10 +69,24 @@ Deno.test("compiler reuses lexer tables while rebinding fields and checking prog
     plan(invalid).diagnostics[0]?.code,
     "RUNTIME_PARSER_NULLABLE_REPETITION",
   );
+  const regexes = cache.entry?.regexAnalysis;
+  assert(regexes);
   const changed = plan(source.replace('";"', '":"'));
   assert("lexer" in changed && first.lexer !== changed.lexer);
+  assertEquals(cache.entry?.regexAnalysis, regexes);
+  const overlap = source.replace('";"', '" "');
+  assertEquals(
+    snapshot(plan(overlap).diagnostics),
+    snapshot(validateGrammar(overlap)),
+  );
   const restored = plan(source);
   assert("lexer" in restored && first.lexer !== restored.lexer);
+  const large = source.replace("[a-z]+", "a{256}");
+  const capped = plan(large);
+  assert("lexer" in capped);
+  assertEquals(cache.entry?.regexAnalysis, undefined);
+  const same = plan(large);
+  assert("lexer" in same && same.lexer === capped.lexer);
 });
 
 Deno.test("compiler returns independent files and respects mutable documents and options", () => {
@@ -118,10 +132,12 @@ Deno.test("compiler invalidates lexer inputs, limits, and reachability across ca
     [roots, {}],
     [roots, { rootRule: "other" }],
     [contextual, {}],
+    [contextual.replace('";"', '":"'), { wasm: { reportStats: true } }],
     [contextual.replace("(?=;)", "(?!;)"), {}],
     [source, {}],
     [source, { wasm: { lexerStateLimit: 1 } }],
     [source, { wasm: { regexOverlapPairLimit: 1 } }],
+    [source.replace('";"', '":"'), { wasm: { regexDfaStateLimit: 1 } }],
     [source, { wasm: { regexDfaStateLimit: 1 } }],
     [source, { wasm: { diagnosticLimit: 0 } }],
     [source, { wasm: { generatedByteLimit: 1 } }],

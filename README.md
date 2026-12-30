@@ -136,9 +136,10 @@ that parsed document and returns diagnostics instead of throwing.
 For a watch process or editor, create one compiler per grammar. Its methods
 accept the same inputs as the standalone functions. It retains one
 diagnostic-free Wasm lexer plan and reuses it when token definitions, literals,
-reachability and planning limits match. Each call checks the current rules and
-metadata and returns fresh diagnostics and files. Call `clear()` to free the
-plan when closing a project.
+reachability and planning limits match. When only literals change, it can reuse
+small token automata while rebuilding the combined lexer. Each call checks the
+current rules and metadata and returns fresh diagnostics and files. Call
+`clear()` to release the cache when closing a project.
 
 ```ts
 import { createCompiler } from "@mewhhaha/baba";

@@ -68,7 +68,8 @@
   field records, and avoid copying plan sections during generation. Preserve
   leading U+FEFF in literals and reject invalid sparse DFA entries.
 - Add `createCompiler()` to reuse a clean Wasm lexer across rule edits and
-  validation. Parse contextual token patterns once.
+  validation. Retain small token automata across literal edits. Parse contextual
+  token patterns once.
 - Size lexer edges to their contents, reuse recurring closures and refine sparse
   transition ranges directly. Revisit only the predecessors affected by a
   partition split. Link literal code points directly in the combined lexer while

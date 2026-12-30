@@ -130,19 +130,23 @@ type PlanningDiagnostics = ReturnType<typeof runtimeDiagnostics>;
 type LexerTables = Pick<RuntimeLexerPlan, "dfa" | "lexer" | "analysisStats">;
 
 export interface RuntimeLexerCache {
-  entry?: { key: readonly unknown[]; tables: LexerTables };
+  entry?: {
+    key: ReturnType<typeof lexerKey>;
+    tables: LexerTables;
+    regexAnalysis?: ReturnType<typeof analyzeRuntimeRegexes>;
+  };
 }
 
-// Only primitive values are retained. The complete pattern source includes
+// The key retains only primitives. The complete pattern source includes
 // contextual assertions. Rule and span data must always come from this revision.
 function lexerKey(
   analyzed: AnalyzedGrammar,
   options: RuntimeParserPlanningOptions,
 ) {
-  const key: unknown[] = [analyzed.tokens.length];
-  for (const [name] of runtimeLimits) key.push(options[name]);
+  const tokens: unknown[] = [];
+  for (const [name] of runtimeLimits) tokens.push(options[name]);
   for (const token of analyzed.tokens) {
-    key.push(
+    tokens.push(
       token.id,
       token.name,
       token.kind,
@@ -152,15 +156,20 @@ function lexerKey(
       analyzed.reachableTokens.has(token.id),
     );
   }
+  const literals: unknown[] = [];
   for (const literal of analyzed.literals) {
-    key.push(
+    literals.push(
       literal.id,
       literal.value,
       literal.sourceOrder,
       analyzed.reachableLiterals.has(literal.id),
     );
   }
-  return key;
+  return { tokens, literals };
+}
+
+function sameKey(a: readonly unknown[], b: readonly unknown[]): boolean {
+  return a.length === b.length && a.every((value, i) => value === b[i]);
 }
 
 /** Only the portable target supplies parser states for contextual overlap analysis. */
@@ -187,13 +196,13 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   runtimeOptionsDiagnostics(options, diagnostics);
   if (diagnostics.failed) return { diagnostics: diagnostics.finish() };
   let key;
+  let regexAnalysis: ReturnType<typeof analyzeRuntimeRegexes> | undefined;
   if (cache && !buildParser) {
     key = lexerKey(analyzed, options);
     const previous = cache.entry;
-    if (
-      previous && key.length === previous.key.length &&
-      key.every((part, i) => part === previous.key[i])
-    ) {
+    const sameTokens = previous && sameKey(key.tokens, previous.key.tokens);
+    if (sameTokens) regexAnalysis = previous.regexAnalysis;
+    if (sameTokens && sameKey(key.literals, previous.key.literals)) {
       const { terminals, diagnostics: errors } = collectRuntimeTerminals(
         analyzed,
       );
@@ -205,6 +214,7 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
       }
       return materialize(previous.tables, terminals, undefined, errors);
     }
+    cache.entry = undefined;
   }
   const regexLimits = runtimeRegexLimits(options);
   let stageStarted = 0;
@@ -218,7 +228,9 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   const tokens = analyzed.tokens.filter((token) =>
     token.kind === "skip" || analyzed.reachableTokens.has(token.id)
   );
-  const regexAnalysis = analyzeRuntimeRegexes(tokens, regexLimits, diagnostics);
+  if (regexAnalysis === undefined) {
+    regexAnalysis = analyzeRuntimeRegexes(tokens, regexLimits, diagnostics);
+  }
   mark("regex-automata");
   const { dfaStateLimit, overlapProductStateLimit } = regexLimits;
   const useCombined = overlapProductStateLimit === undefined ||
@@ -335,6 +347,13 @@ export function planRuntimeLexer<T extends { lr: ParserContext }>(
   };
   if (cache && key !== undefined && cappedDiagnostics.length === 0) {
     cache.entry = { key, tables };
+    // Small token DFAs can survive keyword edits. Bound their combined
+    // transitions and worst-case NFA membership lists independently of input.
+    const { regexNfaStates, regexDfaStates, regexDfaTransitions } =
+      regexAnalysis.stats;
+    if (regexNfaStates * regexDfaStates + regexDfaTransitions <= 16_384) {
+      cache.entry.regexAnalysis = regexAnalysis;
+    }
   }
   if (diagnosticsOnly) return { diagnostics: cappedDiagnostics };
   const result = materialize(
