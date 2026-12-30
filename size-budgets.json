@@ -3,11 +3,15 @@
   "publishGeneratedExampleBytes": 0,
   "largestPublishFileBytes": 145000,
   "generatedWasmLoaderSourceBytes": 145000,
+  "examplePlanBytes": {
+    "funcfuck": 65536,
+    "gpu-duck": 196608
+  },
   "runtimeBudgets": {
     "island-statements": {
       "wasmBytesMax": {
-        "currentBudget": 32768,
-        "targetBudget": 24576
+        "currentBudget": 24576,
+        "targetBudget": 22528
       },
       "wasmColdInstantiateMsMax": {
         "currentBudget": 1000,
@@ -18,12 +22,12 @@
         "targetBudget": 2
       },
       "parserPlanBinaryBytesMax": {
-        "currentBudget": 8192,
-        "targetBudget": 6144
+        "currentBudget": 6144,
+        "targetBudget": 5632
       },
       "runtimeMetadataBinaryBytesMax": {
-        "currentBudget": 4096,
-        "targetBudget": 3072
+        "currentBudget": 2560,
+        "targetBudget": 2048
       }
     }
   }

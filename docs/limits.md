@@ -99,7 +99,10 @@ CI runs `deno task size:check` and `deno task bench:runtime` against
 `size-budgets.json`. The package limit is 1,375,000 bytes. Both the shared Wasm
 loader and the largest published file have a 145,000-byte limit.
 
-For `island-statements`, CI caps the engine at 32 KiB and the plan at 8 KiB,
-including at most 4 KiB of runtime metadata. The report lists each current limit
-and a tighter target for tracking progress. Only the current limit determines
-whether the gate passes.
+`deno task bootstrap:check` caps the freshly generated `parser.plan` files at 64
+KiB for Funcfuck and 192 KiB for GPU Duck, even on a clean checkout.
+
+For `island-statements`, CI caps the engine at 24 KiB and the plan at 6 KiB,
+including at most 2.5 KiB of runtime metadata. The report lists each current
+limit and a tighter target for tracking progress. Only the current limit
+determines whether the gate passes.

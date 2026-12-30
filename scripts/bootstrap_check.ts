@@ -1,34 +1,7 @@
-import {
-  applyBundle,
-  compile,
-  parseGrammar,
-  parseMetadata,
-} from "../src/mod.ts";
+import { applyBundle, compile, parseMetadata } from "../src/mod.ts";
+import budgets from "../size-budgets.json" with { type: "json" };
 import { runtimeIdentity } from "./build_runtime_identity.ts";
 import { RUNTIME_IMPLEMENTATION_METADATA } from "../src/targets/runtime/implementation.ts";
-
-interface ExampleConfig {
-  dir: string;
-  name: string;
-  rootRule: string;
-  metadataPath: string;
-  allowedDiagnosticCodes?: readonly string[];
-}
-
-const EXAMPLES: readonly ExampleConfig[] = [
-  {
-    dir: "examples/funcfuck",
-    name: "funcfuck",
-    rootRule: "module",
-    metadataPath: "baba.json",
-  },
-  {
-    dir: "examples/gpu-duck",
-    name: "gpu_duck",
-    rootRule: "module",
-    metadataPath: "baba.json",
-  },
-];
 
 if (import.meta.main) {
   let mode: "check" | "write" = "check";
@@ -51,59 +24,85 @@ export async function runBootstrapCheck(
       `Stale runtime identity ${RUNTIME_IMPLEMENTATION_METADATA.hash}, expected ${hash}. Run deno task build:runtime-identity.`,
     );
   }
-  for (const example of EXAMPLES) {
-    if (mode === "write") {
-      await writeExample(example);
-    } else {
-      await checkExample(example);
-    }
-  }
-}
-
-async function writeExample(example: ExampleConfig): Promise<void> {
-  const bundle = await compileExample(example);
-  await applyBundle(bundle, { root: `${example.dir}/generated` });
-  console.log(`updated ${example.dir}/generated`);
-}
-
-async function checkExample(example: ExampleConfig): Promise<void> {
-  const bundle = await compileExample(example);
-  const tempDir = await Deno.makeTempDir();
+  let temp: string | undefined;
+  if (mode === "check") temp = await Deno.makeTempDir();
+  const modules: string[] = [];
   try {
-    const tempGenerated = `${tempDir}/generated`;
-    await applyBundle(bundle, { root: tempGenerated });
-    await validateGeneratedExample(tempGenerated);
-    await compareGeneratedExample(example, tempGenerated);
-    console.log(`verified regenerated ${example.dir}/generated`);
+    for (const name of ["funcfuck", "gpu-duck"] as const) {
+      const dir = `examples/${name}`;
+      const local = `${dir}/generated`;
+      const { bundle, diagnostics } = compile(
+        await Deno.readTextFile(`${dir}/grammar.baba`),
+        {
+          name: name.replace("-", "_"),
+          rootRule: "module",
+          metadata: parseMetadata(await Deno.readTextFile(`${dir}/baba.json`)),
+          targets: ["wasm"],
+        },
+      );
+      if (!bundle || diagnostics.length) {
+        const messages = diagnostics.map((d) => `${d.code}: ${d.message}`);
+        throw new Error(`Failed to compile ${dir}:\n${messages.join("\n")}`);
+      }
+      if (temp === undefined) {
+        await applyBundle(bundle, { root: local });
+        console.log(`updated ${local}`);
+        continue;
+      }
+
+      // Check the fresh bundle even when a clean checkout has no local output.
+      const fresh = `${temp}/${name}`;
+      await applyBundle(bundle, { root: fresh });
+      const files = await manifestOwnedFiles(fresh);
+      for (
+        const required of [
+          "wasm/abi.json",
+          "wasm/manifest.json",
+          "wasm/mod.ts",
+          "wasm/parser.plan",
+          "wasm/parser.wasm",
+          "wasm/syntax.ts",
+        ]
+      ) {
+        if (!files.includes(required)) {
+          throw new Error(`${fresh} is missing generated file ${required}.`);
+        }
+      }
+      const { size } = await Deno.stat(`${fresh}/wasm/parser.plan`);
+      const limit = budgets.examplePlanBytes[name];
+      if (!Number.isSafeInteger(limit) || limit < 1 || size > limit) {
+        throw new Error(
+          `${dir} parser.plan uses ${size} bytes with a budget of ${limit}.`,
+        );
+      }
+      await compareGeneratedExample(local, fresh, files);
+      modules.push(`${fresh}/wasm/mod.ts`);
+      console.log(`verified ${dir} parser.plan (${size} / ${limit} bytes)`);
+    }
+    if (modules.length) await denoCheck(modules);
   } finally {
-    await Deno.remove(tempDir, { recursive: true });
+    if (temp !== undefined) await Deno.remove(temp, { recursive: true });
   }
 }
 
-/**
- * `examples/*` /`generated` is gitignored, so a fresh clone has none and there
- * is nothing to compare. When it does exist it is what `deno task test` inside
- * the example actually loads, so it has to match what the compiler produces
- * now. Without this, a regenerated engine leaves every example loading a
- * `parser.wasm` whose runtime identity the shipped loader rejects, and no gate
- * notices.
- */
 async function compareGeneratedExample(
-  example: ExampleConfig,
+  localRoot: string,
   freshRoot: string,
+  freshFiles: readonly string[],
 ): Promise<void> {
-  const localRoot = `${example.dir}/generated`;
-  const localStat = await Deno.stat(localRoot).catch(() => null);
-  if (localStat === null) {
+  let localStat;
+  try {
+    localStat = await Deno.stat(localRoot);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
     console.log(
-      `no local ${localRoot}; run \`deno task bootstrap\` to create it`,
+      `no local ${localRoot}. Run \`deno task bootstrap\` to create it.`,
     );
     return;
   }
   if (!localStat.isDirectory) {
     throw new Error(`${localRoot} exists but is not a directory.`);
   }
-  const freshFiles = await manifestOwnedFiles(freshRoot);
   const localFiles = await manifestOwnedFiles(localRoot);
   if (freshFiles.join("\n") !== localFiles.join("\n")) {
     throw new Error(
@@ -134,55 +133,6 @@ function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
-async function compileExample(example: ExampleConfig) {
-  const source = await Deno.readTextFile(`${example.dir}/grammar.baba`);
-  const metadata = parseMetadata(
-    await Deno.readTextFile(`${example.dir}/${example.metadataPath}`),
-  );
-  const result = compile(parseGrammar(source), {
-    name: example.name,
-    rootRule: example.rootRule,
-    metadata,
-    targets: ["wasm"],
-  });
-  const allowedDiagnosticCodes = new Set(example.allowedDiagnosticCodes ?? []);
-  const unexpectedDiagnostics = result.diagnostics.filter((diagnostic) =>
-    (diagnostic.severity ?? "error") === "error" ||
-    !allowedDiagnosticCodes.has(diagnostic.code)
-  );
-  if (unexpectedDiagnostics.length > 0 || !result.bundle) {
-    const messages = unexpectedDiagnostics.map((diagnostic) =>
-      `${diagnostic.code}: ${diagnostic.message}`
-    );
-    throw new Error(
-      `Failed to compile ${example.dir}:\n${messages.join("\n")}`,
-    );
-  }
-  return result.bundle;
-}
-
-async function validateGeneratedExample(
-  root: string,
-): Promise<void> {
-  const files = await manifestOwnedFiles(root);
-  for (
-    const required of [
-      ".baba-manifest.json",
-      "wasm/abi.json",
-      "wasm/manifest.json",
-      "wasm/mod.ts",
-      "wasm/parser.plan",
-      "wasm/parser.wasm",
-      "wasm/syntax.ts",
-    ]
-  ) {
-    if (!files.includes(required)) {
-      throw new Error(`${root} is missing generated file ${required}.`);
-    }
-  }
-  await denoCheck(`${root}/wasm/mod.ts`);
-}
-
 async function manifestOwnedFiles(root: string): Promise<string[]> {
   const manifest = JSON.parse(
     await Deno.readTextFile(`${root}/.baba-manifest.json`),
@@ -202,9 +152,9 @@ async function manifestOwnedFiles(root: string): Promise<string[]> {
   return [".baba-manifest.json", ...Object.keys(manifest.files)].sort();
 }
 
-async function denoCheck(path: string): Promise<void> {
+async function denoCheck(paths: readonly string[]): Promise<void> {
   const command = new Deno.Command(Deno.execPath(), {
-    args: ["check", path],
+    args: ["check", ...paths],
     stdout: "piped",
     stderr: "piped",
   });
@@ -213,7 +163,7 @@ async function denoCheck(path: string): Promise<void> {
   const decoder = new TextDecoder();
   throw new Error(
     [
-      `deno check failed for ${path}`,
+      `deno check failed for ${paths.join(", ")}`,
       decoder.decode(output.stdout),
       decoder.decode(output.stderr),
     ].join("\n"),
